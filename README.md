@@ -119,7 +119,7 @@ fused_kernel/
 
 Computes one FP32 inverse-RMS value per token:
 
-\[r_t = \frac{1}{\sqrt{\operatorname{mean}(x_t^2)+\epsilon}}\]
+$$r_t = \frac{1}{\scriptstyle\sqrt{\frac{1}{d}\sum_{i=1}^{d} x_{t,i}^2 + \epsilon}}$$
 
 ### `qkv_projection.py`
 
@@ -146,7 +146,7 @@ This implementation is retained as a validated baseline and fallback.
 Applies RMSNorm independently to each V head:
 
 $$
-\hat{v} = v \cdot SQRT\left(MEAN(v^2)+\epsilon\right)
+\hat{v} = v \cdot \scriptstyle\sqrt{\frac{1}{d}\sum_{i=1}^{d} v_i^2 + \epsilon}
 $$
 
 Weighted and weight-free modes are supported.
