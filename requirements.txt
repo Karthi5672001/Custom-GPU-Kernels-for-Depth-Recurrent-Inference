@@ -1,0 +1,3 @@
+torch==2.15.0+cu134
+triton-windows==3.9.0.post30
+pytest==9.2.0

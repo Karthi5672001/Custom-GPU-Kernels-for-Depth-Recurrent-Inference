@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "recurrent-depth-gpu-kernels"
+version = "0.1.0"
+description = "Triton kernels for depth-recurrent Transformer attention projection"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "Karthi Sabanadesan" }
+]
+dependencies = [
+    "torch"
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pandas",
+    "matplotlib",
+    "jupyter"
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["fused_kernel*"]
+
+[tool.pytest.ini_options]
+testpaths = [
+    "fused_kernel/kernels/tests"
+]
+addopts = "-v"

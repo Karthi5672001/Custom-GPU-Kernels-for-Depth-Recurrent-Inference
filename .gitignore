@@ -1,0 +1,70 @@
+# Python caches and compiled files
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+triton-venv/
+.venv/
+venv/
+env/
+
+# IDE configuration
+.idea/
+.vscode/
+
+# Build and packaging
+build/
+dist/
+*.egg-info/
+
+# Triton and PyTorch caches
+.triton/
+torch_compile_debug/
+inductor_cache/
+
+# Profiling outputs
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+
+# Model weights and large tensors
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.gguf
+*.npy
+*.npz
+
+# Temporary benchmark outputs
+attention_projection_benchmark*.csv
+attention_projection_benchmark*.png
+benchmark_check*.csv
+benchmark_check*.png
+packed_check*.csv
+packed_check*.png
+run*.csv
+run*.png
+stable_benchmark*.csv
+stable_benchmark*.png
+
+# Keep only the final stable result
+packed_ab_stable_*.csv
+
+# OS-generated files
+Thumbs.db
+.DS_Store
+
+# Experimental recurrent-update work
+fused_kernel/kernels/recurrent_update.py
+fused_kernel/kernels/recurrent_update_inverse_rms.py
+fused_kernel/kernels/tests/test_recurrent_update.py
+fused_kernel/kernels/tests/test_recurrent_update_inverse_rms.py
+fused_recurrent_update_rmsnorm_kernel.py
+Inkling2minikernel.py
+attention_projection_benchmark.csv
