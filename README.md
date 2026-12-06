@@ -146,7 +146,7 @@ This implementation is retained as a validated baseline and fallback.
 Applies RMSNorm independently to each V head:
 
 $$
-\hat{v} = v \cdot \operatorname{rsqrt}\left(\operatorname{mean}(v^2)+\epsilon\right)
+\hat{v} = v \cdot SQRT\left(MEAN(v^2)+\epsilon\right)
 $$
 
 Weighted and weight-free modes are supported.
