@@ -33,7 +33,7 @@ from fused_kernel.kernels.qkv_projection import (
 r"""
 Run with:
 
-python -m pytest .\inkling_kernel\kernels\tests\test_attention_projection.py -x -v
+python -m pytest .\fused_kernel\kernels\tests\test_attention_projection.py -x -v
 """
 
 TEST_LAYOUT = INKLING_2_MINI_LAYOUT
