@@ -119,13 +119,7 @@ fused_kernel/
 
 Computes one FP32 inverse-RMS value per token:
 
-\[
-r_t =
-\frac{1}{
-\sqrt{
-\operatorname{mean}(x_t^2)+\epsilon
-}}
-\]
+\[r_t = \frac{1}{\sqrt{\operatorname{mean}(x_t^2)+\epsilon}}\]
 
 ### `qkv_projection.py`
 
@@ -135,21 +129,15 @@ Applies RMS scaling inside the packed QKV GEMM prologue and produces:
 packed_qkv: [num_tokens, 5120]
 ```
 
-The complete normalised hidden-state tensor is not materialised separately.
+The complete normalized hidden-state tensor is not materialized separately.
 
 ### `qk_clip.py`
 
 Applies independent per-head L2 clipping to Q and K:
 
-\[
-\hat{x}
-=
-x\cdot
-\min\left(
-1,
-\frac{c}{\max(\lVert x\rVert_2,\epsilon)}
-\right)
-\]
+$$
+\hat{x} = x \cdot \min\left(1, \frac{c}{\max(\lVert x\rVert_2,\epsilon)}\right)
+$$
 
 This implementation is retained as a validated baseline and fallback.
 
@@ -157,15 +145,9 @@ This implementation is retained as a validated baseline and fallback.
 
 Applies RMSNorm independently to each V head:
 
-\[
-\hat{v}
-=
-v\cdot
-\operatorname{rsqrt}
-\left(
-\operatorname{mean}(v^2)+\epsilon
-\right)
-\]
+$$
+\hat{v} = v \cdot \operatorname{rsqrt}\left(\operatorname{mean}(v^2)+\epsilon\right)
+$$
 
 Weighted and weight-free modes are supported.
 
@@ -183,67 +165,47 @@ One Triton program owns one complete 128-element head vector.
 
 Integrates the full attention-projection pathway and supports two post-processing modes:
 
-```text
-use_packed_postprocess=False
-```
-
-uses the separate Q/K clipping and V RMSNorm kernels.
-
-```text
-use_packed_postprocess=True
-```
-
-uses the fused packed-QKV post-processing kernel.
+- `use_packed_postprocess=False`: Uses the separate Q/K clipping and V RMSNorm kernels.
+- `use_packed_postprocess=True`: Uses the fused packed-QKV post-processing kernel.
 
 The separate path is retained for correctness regression testing and A/B benchmarking.
 
 ## Correctness Validation
 
-Every custom kernel is compared against an independent PyTorch reference.
+Every custom kernel is verified against an independent PyTorch reference implementation.
 
-The tests cover:
+### Test Coverage
+- **Data Types & Modes:** FP16/BF16 execution; weighted and weight-free V RMSNorm
+- **Input Distributions:** Random, zero, and constant inputs; non-power-of-two token counts
+- **Edge Cases & Stability:** Q/K vectors below/above clipping thresholds; packed Q/K/V region boundaries; `NaN` and `Inf` detection
+- **Equivalence & Shapes:** Output shapes/dtypes; intermediate projection tensors; separate-vs-packed post-processing equivalence; final integrated Q, K, and V outputs
 
-- FP16 and BF16 execution
-- Weighted and weight-free V RMSNorm
-- Random inputs
-- Zero inputs
-- Constant inputs
-- Non-power-of-two token counts
-- Q/K vectors below and above the clipping threshold
-- Packed Q/K/V region boundaries
-- Output shapes and dtypes
-- NaN and infinity detection
-- Separate-versus-packed post-processing equivalence
-- Intermediate attention-projection tensors
-- Final integrated Q, K and V outputs
-
-Run all tests from the repository root:
+### Running Tests
+Run the full test suite from the repository root:
 
 ```powershell
 python -m pytest ./fused_kernel/kernels/tests -v
 ```
 
+---
+
 ## Benchmark Results
 
-Benchmarks were collected using:
+Benchmarks were collected under the following environment and methodology:
 
 | Setting | Value |
-|---|---|
-| GPU | NVIDIA RTX 5090 |
-| Operating system | Windows |
-| Precision | BF16 |
-| Warm-up iterations | 100 |
-| Measured iterations | 1000 |
-| Independent repeats | 9 |
-| Reported statistic | Median |
-| Dispersion statistic | Interquartile range |
-| Inputs | Synthetic tensors |
+| :--- | :--- |
+| **GPU** | NVIDIA RTX 5090 |
+| **Operating System** | Windows |
+| **Precision** | BF16 |
+| **Warm-up Iterations** | 100 |
+| **Measured Iterations** | 1,000 |
+| **Independent Repeats** | 9 |
+| **Reported Statistic** | Median (with Interquartile Range) |
+| **Inputs** | Synthetic tensors |
 
-The stable benchmark evaluated token counts:
+**Evaluated Token Counts:** `1`, `4`, `16`, `32`, `64`, `128`, `256`, `512`
 
-```text
-1, 4, 16, 32, 64, 128, 256, 512
-```
 
 ### Packed post-processing
 
