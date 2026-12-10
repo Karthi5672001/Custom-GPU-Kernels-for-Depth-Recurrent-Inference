@@ -13,6 +13,10 @@ if str(PROJECT_ROOT) in sys.path:
     sys.path.remove(str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT))
 
+REPO_ROOT = PROJECT_ROOT.parent
+if (REPO_ROOT / "fused_kernel").is_dir() and str(REPO_ROOT) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
+
 
 @pytest.fixture(scope="session", autouse=True)
 def configure_pytorch():
