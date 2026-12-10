@@ -301,9 +301,16 @@ are deferred to the Milestone 18 pass.
 * M19 `loop/graph_capture.py`: CUDA Graph capture of one gated
   attention-input visit over static buffers. Replay vs eager forward:
   **0.391 -> 0.097 ms at T=1 (4.0x)**, 0.402 -> 0.164 ms at T=128.
-  Prefill stays eager. Full-pass graphs need the state bank in static
-  in-place buffers (records/clones per visit currently block that);
-  per-visit capture is the validated increment.
+  Prefill stays eager. Update: a graph-capturable
+  `StaticLoopStateBank` (preallocated in-place buffers, shared `v0`)
+  plus `FullScheduleGraph` now capture the **full 48-visit schedule**;
+  fresh-`v0` replay matches eager at every visit (stub-attention
+  outputs). The executor also gained streaming mode
+  (`retain_records=False` + `on_visit` callback) so decode need not
+  retain all visit intermediates. Nsight Compute spot profiles
+  (T=128): down 33.4 us / 52 regs, up 20.3 us / 56 regs, fused
+  82.9 us / 128 regs with 2 spills (0 spills at warps=8/16, but slower
+  at T=512; warps=4 kept). All remain latency-bound (SM 9-22% peak).
 * M20 `kernels/cross_gate_down_fusion.py`: fused cross-pass + Q/K/V
   gate-down (one kernel, messages never materialised; mixture
   recomputed in the projection pass). Warm A/B vs unfused: T=1 equal
@@ -325,9 +332,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **341 passed** (327 through Milestone 17-partial + 11
-fusion tests + 3 CUDA-graph tests). Under the CPU-only system Python the
-same run gives 193 passed / 148 skipped (CUDA kernel tests skip).
+Result (GPU venv): **343 passed** (341 through the M18-M20 stack + static
+bank/streaming test + full-schedule graph test). Under the CPU-only
+system Python the same run gives 194 passed / 149 skipped (CUDA kernel
+tests skip).
 
 The tests also pass when launched from the repository root with:
 
@@ -394,10 +402,11 @@ multiply-and-sum).
 
 ## Next safe action
 
-All kernel milestones through 20 are implemented. Remaining work is
-gated on external artifacts, in order: (1) commit the uncommitted stack
-since bd7b8da in per-milestone commits; (2) obtain checkpoint weights +
-model harness to close the query-mapping verification gate and
-Milestone 17 (logit/greedy agreement); (3) with profiles in hand,
-consider a static-buffer state bank to enable full-pass CUDA Graphs and
-the persistent-kernel experiments — outside the current plan scope.
+All kernel milestones through 20 are implemented and committed through
+a90896f; the static-bank/full-graph increments on top are uncommitted.
+Remaining work is gated on external artifacts: obtain checkpoint weights
++ model harness to close the query-mapping verification gate and
+Milestone 17 (logit/greedy agreement). Optional further performance
+work (outside the original plan scope): persistent multi-layer kernel,
+full-pass graph benchmarking inside the executor benchmark, and
+revisiting grouped-vs-independent gate dispatch at decode sizes.

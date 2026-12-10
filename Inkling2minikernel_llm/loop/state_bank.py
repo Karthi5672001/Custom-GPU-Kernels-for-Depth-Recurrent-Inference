@@ -423,6 +423,217 @@ class LoopStateBank:
         )
 
 
+class StaticLoopStateBank:
+    """Graph-capturable state bank over preallocated static buffers.
+
+    Same transition semantics as :class:`LoopStateBank`, but every tensor
+    is allocated once and updated in place (``add_``/``copy_``/``zero_``),
+    and ``v0`` is shared rather than cloned across pass transitions.
+    A full executor schedule over this bank can therefore be captured
+    into a CUDA graph: replay re-executes the in-place updates on the
+    same buffers.  The caller owns ``v0`` and must pass the same tensor
+    object for the bank's lifetime; the bank never writes to it.
+    """
+
+    def __init__(self, v0: torch.Tensor) -> None:
+        _validate_state_tensor(v0, "v0")
+        self._v0 = v0
+        self._completed_buffers = [
+            torch.zeros_like(v0) for _ in range(4)
+        ]
+        self._completed_count = 0
+        self._active_sum = torch.zeros_like(v0)
+        self._prev_b2 = torch.zeros_like(v0)
+        self._prev_b3 = torch.zeros_like(v0)
+        self._active_block: BlockId | None = BlockId.B1
+        self._active_updates = 0
+        self._pass_idx: int | None = None
+
+    def reset(self) -> None:
+        """Zero all buffers and return to the prelude start state."""
+        for buffer in self._completed_buffers:
+            buffer.zero_()
+        self._prev_b2.zero_()
+        self._prev_b3.zero_()
+        self._active_sum.zero_()
+        self._completed_count = 0
+        self._active_block = BlockId.B1
+        self._active_updates = 0
+        self._pass_idx = None
+
+    # -- read-only views -------------------------------------------------
+    @property
+    def v0(self) -> torch.Tensor:
+        return self._v0
+
+    @property
+    def pass_idx(self) -> int | None:
+        return self._pass_idx
+
+    @property
+    def active_block(self) -> BlockId | None:
+        return self._active_block
+
+    @property
+    def active_sum(self) -> torch.Tensor:
+        return self._active_sum
+
+    @property
+    def active_updates(self) -> int:
+        return self._active_updates
+
+    @property
+    def completed_blocks(self) -> tuple[torch.Tensor, ...]:
+        return tuple(self._completed_buffers[: self._completed_count])
+
+    @property
+    def previous_messages(self) -> FrozenPassMessages | None:
+        if not self._pass_idx:
+            return None
+        return FrozenPassMessages(self._prev_b2, self._prev_b3)
+
+    @property
+    def previous_b2(self) -> torch.Tensor | None:
+        return self._prev_b2 if self._pass_idx else None
+
+    @property
+    def previous_b3(self) -> torch.Tensor | None:
+        return self._prev_b3 if self._pass_idx else None
+
+    # -- transitions -----------------------------------------------------
+    def begin_core_pass(self) -> "StaticLoopStateBank":
+        """Prelude-to-core transition after B1 completes (pass_idx -> 0)."""
+        if self._pass_idx is not None:
+            raise RuntimeError("begin_core_pass called twice")
+        if self._completed_count != 1 or self._active_block != BlockId.B2:
+            raise RuntimeError(
+                "begin_core_pass requires completed B1 and active B2"
+            )
+        self._pass_idx = 0
+        return self
+
+    def start_next_core_pass(self) -> "StaticLoopStateBank":
+        if self._pass_idx is None:
+            raise RuntimeError(
+                "start_next_core_pass requires a core-pass state"
+            )
+        if self._pass_idx + 1 >= NUM_PASSES:
+            raise RuntimeError("core pass 3 has no successor")
+        self.finish_core_pass()
+        self._completed_buffers[1].zero_()
+        self._completed_buffers[2].zero_()
+        self._completed_count = 1
+        self._active_sum.zero_()
+        self._active_updates = 0
+        self._active_block = BlockId.B2
+        self._pass_idx += 1
+        return self
+
+    def finish_core_pass(self) -> FrozenPassMessages:
+        if self._pass_idx is None:
+            raise RuntimeError(
+                "finish_core_pass requires a core-pass state"
+            )
+        if self._completed_count != 3:
+            raise RuntimeError(
+                "finish_core_pass requires completed B1, B2 and B3"
+            )
+        self._prev_b2.copy_(self._completed_buffers[1])
+        self._prev_b3.copy_(self._completed_buffers[2])
+        return FrozenPassMessages(self._prev_b2, self._prev_b3)
+
+    def complete_active_block(self) -> torch.Tensor:
+        if self._active_block is None:
+            raise RuntimeError("no active block to complete")
+        slot = self._completed_buffers[self._completed_count]
+        slot.copy_(self._active_sum)
+        self._completed_count += 1
+        if self._active_block == BlockId.B4:
+            self._active_block = None
+        else:
+            self._active_block = BlockId(self._active_block.value + 1)
+        self._active_sum.zero_()
+        self._active_updates = 0
+        return slot
+
+    def complete_b2(self) -> torch.Tensor:
+        if self._active_block != BlockId.B2:
+            raise RuntimeError("complete_b2 called outside B2")
+        return self.complete_active_block()
+
+    def complete_b3(self) -> torch.Tensor:
+        if self._active_block != BlockId.B3:
+            raise RuntimeError("complete_b3 called outside B3")
+        return self.complete_active_block()
+
+    def update_active_sum(self, update: torch.Tensor, *, layer_idx: int) -> None:
+        _validate_state_tensor(update, "update", reference=self._v0)
+        if self._active_block is None:
+            raise RuntimeError(
+                "cannot update the active sum after B4 has completed"
+            )
+        layer_block = physical_layer_to_block(layer_idx)
+        if layer_block != self._active_block:
+            raise ValueError(
+                f"layer {layer_idx} belongs to {layer_block.name}, "
+                f"but the active block is {self._active_block.name}"
+            )
+        self._active_sum.add_(update)
+        self._active_updates += 1
+
+    # -- sources ----------------------------------------------------------
+    def _require_active_layer(self, layer_idx: int) -> BlockId:
+        if self._active_block is None:
+            raise RuntimeError("no block is currently executing")
+        layer_block = physical_layer_to_block(layer_idx)
+        if layer_block != self._active_block:
+            raise ValueError(
+                f"layer {layer_idx} belongs to {layer_block.name}, "
+                f"but the active block is {self._active_block.name}"
+            )
+        return layer_block
+
+    def visible_sources(self, layer_idx: int) -> torch.Tensor:
+        block = self._require_active_layer(layer_idx)
+        expected_completed = block.value - 1
+        if self._completed_count != expected_completed:
+            raise RuntimeError(
+                f"{block.name} requires {expected_completed} completed "
+                f"blocks, found {self._completed_count}"
+            )
+        sources = [
+            self._v0,
+            *self._completed_buffers[: self._completed_count],
+            self._active_sum,
+        ]
+        return torch.stack(sources, dim=1)
+
+    def current_source_count(self, layer_idx: int) -> int:
+        self._require_active_layer(layer_idx)
+        return _visible_source_count(layer_idx)
+
+    def visible_source_count(self, layer_idx: int) -> int:
+        return self.current_source_count(layer_idx)
+
+    def visible_source_names(self, layer_idx: int) -> tuple[str, ...]:
+        self._require_active_layer(layer_idx)
+        return _visible_source_names(layer_idx)
+
+    def __repr__(self) -> str:
+        active = (
+            self._active_block.name
+            if self._active_block is not None
+            else "none"
+        )
+        return (
+            "StaticLoopStateBank("
+            f"pass_idx={self._pass_idx}, "
+            f"completed={self._completed_count}, "
+            f"active_block={active}, "
+            f"active_updates={self._active_updates})"
+        )
+
+
 # Short alias for callers that use the module name as the class name.
 StateBank = LoopStateBank
 
@@ -430,4 +641,5 @@ __all__ = [
     "FrozenPassMessages",
     "LoopStateBank",
     "StateBank",
+    "StaticLoopStateBank",
 ]

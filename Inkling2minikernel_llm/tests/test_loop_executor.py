@@ -248,6 +248,49 @@ def test_block_sums_and_frozen_bank_values():
     assert torch.equal(bank.active_sum, torch.zeros_like(bank.active_sum))
 
 
+def test_static_bank_schedule_matches_and_streaming_mode():
+    dtype = torch.float32
+    params = _params_by_layer(dtype)
+
+    # Static-bank eager schedule: same stub block sums as the clone bank.
+    static_executor = LoopExecutor(
+        params, _stub_attention, _stub_moe, LoopFeatureFlags()
+    )
+    v0 = _rand((2, D), dtype, seed=999)
+    static_records, static_bank = static_executor.run_full_schedule(
+        v0, use_static_bank=True
+    )
+    assert len(static_records) == 48
+    torch.testing.assert_close(
+        static_bank.completed_blocks[3],
+        torch.full_like(static_bank.completed_blocks[3], 64.5),
+        rtol=0.0,
+        atol=1e-5,
+    )
+
+    # Streaming mode: no retained records, callback sees all 48 visits.
+    streamed_packed = []
+
+    def on_visit(record):
+        streamed_packed.append(record.attention.packed_qkv.clone())
+
+    streaming_executor = LoopExecutor(
+        params,
+        _stub_attention,
+        _stub_moe,
+        LoopFeatureFlags(),
+        on_visit=on_visit,
+    )
+    records, _ = streaming_executor.run_full_schedule(
+        v0, retain_records=False
+    )
+    assert records == []
+    assert len(streamed_packed) == 48
+    assert torch.equal(
+        streamed_packed[-1], static_records[-1].attention.packed_qkv
+    )
+
+
 def test_all_records_finite():
     records, bank = _run()
     for record in records:

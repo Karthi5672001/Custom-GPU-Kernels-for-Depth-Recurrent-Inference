@@ -6,8 +6,16 @@ import pytest
 import torch
 
 from loop.contract import CONTRACT
-from loop.graph_capture import AttentionInputGraph, attention_input_forward
-from loop.loop_executor import LayerParams
+from loop.graph_capture import (
+    AttentionInputGraph,
+    FullScheduleGraph,
+    attention_input_forward,
+)
+from loop.loop_executor import (
+    LayerParams,
+    LoopExecutor,
+    LoopFeatureFlags,
+)
 
 D = CONTRACT.hidden_size
 R = CONTRACT.gate_rank
@@ -98,6 +106,82 @@ def test_graph_replay_with_fresh_inputs():
     eager1 = attention_input_forward(sources, prev_b2, prev_b3, params)
     torch.testing.assert_close(
         replayed3["packed_qkv"], eager1["packed_qkv"], rtol=2e-2, atol=2e-2
+    )
+
+
+@requires_cuda
+def test_full_schedule_graph_replay_matches_eager():
+    dtype = torch.bfloat16
+    params = _params(dtype, seed=400)
+    params_by_layer = {layer: params for layer in range(24)}
+    flags = LoopFeatureFlags(
+        use_custom_attnres_read=True,
+        use_custom_cross_pass_read=True,
+        use_custom_message_gate=True,
+        use_custom_loop_qkv=True,
+        use_packed_qkv_postprocess=True,
+    )
+
+    def stub_attention(visit, inputs):
+        return torch.full_like(
+            inputs.current_mix, float(visit.layer_idx + 1)
+        )
+
+    def stub_moe(visit, inputs):
+        return torch.full_like(
+            inputs.moe_input, -0.5 * float(visit.layer_idx + 1)
+        )
+
+    executor = LoopExecutor(
+        params_by_layer, stub_attention, stub_moe, flags
+    )
+    v0 = _rand((1, D), dtype, seed=401)
+
+    eager_records, eager_bank = executor.run_full_schedule(
+        v0, use_static_bank=True
+    )
+    eager_packed = [r.attention.packed_qkv.clone() for r in eager_records]
+    eager_moe = [r.moe.moe_input.clone() for r in eager_records]
+
+    graph = FullScheduleGraph(executor, v0)
+    records, bank = graph.replay()
+
+    assert len(records) == 48
+    torch.testing.assert_close(
+        bank.completed_blocks[3],
+        torch.full_like(bank.completed_blocks[3], 64.5),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    for record, exp_packed, exp_moe in zip(
+        records, eager_packed, eager_moe
+    ):
+        torch.testing.assert_close(
+            record.attention.packed_qkv, exp_packed, rtol=2e-2, atol=2e-2
+        )
+        torch.testing.assert_close(
+            record.moe.moe_input, exp_moe, rtol=2e-2, atol=2e-2
+        )
+
+    # Fresh-input replay must track a fresh eager run.
+    v0_fresh = _rand((1, D), dtype, seed=402)
+    fresh_records, _ = executor.run_full_schedule(
+        v0_fresh, use_static_bank=True
+    )
+    fresh_packed = [
+        r.attention.packed_qkv.clone() for r in fresh_records
+    ]
+    replayed_records, _ = graph.replay(v0_fresh)
+    for record, exp_packed in zip(replayed_records, fresh_packed):
+        torch.testing.assert_close(
+            record.attention.packed_qkv, exp_packed, rtol=2e-2, atol=2e-2
+        )
+
+    torch.testing.assert_close(
+        eager_bank.completed_blocks[3],
+        torch.full_like(eager_bank.completed_blocks[3], 64.5),
+        rtol=2e-2,
+        atol=2e-2,
     )
 
 

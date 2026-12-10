@@ -22,7 +22,12 @@ from kernels.loop_qkv_projection import loop_qkv_projection
 from kernels.message_gate import message_gate
 from kernels.qkv_stream_inverse_rms import qkv_stream_inverse_rms
 from loop.contract import CrossPassStream
-from loop.loop_executor import LayerParams, _postprocess, LoopFeatureFlags
+from loop.loop_executor import (
+    LayerParams,
+    LoopExecutor,
+    LoopFeatureFlags,
+    _postprocess,
+)
 
 
 def attention_input_forward(
@@ -167,7 +172,57 @@ class AttentionInputGraph:
         return self._outputs
 
 
+class FullScheduleGraph:
+    """CUDA Graph capture of one full 48-visit executor schedule.
+
+    The executor runs over a :class:`StaticLoopStateBank` sharing one
+    static ``v0`` tensor, so replay with fresh ``v0`` (copied into the
+    static buffer) re-executes the whole schedule correctly.  Records
+    and the bank returned by :meth:`replay` reference graph-owned static
+    tensors that the next replay overwrites -- clone anything retained.
+    """
+
+    def __init__(
+        self,
+        executor: "LoopExecutor",
+        v0: torch.Tensor,
+    ) -> None:
+        if not v0.is_cuda:
+            raise ValueError("v0 must be a CUDA tensor")
+
+        self._executor = executor
+        self._v0 = v0.detach().clone()
+
+        # Warm up compilation/autotuning before capture.
+        for _ in range(2):
+            executor.run_full_schedule(
+                self._v0, use_static_bank=True, retain_records=False
+            )
+        torch.cuda.synchronize()
+
+        self._graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self._graph):
+            self._records, self._bank = executor.run_full_schedule(
+                self._v0, use_static_bank=True, retain_records=True
+            )
+
+    def replay(
+        self, v0: torch.Tensor | None = None
+    ) -> tuple[list, object]:
+        """Replay the captured schedule, optionally with fresh ``v0``."""
+        if v0 is not None:
+            if v0.shape != self._v0.shape:
+                raise ValueError(
+                    f"v0 shape {tuple(v0.shape)} does not match captured "
+                    f"shape {tuple(self._v0.shape)}"
+                )
+            self._v0.copy_(v0)
+        self._graph.replay()
+        return self._records, self._bank
+
+
 __all__ = [
     "AttentionInputGraph",
+    "FullScheduleGraph",
     "attention_input_forward",
 ]

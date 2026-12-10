@@ -38,7 +38,7 @@ from loop.contract import (
     CrossPassStream,
     validate_pass_for_layer,
 )
-from loop.state_bank import LoopStateBank
+from loop.state_bank import LoopStateBank, StaticLoopStateBank
 from loop.visit_index import Visit, make_visit
 from reference.attnres_read_reference import attnres_read_reference
 from reference.cross_pass_read_reference import cross_pass_read_reference
@@ -486,18 +486,21 @@ class LoopExecutor:
         attention_fn: AttentionFn,
         moe_fn: MoeFn,
         flags: LoopFeatureFlags | None = None,
+        on_visit: Callable[[VisitRecord], None] | None = None,
     ) -> None:
         self._params = dict(params_by_layer)
         self._attention_fn = attention_fn
         self._moe_fn = moe_fn
         self._flags = flags or LoopFeatureFlags()
+        self._on_visit = on_visit
 
     def _run_visit(
         self,
-        bank: LoopStateBank,
+        bank,
         layer_idx: int,
         pass_idx: int,
         records: list[VisitRecord],
+        retain_records: bool = True,
     ) -> None:
         params = self._params[layer_idx]
         visit = make_visit(layer_idx, pass_idx)
@@ -519,34 +522,58 @@ class LoopExecutor:
         moe_output = self._moe_fn(visit, moe_inputs)
         bank.update_active_sum(moe_output, layer_idx=layer_idx)
 
-        records.append(
-            VisitRecord(
-                visit=visit,
-                attention=attention_inputs,
-                moe=moe_inputs,
-            )
+        record = VisitRecord(
+            visit=visit,
+            attention=attention_inputs,
+            moe=moe_inputs,
         )
+        if retain_records:
+            records.append(record)
+        if self._on_visit is not None:
+            self._on_visit(record)
 
     def run_full_schedule(
-        self, v0: torch.Tensor
+        self,
+        v0: torch.Tensor,
+        *,
+        use_static_bank: bool = False,
+        retain_records: bool = True,
     ) -> tuple[list[VisitRecord], LoopStateBank]:
-        """Run prelude + three core passes + coda (48 visits)."""
+        """Run prelude + three core passes + coda (48 visits).
+
+        With ``use_static_bank=True`` the schedule runs over a
+        :class:`StaticLoopStateBank` sharing the caller's ``v0`` tensor
+        (graph-capturable; see loop/graph_capture.py).  With
+        ``retain_records=False`` visit records are streamed to the
+        ``on_visit`` callback instead of accumulated (decode mode).
+        """
         records: list[VisitRecord] = []
-        bank = LoopStateBank(v0)
+        if use_static_bank:
+            bank: LoopStateBank | StaticLoopStateBank = (
+                StaticLoopStateBank(v0)
+            )
+        else:
+            bank = LoopStateBank(v0)
 
         for layer_idx in range(0, CORE_START):
-            self._run_visit(bank, layer_idx, 0, records)
+            self._run_visit(bank, layer_idx, 0, records, retain_records)
         bank.complete_active_block()  # B1 completed
 
-        # Enter core pass 1 as a core-pass bank (pass_idx=0) reusing the
-        # prelude's v0 and completed B1.
-        bank = LoopStateBank.start_core_pass(
-            bank.v0, bank.completed_blocks[0], pass_idx=0
-        )
+        if use_static_bank:
+            assert isinstance(bank, StaticLoopStateBank)
+            bank.begin_core_pass()
+        else:
+            # Enter core pass 1 as a core-pass bank (pass_idx=0) reusing
+            # the prelude's v0 and completed B1.
+            bank = LoopStateBank.start_core_pass(
+                bank.v0, bank.completed_blocks[0], pass_idx=0
+            )
 
         for pass_idx in range(NUM_PASSES):
             for layer_idx in range(CORE_START, CORE_END):
-                self._run_visit(bank, layer_idx, pass_idx, records)
+                self._run_visit(
+                    bank, layer_idx, pass_idx, records, retain_records
+                )
                 if layer_idx == CORE_START + 5:
                     bank.complete_b2()
                 if layer_idx == CORE_END - 1:
@@ -555,7 +582,7 @@ class LoopExecutor:
                 bank = bank.start_next_core_pass()
 
         for layer_idx in range(CORE_END, CONTRACT.num_physical_layers):
-            self._run_visit(bank, layer_idx, 0, records)
+            self._run_visit(bank, layer_idx, 0, records, retain_records)
         bank.complete_active_block()  # B4 completed
 
         return records, bank
