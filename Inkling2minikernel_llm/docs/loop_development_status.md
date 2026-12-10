@@ -83,8 +83,8 @@ Covered:
 * pass reset to `[v0, B1, zero active B2]`;
 * frozen previous-pass B2/B3;
 * no alias between the frozen bank and current-pass tensors;
-* source ordering and entrance source counts 2, 3, 3, 4 at layers 6, 11,
-  12 and 17;
+* source ordering and source counts 3, 3, 4, 4 at layers 6, 11, 12 and 17
+  (zero active block included at block starts);
 * validation of shapes, dtypes, wrong-block updates and wrong-block reads.
 
 ## Milestone 3 — current-depth AttnRes reference
@@ -104,7 +104,8 @@ Status: implemented and validated on GPU.
 * `benchmarks/benchmark_attnres_read.py`
 
 Design: one program per token; the source count is compile-time specialised
-(`S ∈ {2,3,4,5}`, plus `S = 1` for prelude layer 0). Sources are streamed in
+(`S ∈ {2,3,4,5}` at every layer; the zero active block at a block's first
+layer is included). Sources are streamed in
 1024-wide hidden chunks twice — once for sum-of-squares/raw-dot statistics
 (score = `inv_rms · (v·q) / √d`, algebraically equal to the reference form),
 once for the weighted mix — so normalised sources are never materialised.
@@ -126,6 +127,195 @@ RTX 5090): Triton ≈ 0.019 ms flat across `T ∈ {1..512}`, `S ∈ {2..5}`
 reference ≈ 0.175 ms, speedup ≈ **9.0–9.7×** at every shape including the
 primary decode sizes. Full table: `results/benchmark_attnres_read.csv`.
 
+## Milestone 5 — cross-pass reader reference
+
+Status: implemented and tested (not yet committed as a separate milestone;
+sits on top of the uncommitted active-source correction).
+
+* `reference/cross_pass_read_reference.py`
+* `tests/test_cross_pass_read_reference.py` (33 tests)
+* `CrossPassStream` enum (Q=0, K=1, V=2, MOE=3) in `loop/contract.py`
+
+The reference normalises B2/B3 once (FP32), computes all eight scores,
+per-stream two-element softmaxes, and the four messages. Measured max
+errors vs an independently written per-stream plain expression over
+`T ∈ {1,4,17,128}`: FP32 messages 1.8e-6, scores 1.1e-6, weights 3.6e-7;
+BF16 messages 7.8e-3 (1 ULP at magnitude 1.0; BF16 tolerance rtol/atol
+2e-2, scores/weights stay FP32-tight). Covers identical/zero sources,
+identical queries, strongly favouring queries, extreme score saturation
+(weights exactly [1, 0], finite), positive-rescaling invariance (measured
+deviation 1.7e-5 from the epsilon term at scale 0.25), and source-order
+swap semantics (columns swap, messages invariant).
+
+## Checkpoint query ordering — verification gate
+
+Status: **CONTRACTUAL, NOT CHECKPOINT-VERIFIED** (see
+`docs/checkpoint_mapping.md`). No checkpoint weights exist in this repo, so
+the raw shapes/stream orderings of `middle_cycle_cross_pass_queries` and
+`middle_cycle_cross_pass_kv_queries` are unknown. `reference/query_mapping.py`
+refuses to assume a concatenation order: conversion to `[12, 4, 2304]`
+requires an explicit declared `RawQueryLayout` per raw tensor (from future
+checkpoint inspection) and validates that the layouts partition
+Q/K/V/MOE exactly once. Core-local 0-11 ↔ physical 6-17 mapping and
+pass-invariant per-visit query slicing are implemented and tested
+(`tests/test_query_mapping.py`, 9 tests, synthetic layouts only). The
+Milestone 5 reference and the Milestone 6 kernel use synthetic queries
+already in internal `[Q, K, V, MOE]` order and are unaffected.
+
+## Milestone 6 — fused four-way cross-pass Triton reader
+
+Status: implemented and validated on GPU; no separate commit yet (sits on
+top of the uncommitted Milestone 5 + query-mapping work).
+
+* `kernels/cross_pass_read.py`
+* `tests/test_cross_pass_read.py` (28 tests)
+* `benchmarks/benchmark_cross_pass_read.py`,
+  `results/benchmark_cross_pass_read.csv`
+
+Design: one program per token. Each source is streamed in 1024-wide chunks
+once for FP32 sum-of-squares + four raw query dots (via a `[4, BLOCK]`
+dot tile), then stable per-stream two-value softmaxes are formed, then
+both sources are streamed again into a `[4, BLOCK]` mix tile. Normalised
+B2/B3 are never materialised in production mode; debug mode optionally
+returns FP32 scores/weights `[T, 4, 2]`.
+
+Correctness vs the Milestone 5 reference (`T ∈ {1,4,17,128}`, FP32/BF16,
+plus all Milestone 5 edge cases): FP32 messages max err 1.1e-6, scores
+7.2e-7, weights 2.4e-7; BF16 messages 7.8e-3 (1 ULP). B2/B3 statistics are
+checked directly via implied inverse-RMS recovered from kernel scores.
+
+Profiling (Triton `CompiledKernel` metadata, BF16, chunk 1024, warps 8):
+**60 registers/thread, 0 spills, 4096 B shared**; theoretical
+register-limited occupancy 0.667 assuming 65536 registers / 1536 threads
+per SM (not an Nsight measurement).
+
+Benchmarks (RTX 5090, BF16, warm-up 100 / iterations 1000 / repeats 9 for
+warm; 256 MiB cache-thrash buffer between calls for cold):
+
+| Mode | Triton | Eager fused | Eager independent ×4 | torch.compile |
+|---|---:|---:|---:|---:|
+| Warm (median, all T) | ~0.019-0.020 ms | ~0.18-0.19 ms | ~0.62-0.67 ms | ~0.066-0.078 ms |
+| Cold (median, all T) | ~0.030-0.034 ms | ~0.21-0.22 ms | ~0.65-0.67 ms | ~0.086-0.093 ms |
+
+Triton speedup vs eager fused: warm 9.1-9.6×, cold 6.6-7.0×. Warm numbers
+are launch-bound with L2-resident inputs; cold numbers (L2 thrashed
+between calls) are the ones to use for any bandwidth reasoning. Full
+table with IQRs: `results/benchmark_cross_pass_read.csv`.
+
+## Milestone 7 — single message-gate reference
+
+Status: implemented and tested (uncommitted, on top of Milestones 5-6).
+
+* `reference/message_gate_reference.py`
+* `tests/test_message_gate_reference.py` (24 tests)
+
+Implements the exact single-gate equations (parameter-free RMSNorm of both
+inputs, rank-64 bottleneck `P`, `kappa = 1 - tanh(Fz)`,
+`gamma = tanh(Gz)`, `mixed = kappa*x + gamma*m`) in FP32, returning all
+eight intermediates. No bias parameters exist in the signature; a
+zero-weights test proves `mixed == x` exactly. Covers zero current/message,
+saturating controllers (κ→0/2, γ→±1), random real-size tensors
+(T ∈ {1,4,17,128} × FP32/BF16) against an independent einsum formulation,
+and validation. BF16 outputs (x_norm, m_norm, mixed) use 2e-2 tolerance
+(1-ULP scale, consistent with prior kernels); FP32 internals stay tight.
+
+## Milestones 8–12 — gate kernels, three-gate path, inverse-RMS, loop QKV
+
+Status: implemented and validated on GPU (uncommitted).
+
+* M8 `kernels/message_gate_down.py`: parameter-free RMSNorms + implicit
+  concatenation + `P` in column blocks; no `[T,4608]` materialised.
+  `z` output FP32 (bottleneck stays unrounded between kernels). FP32 err
+  vs reference 1.4e-6; 52 regs, 0 spills.
+* M9 `kernels/message_gate_up_mix.py`: rank-blocked `Fz`/`Gz` with
+  `kappa = 1 - tanh(Fz)`, `gamma = tanh(Gz)` epilogue (clamped algebraic
+  tanh, exact saturation in FP32); κ/γ not materialised in production.
+  FP32 mixed err 1.7e-6, BF16 0.0156; 58 regs, 0 spills.
+* M10 `kernels/message_gate.py`: composed single gate; independent
+  three-gate path (3× single) and grouped batched path (stream-generic
+  down/up kernels). Grouped ≡ independent exactly (same kernels);
+  grouped is ~3× faster at T=1 (0.050 vs 0.157 ms) and T=128, but slower
+  at T=512 (0.277 vs 0.190 ms) — keep independent as default pending M18.
+* M11 `kernels/qkv_stream_inverse_rms.py`: `[T,3]` FP32 stream statistics
+  (weights applied at projection time in M12). Err 1.2e-7.
+* M12 `kernels/loop_qkv_projection.py`: three stream GEMMs (own kernel,
+  baseline-identical results) packed into `[T,5120]` with per-stream
+  inv-RMS stride handling (bug found & fixed via sliced-input tests).
+  FP32 err vs plain 3.7e-3 is TF32 `tl.dot` accumulation, identical to
+  the validated baseline kernel. Packed output verified end-to-end
+  through the preserved baseline `packed_qkv_postprocess` (exact match
+  vs manual plain postprocess; the baseline's own `reference_qkv`
+  helper is broken upstream — `clip_qk` called with one argument — and
+  was left untouched).
+
+Benchmarks (warm, BF16, `results/benchmark_message_gate.csv`): gate_down
+~0.024-0.028 ms, gate_up_mix ~0.027-0.031 ms, single_gate ~0.047-0.059 ms,
+stream_inverse_rms ~0.014-0.016 ms, loop_qkv ~0.087-0.131 ms across
+T=1..512 (launch-bound at decode sizes). Cold-cache numbers for this path
+are deferred to the Milestone 18 pass.
+
+## Milestones 13–17 — integration, executor, expansion, model gate
+
+* M13 (`tests/test_loop_layer_integration.py`): layer 6 pass 2 attention
+  input built end-to-end (AttnRes → cross-pass → Q/K/V gates → stream
+  inverse-RMS → loop QKV → packed postprocess) with **all 14
+  intermediates compared** against the references, in both reference
+  mode (CPU, BF16) and kernel mode (GPU, BF16).
+* M14: MoE input after applying a known attention output to the bank;
+  regression-guarded against the pre-attention-mix reuse error.
+* M15 `loop/loop_executor.py`: full 48-visit schedule over the state
+  bank with injected attention/MoE callables, feature flags with
+  reference fallbacks, explicit prelude→core-pass-1 bank transition,
+  pass resets, and frozen-bank handling. One real executor bug was
+  caught by tests (generic prelude bank has no pass_idx) and fixed.
+* M16: expansion validated within the executor tests — staged positions
+  (layer 6 pass 2 first core-recurrent visit, pass boundaries, coda
+  last), hand-computed block sums from stub outputs (B2=28.5, B3=46.5,
+  B4=64.5 for the stub arithmetic), frozen previous bank values.
+* M17: **BLOCKED for true model-level correctness.** No checkpoint or
+  model harness (embedding, attention compute, MoE experts, final norm,
+  LM head) exists in this repo, and inventing those equations is
+  prohibited. The strongest available substitute is implemented:
+  kernel-mode vs reference-mode executor records agree on packed QKV,
+  processed Q/K/V and MoE inputs at **all 48 visits**
+  (`test_kernel_mode_matches_reference_mode_all_48_visits`). Final
+  hidden/logit/greedy-token agreement remains open until weights and
+  the model code are available; per the stop conditions, do not claim
+  model-level compatibility before that comparison exists.
+
+## Milestones 18–20 — benchmarking, CUDA Graphs, fusion
+
+* M18 `benchmarks/benchmark_loop_executor.py` +
+  `results/benchmark_loop_executor.csv`: one-visit kernel-vs-reference
+  (0.69-0.71 ms vs 2.57-2.63 ms warm at all T), full 48-visit schedule
+  (kernel 26.4 ms @T=1 / 29.4 ms @T=128 vs reference 89.1 / 101.4 ms,
+  ~3.4x), **1414 kernel launches per full schedule**, peak VRAM during
+  a profiled run 334 MiB @T=1 / 879 MiB @T=128 (records retain all
+  visit intermediates; a streaming executor would hold far less).
+  Cold-cache (256 MiB thrash): gate_down 0.056-0.062 ms, loop_qkv
+  0.132-0.184 ms at T=1/128. Nsight Compute spot profile of the
+  cross-pass kernel at T=128: 6.72 us duration, 60 regs/thread,
+  DRAM 11.1% and SM 8.7% of peak — latency/launch-bound, consistent
+  with the flat warm timings. Tensor Core utilisation not applicable
+  (no tl.dot in this kernel).
+* M19 `loop/graph_capture.py`: CUDA Graph capture of one gated
+  attention-input visit over static buffers. Replay vs eager forward:
+  **0.391 -> 0.097 ms at T=1 (4.0x)**, 0.402 -> 0.164 ms at T=128.
+  Prefill stays eager. Full-pass graphs need the state bank in static
+  in-place buffers (records/clones per visit currently block that);
+  per-visit capture is the validated increment.
+* M20 `kernels/cross_gate_down_fusion.py`: fused cross-pass + Q/K/V
+  gate-down (one kernel, messages never materialised; mixture
+  recomputed in the projection pass). Warm A/B vs unfused: T=1 equal
+  (0.0477 vs 0.0479 ms), T=4 0.0495 vs 0.0620, T=128 0.0655 vs 0.0793,
+  T=512 0.0951 vs 0.1456 (1.53x). Cold: T=1 fused slower (0.101 vs
+  0.079 ms), T=128 equal. Analytic traffic (excl. P reads) is higher
+  fused (30.7 vs 18.9 MB @T=512) due to mixture recomputation.
+  Verdict: retained as an opt-in warm/decode path; unfused composition
+  remains the executor default. Gate-up→inverse-RMS fusion was not
+  pursued: inverse-RMS needs a whole-row reduction the chunked up
+  kernel cannot finish in its epilogue.
+
 ## Tests
 
 Commands:
@@ -135,9 +325,9 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **145 passed** (105 reference/state/contract + 40 kernel
-tests). Under the CPU-only system Python the same run gives 57 passed /
-39 skipped in `test_attnres_read.py` (CUDA kernel tests skip).
+Result (GPU venv): **341 passed** (327 through Milestone 17-partial + 11
+fusion tests + 3 CUDA-graph tests). Under the CPU-only system Python the
+same run gives 193 passed / 148 skipped (CUDA kernel tests skip).
 
 The tests also pass when launched from the repository root with:
 
@@ -170,30 +360,44 @@ multiply-and-sum).
 
 ## Known limitations and decisions
 
-1. **Source-count interpretation.** At the first layer of a block the active
-   sum is zero and omitted from the visible sources, matching the explicit
-   pass reset to `[v0, B1]`. From the second layer of the block onward the
-   active sum is visible. Entrance counts are B2: 2/3, B3: 3/4, B4: 4/5 and
-   the four required core checks are 2, 3, 3, 4 at layers 6, 11, 12, 17.
-   Prelude layer 0 has `S = 1` and is outside the `S ∈ {2,3,4,5}` kernel fast
-   path. This is documented in `loop_contract.md`.
+1. **Active-source semantics (verified decision).** The active block sum is
+   always a visible source, including the zero vector at a block's first
+   layer. Counts are constant per block (B1=2, B2=3, B3=4, B4=5; layers
+   6/11/12/17 → 3, 3, 4, 4; layer 0 → 2). An earlier omit-zero-at-block-start
+   interpretation was **wrong**: the zero source scores 0 but its `exp(0)`
+   enters the softmax denominator, so omission rescales every mixture at
+   block-start layers. Evidence: the specification's exhaustive
+   `S ∈ {2,3,4,5}` specialisation (true at every layer only under
+   inclusion) and the layer-0 equation (`v0` + zero active). No pre-existing
+   model reference implementation exists in this repo to inspect — the
+   recurrent-update files are unrelated — so this rests on the supplied
+   specification, pinned by `tests/test_active_source_semantics.py`. If
+   authoritative model code becomes available and differs, this is the
+   first thing to re-check. Documented in `loop_contract.md`.
 2. No checkpoint has been loaded; query order and gate orientations are
    contractual, not yet verified against weights.
 3. The state bank stores sums in the input dtype. No FP32 master accumulation
    is performed in the reference.
 4. The state bank snapshots at block boundaries. This prioritises alias safety
    over reference-path memory traffic.
-5. Only the AttnRes Triton kernel exists so far. No CUDA Graph, fusion
-   experiment (e.g. folding inverse-RMS into the mix sweep or a single-sweep
-   variant) or model-level integration has been attempted. The kernel reads
-   each source twice (statistics sweep + mix sweep); a one-sweep variant
-   would need whole-vector registers or SRAM staging and must be measured
-   against this validated baseline before replacing it.
+5. AttnRes, cross-pass, gate down/up, stream inverse-RMS and loop-QKV
+   kernels exist and are wired through the loop executor at the input-
+   construction level; no CUDA Graph or fusion experiment (e.g.
+   single-sweep variants) has been attempted yet, and true model-level
+   integration awaits checkpoint weights (Milestone 17 gate).
+   Several kernels read inputs twice (statistics + projection sweeps);
+   one-sweep variants must be measured against these baselines first.
+   Grouped three-gate path is slower than independent at T=512 in warm
+   benchmarks (see Milestones 8-12 section).
 6. Nsight Compute profiling (spills/occupancy/memory throughput) has not
    been run; spill status comes from Triton compiled-kernel metadata.
 
 ## Next safe action
 
-Milestone 5: implement and test the cross-pass reader PyTorch reference
-(`reference/cross_pass_read_reference.py`) with query order Q/K/V/MoE,
-before writing the fused four-way Triton reader (Milestone 6).
+All kernel milestones through 20 are implemented. Remaining work is
+gated on external artifacts, in order: (1) commit the uncommitted stack
+since bd7b8da in per-milestone commits; (2) obtain checkpoint weights +
+model harness to close the query-mapping verification gate and
+Milestone 17 (logit/greedy agreement); (3) with profiles in hand,
+consider a static-buffer state bank to enable full-pass CUDA Graphs and
+the persistent-kernel experiments — outside the current plan scope.
