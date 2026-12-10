@@ -298,6 +298,70 @@ def main() -> None:
             }
         )
 
+    # ---- 2b. Streaming vs retained peak VRAM (full schedule). ----
+    for num_tokens in (128,):
+        v0_vram = _rand((num_tokens, D), seed=55)
+        sync_executor = LoopExecutor(
+            params_by_layer, _stub_attention, _stub_moe, KERNEL_FLAGS
+        )
+
+        torch.cuda.reset_peak_memory_stats()
+        sync_executor.run_full_schedule(
+            v0_vram, use_static_bank=True, retain_records=True
+        )
+        torch.cuda.synchronize()
+        retained_peak = torch.cuda.max_memory_allocated() / (1024 * 1024)
+
+        visit_count = 0
+
+        def counting_callback(record):
+            nonlocal visit_count
+            visit_count += 1
+
+        streaming_executor = LoopExecutor(
+            params_by_layer,
+            _stub_attention,
+            _stub_moe,
+            KERNEL_FLAGS,
+            on_visit=counting_callback,
+        )
+        torch.cuda.reset_peak_memory_stats()
+        streaming_executor.run_full_schedule(
+            v0_vram, use_static_bank=True, retain_records=False
+        )
+        torch.cuda.synchronize()
+        streaming_peak = torch.cuda.max_memory_allocated() / (1024 * 1024)
+        print(
+            f"streaming_vram T={num_tokens}: retained peak "
+            f"{retained_peak:.1f} MiB vs streaming peak "
+            f"{streaming_peak:.1f} MiB (visits seen by callback: "
+            f"{visit_count})"
+        )
+        rows.append(
+            {
+                "section": "streaming_vram",
+                "num_tokens": num_tokens,
+                "dtype": "bfloat16",
+                "mode": "profile",
+                "implementation": "retained_records",
+                "median_ms": "",
+                "iqr_ms": "",
+                "extra": f"peak_vram_mib={retained_peak:.1f}",
+            }
+        )
+        rows.append(
+            {
+                "section": "streaming_vram",
+                "num_tokens": num_tokens,
+                "dtype": "bfloat16",
+                "mode": "profile",
+                "implementation": "streaming",
+                "median_ms": "",
+                "iqr_ms": "",
+                "extra": f"peak_vram_mib={streaming_peak:.1f} visits={visit_count}",
+            }
+        )
+
     # ---- 3. CUDA Graph replay vs eager forward (one visit). ----
     for num_tokens in (1, 128):
         sources = _rand((num_tokens, 3, D), seed=61)

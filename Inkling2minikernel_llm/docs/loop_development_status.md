@@ -333,6 +333,19 @@ are deferred to the Milestone 18 pass.
   loop-QKV GEMM launch 34.7 us/60 regs with tensor-pipe 8.6% of peak
   (captured launch landed in the autotune window; treat as indicative).
 
+## Checkpoint inspection tooling (pre-download prep)
+
+`reference/checkpoint_inspect.py` parses safetensors and GGUF headers
+(streaming reads, no weight loading) and lists tensor names/shapes/
+dtypes plus cross-pass query candidates:
+`python -m reference.checkpoint_inspect <path>`. It is ready for the
+Inkling 2 Mini Q8 download in progress; synthetic-file tests only so
+far (real-file verification pending arrival). Streaming executor mode
+measured: peak VRAM for a full T=128 schedule drops from 879 MiB
+(retained records) to 353 MiB (streaming callback). FP16 and
+extreme-scaling (1e4 / 1e-4) spot tests pass for AttnRes, cross-pass
+and composed gate kernels.
+
 ## Tests
 
 Commands:
@@ -342,9 +355,9 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **345 passed** (343 + dispatch/large-T fusion tests).
-Under the CPU-only system Python the same run gives 194 passed /
-151 skipped (CUDA kernel tests skip).
+Result (GPU venv): **357 passed** (345 + 6 checkpoint-inspection tests +
+6 FP16/extreme-value tests). Under the CPU-only system Python the same
+run gives 200 passed / 157 skipped (CUDA kernel tests skip).
 
 The tests also pass when launched from the repository root with:
 

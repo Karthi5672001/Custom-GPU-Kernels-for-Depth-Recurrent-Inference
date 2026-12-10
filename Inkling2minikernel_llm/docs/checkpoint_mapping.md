@@ -79,6 +79,11 @@ Until these are answered from real weights, the status stays
 **CONTRACTUAL, NOT CHECKPOINT-VERIFIED**, and the cross-pass reference /
 kernel work uses synthetic queries already in `[Q, K, V, MOE]` order.
 
+Inspection tooling is ready (`reference/checkpoint_inspect.py`):
+`python -m reference.checkpoint_inspect <path>` prints all tensor
+names/shapes/dtypes and the cross-pass query candidates for both
+safetensors and GGUF files, without loading tensor data.
+
 ## Message-gate weights
 
 No bias is present.
