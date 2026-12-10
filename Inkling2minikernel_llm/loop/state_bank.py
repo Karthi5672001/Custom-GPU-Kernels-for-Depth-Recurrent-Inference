@@ -20,14 +20,15 @@ consumed.
 
 Source semantics
 ----------------
-The current-depth AttnRes source list at layer ``L`` in block ``Bk`` is::
+The current-depth AttnRes source list at every layer of block ``Bk`` is::
 
-    first layer: [v0, B1, ..., B(k-1)]
-    later layer: [v0, B1, ..., B(k-1), active_Bk]
+    [v0, B1, ..., B(k-1), active_Bk]
 
-The active block is zero at the first layer of a block and is omitted until
-at least one layer has updated it.  Entrance counts are therefore 1/2 for B1,
-2/3 for B2, 3/4 for B3 and 4/5 for B4.
+The active block sum is always included, even when it is still the zero
+vector at the first layer of a block.  It normalises to zero and scores 0,
+but its ``exp(0)`` term still enters the softmax denominator, so omitting
+it would change the mixture.  Counts are therefore constant per block:
+B1=2, B2=3, B3=4, B4=5 at every layer.
 """
 
 from __future__ import annotations
@@ -366,9 +367,9 @@ class LoopStateBank:
     def visible_sources(self, layer_idx: int) -> torch.Tensor:
         """Return the current source list as ``[T, S, d]``.
 
-        The active sum is included only after at least one layer has updated
-        it.  The returned tensor is a fresh allocation and preserves source
-        order ``[v0, completed blocks..., active]``.
+        The active sum is always the last source, including when it is still
+        zero at the first layer of a block.  The returned tensor is a fresh
+        allocation preserving order ``[v0, completed blocks..., active]``.
         """
         block = self._require_active_layer(layer_idx)
 
@@ -379,9 +380,7 @@ class LoopStateBank:
                 f"blocks, found {len(self._completed)}"
             )
 
-        sources = [self._v0, *self._completed]
-        if self._active_updates > 0:
-            sources.append(self._active_sum)
+        sources = [self._v0, *self._completed, self._active_sum]
 
         expected_count = self.current_source_count(layer_idx)
         if len(sources) != expected_count:
@@ -393,12 +392,9 @@ class LoopStateBank:
         return torch.stack(sources, dim=1)
 
     def current_source_count(self, layer_idx: int) -> int:
-        """Return the number of sources visible right now."""
+        """Return the number of visible sources (constant per block)."""
         self._require_active_layer(layer_idx)
-        return _visible_source_count(
-            layer_idx,
-            active_has_updates=self._active_updates > 0,
-        )
+        return _visible_source_count(layer_idx)
 
     def visible_source_count(self, layer_idx: int) -> int:
         """Alias for :meth:`current_source_count` kept for the reference API."""
@@ -407,10 +403,7 @@ class LoopStateBank:
     def visible_source_names(self, layer_idx: int) -> tuple[str, ...]:
         """Return source names for the current state, in read order."""
         self._require_active_layer(layer_idx)
-        return _visible_source_names(
-            layer_idx,
-            active_has_updates=self._active_updates > 0,
-        )
+        return _visible_source_names(layer_idx)
 
     def __repr__(self) -> str:
         completed = len(self._completed)

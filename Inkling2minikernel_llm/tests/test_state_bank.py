@@ -85,12 +85,14 @@ def test_core_pass_start_resets_current_state(dtype):
     assert state.previous_messages is None
 
     sources = state.visible_sources(6)
-    assert sources.shape == (T, 2, D)
+    assert sources.shape == (T, 3, D)
     assert torch.equal(sources[:, 0], v0)
     assert torch.equal(sources[:, 1], b1)
+    # Zero active B2 is included as a source at the block's first layer.
+    assert torch.equal(sources[:, 2], torch.zeros_like(v0))
 
-    assert state.visible_source_count(6) == 2
-    assert state.visible_source_names(6) == ("v0", "B1")
+    assert state.visible_source_count(6) == 3
+    assert state.visible_source_names(6) == ("v0", "B1", "active_B2")
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -117,7 +119,7 @@ def test_pass_1_2_require_previous_bank(dtype):
         # Pass reset: only v0 + B1 are visible plus the zero active B2.
         assert len(state.completed_blocks) == 1
         assert torch.equal(state.active_sum, torch.zeros_like(v0))
-        assert state.visible_source_count(6) == 2
+        assert state.visible_source_count(6) == 3
 
 
 def test_pass_0_rejects_previous_bank():
@@ -153,10 +155,11 @@ def test_block_boundary_append_and_zero_active(dtype):
     assert torch.equal(state.active_sum, torch.zeros_like(v0))
 
     sources = state.visible_sources(12)
-    assert sources.shape == (T, 3, D)
+    assert sources.shape == (T, 4, D)
     assert torch.equal(sources[:, 0], v0)
     assert torch.equal(sources[:, 1], b1)
     assert torch.equal(sources[:, 2], expected_b2)
+    assert torch.equal(sources[:, 3], torch.zeros_like(v0))
 
     expected_b3 = torch.zeros_like(v0)
     for layer_idx in range(12, 18):
@@ -179,8 +182,8 @@ def test_source_counts_at_required_layers(dtype):
         pass_idx=0,
     )
 
-    assert state.visible_source_count(6) == 2
-    assert visible_source_count(6) == 2
+    assert state.visible_source_count(6) == 3
+    assert visible_source_count(6) == 3
 
     for layer_idx in range(6, 11):
         state.update_active_sum(_tensor(1.0, dtype), layer_idx=layer_idx)
@@ -190,8 +193,8 @@ def test_source_counts_at_required_layers(dtype):
 
     state.complete_b2()
 
-    assert state.visible_source_count(12) == 3
-    assert visible_source_count(12) == 3
+    assert state.visible_source_count(12) == 4
+    assert visible_source_count(12) == 4
 
     for layer_idx in range(12, 17):
         state.update_active_sum(_tensor(1.0, dtype), layer_idx=layer_idx)
@@ -210,9 +213,10 @@ def test_source_order_with_identifiable_values():
     state = LoopStateBank.start_core_pass(v0, b1, pass_idx=0)
 
     sources = state.visible_sources(6)
-    assert [float(sources[0, index, 0]) for index in range(2)] == [
+    assert [float(sources[0, index, 0]) for index in range(3)] == [
         0.0,
         1.0,
+        0.0,
     ]
 
     state.update_active_sum(_tensor(2.0, dtype), layer_idx=6)
@@ -225,10 +229,11 @@ def test_source_order_with_identifiable_values():
 
     state.complete_b2()
     sources = state.visible_sources(12)
-    assert [float(sources[0, index, 0]) for index in range(3)] == [
+    assert [float(sources[0, index, 0]) for index in range(4)] == [
         0.0,
         1.0,
         2.0,
+        0.0,
     ]
 
     state.update_active_sum(_tensor(3.0, dtype), layer_idx=12)
@@ -241,17 +246,21 @@ def test_source_order_with_identifiable_values():
     ]
 
 
-def test_active_source_becomes_visible_after_update_at_block_start():
+def test_zero_active_source_present_at_block_start_and_after_update():
     dtype = torch.float32
     v0 = _tensor(0.0, dtype)
     b1 = _tensor(1.0, dtype)
     state = LoopStateBank.start_core_pass(v0, b1, pass_idx=0)
 
-    assert state.current_source_count(6) == 2
-    assert state.visible_source_names(6) == ("v0", "B1")
+    # The zero active source is present from the first layer of the block.
+    assert state.current_source_count(6) == 3
+    assert state.visible_source_names(6) == ("v0", "B1", "active_B2")
+    sources = state.visible_sources(6)
+    assert torch.equal(sources[:, 2], torch.zeros_like(v0))
 
     state.update_active_sum(_tensor(2.0, dtype), layer_idx=6)
 
+    # The count does not change after the update; only the values do.
     assert state.active_updates == 1
     assert state.current_source_count(6) == 3
     assert state.visible_source_names(6) == ("v0", "B1", "active_B2")
@@ -277,12 +286,14 @@ def test_pass_reset_and_frozen_bank(dtype):
     assert torch.equal(next_state.previous_b2, old_b2)
     assert torch.equal(next_state.previous_b3, old_b3)
 
-    # The frozen bank is not part of the visible source list.
-    assert next_state.visible_source_count(6) == 2
+    # The frozen bank is not part of the visible source list; the third
+    # source is the zero active B2 sum.
+    assert next_state.visible_source_count(6) == 3
     sources = next_state.visible_sources(6)
-    assert sources.shape == (T, 2, D)
+    assert sources.shape == (T, 3, D)
     assert torch.equal(sources[:, 0], next_state.v0)
     assert torch.equal(sources[:, 1], next_state.completed_blocks[0])
+    assert torch.equal(sources[:, 2], torch.zeros_like(old_b2))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

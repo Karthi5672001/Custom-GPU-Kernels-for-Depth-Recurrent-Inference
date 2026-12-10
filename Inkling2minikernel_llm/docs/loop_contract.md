@@ -71,42 +71,50 @@ coda:          layers 18–23, pass 0
 
 ## Current-depth AttnRes source order
 
-At the **first layer** of block `Bk`, the active sum is still zero and is not
-a visible source:
-
-```text
-[v0, B1, B2, ..., B(k-1)]
-```
-
-From the **second layer** of the block onward, after at least one layer has
-updated it, the active sum is visible:
+At **every** layer of block `Bk` the source list is:
 
 ```text
 [v0, B1, B2, ..., B(k-1), active_Bk]
 ```
 
-Entrance source counts are therefore:
+The active block sum is always included, even at the first layer of a block
+where it is the zero vector. Parameter-free RMSNorm maps zero safely to
+zero (`rsqrt(eps) * 0 = 0`), so the zero source scores 0 — but its `exp(0)`
+term still enters the softmax denominator. Omitting it is **not** equivalent:
+with real logits `a_0, a_1`, inclusion gives
+`alpha_j = e^{a_j} / (e^{a_0} + e^{a_1} + 1)`, omission drops the `+1` and
+rescales the mixture.
 
-| Block | First layer | Later layers |
-|---|---:|---:|
-| B1 | 1 | 2 |
-| B2 | 2 | 3 |
-| B3 | 3 | 4 |
-| B4 | 4 | 5 |
+Source counts are therefore constant per block:
+
+| Block | Sources (every layer) |
+|---|---:|
+| B1 | 2 |
+| B2 | 3 |
+| B3 | 4 |
+| B4 | 5 |
 
 For the required core checks:
 
-| Layer | Entrance sources |
+| Layer | Sources |
 |---|---:|
-| 6 (first B2) | 2 |
+| 6 (first B2) | 3 |
 | 11 (last B2) | 3 |
-| 12 (first B3) | 3 |
+| 12 (first B3) | 4 |
 | 17 (last B3) | 4 |
 
-`state_bank.visible_sources()` also exposes the active source after an
-attention update in the same layer (needed for the MoE read). `S = 1` occurs
-only at prelude layer 0; it is outside the S ∈ {2,3,4,5} kernel fast path and
-must not be silently folded into it.
+Layer 0 reads `[v0, active_B1]` (`S = 2`). After an attention update in the
+first layer of a block, the MoE read sees the same count with the active
+source now holding the attention output. Every layer 0–23 has
+`S ∈ {2,3,4,5}`, matching the kernel specialisation with no exceptions.
+
+Verification note: this repo contains no pre-existing model reference
+implementation to inspect for source-list construction (the recurrent-update
+files are an unrelated sigmoid kernel). The semantics above follow the
+supplied specification equations. They are pinned by regression tests in
+`tests/test_active_source_semantics.py` (layer 0, layer 6 pass 1, layer 6
+pass 2, layer 12 pass 2, layer 6 pass 2 MoE after update), each checked
+against a hand-computed mixture including the zero source.
 
 ## State transitions
 

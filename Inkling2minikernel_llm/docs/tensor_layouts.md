@@ -30,8 +30,9 @@ never aliases the active or completed current-pass sums.
 Production kernels must not materialise `normalised_states`; the reference
 returns it for stage-by-stage validation. Reductions and softmax are FP32.
 
-Entrance source counts are `S ∈ {2, 3, 4, 5}` for layers 1–23. Prelude layer
-0 has only `v0` visible (`S = 1`) and is outside the kernel fast path.
+Source counts are `S ∈ {2, 3, 4, 5}` at every layer 0–23. The zero active
+block at a block's first layer is included as a source (score 0, but its
+`exp(0)` term enters the softmax denominator).
 
 ## Cross-pass read
 
@@ -39,9 +40,8 @@ Entrance source counts are `S ∈ {2, 3, 4, 5}` for layers 1–23. Prelude layer
 |---|---|---|---|
 | `previous_b2` | `[T, 2304]` | input dtype | frozen |
 | `previous_b3` | `[T, 2304]` | input dtype | frozen |
-| `queries` | `[4, 2304]` | input dtype | order Q, K, V, MoE |
-| `normalised_b2` | `[T, 2304]` | input dtype | debug/reference |
-| `normalised_b3` | `[T, 2304]` | input dtype | debug/reference |
+| `queries` | `[4, 2304]` | input dtype | order via `CrossPassStream`: Q=0, K=1, V=2, MOE=3 |
+| `normalised_sources` | `[T, 2, 2304]` | input dtype | source 0 = B2, source 1 = B3 |
 | `scores` | `[T, 4, 2]` | FP32 | two sources per stream |
 | `weights` | `[T, 4, 2]` | FP32 | two-element softmax per stream |
 | `messages` | `[T, 4, 2304]` | input dtype | stream-specific messages |

@@ -548,8 +548,8 @@ def test_kernel_production_mode_returns_mixed_only(dtype):
 
 @requires_cuda
 def test_kernel_single_source_uses_weight_one():
-    # S = 1 is prelude layer 0: softmax is trivially 1 and the mixed state
-    # is the normalised source.
+    # Generic S = 1 kernel case (no model layer has S = 1): softmax is
+    # trivially 1 and the mixed state is the normalised source.
     states, query = _make_inputs(4, 1, torch.float32, seed=5)
     states = states.cuda()
     query = query.cuda()

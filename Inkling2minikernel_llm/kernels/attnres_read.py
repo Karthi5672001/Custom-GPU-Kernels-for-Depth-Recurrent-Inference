@@ -13,8 +13,8 @@ One program handles one token.  For each visible source the kernel:
 Normalised sources are never materialised in global memory.  Scores and
 inverse-RMS values live in a small ``[BLOCK_S]`` register vector
 (``S <= 8``).  The number of sources is compile-time specialised, matching
-the ``S in {2, 3, 4, 5}`` entrance counts of layers 1-23 (``S = 1`` is also
-supported for prelude layer 0).
+the ``S in {2, 3, 4, 5}`` counts of every layer (the zero active block at a
+block's first layer is included as a source).
 """
 
 from __future__ import annotations

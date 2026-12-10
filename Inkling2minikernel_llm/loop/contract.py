@@ -15,11 +15,13 @@ Important conventions
   and ``pass_idx == 2`` are the second and third core passes.
 * Only core layers 6-17 may run with ``pass_idx > 0``.
 * A visit's cache index is identical to its logical visit index.
-* At the first layer of a block the active sum is still zero and is not a
-  visible source.  The entrance source list is ``[v0, completed blocks]``.
-  From the second layer of the block onward the active sum is visible.  This
-  yields entrance source counts 1/2 for B1, 2/3 for B2, 3/4 for B3 and 4/5
-  for B4, i.e. ``S in {2, 3, 4, 5}`` for every layer except prelude layer 0.
+* The active block sum is *always* a visible source, including at the first
+  layer of a block where it is the zero vector.  The source list is
+  ``[v0, completed blocks ..., active block]`` at every layer, so Bk always
+  reads ``k + 1`` sources (B1=2, B2=3, B3=4, B4=5, i.e. ``S in {2,3,4,5}``).
+  A zero source normalises to zero and scores 0, but it still enters the
+  softmax denominator with weight ``exp(0)``; omitting it would change every
+  mixture.  See ``docs/loop_contract.md``.
 """
 
 from __future__ import annotations
@@ -189,6 +191,22 @@ CODA_LAYERS: Final[tuple[int, ...]] = tuple(
     range(CORE_END, NUM_PHYSICAL_LAYERS)
 )
 
+class CrossPassStream(IntEnum):
+    """Cross-pass reader streams in internal query order.
+
+    Checkpoint reshaping must convert its stored order into this order once,
+    at load time; kernels and references index queries only through this
+    enumeration, never bare integer literals.
+    """
+
+    Q = 0
+    K = 1
+    V = 2
+    MOE = 3
+
+
+NUM_CROSS_PASS_STREAMS: Final[int] = len(CrossPassStream)
+
 # Required cross-pass reader order.  Checkpoint conversion must reorder once
 # during loading if the checkpoint stores a different order.
 CROSS_PASS_QUERY_ORDER: Final[tuple[str, ...]] = CONTRACT.query_order
@@ -262,18 +280,13 @@ def physical_layer_to_block(layer_idx: int) -> BlockId:
     return BlockId(layer_idx // BLOCK_SIZE + 1)
 
 
-# Source list at the *entrance* to a physical layer:
-#     first layer of Bk: [v0, B1 .. B(k-1)]
-#     later layer of Bk: [v0, B1 .. B(k-1), active Bk]
-# The active block is zero at the first layer of a block and only becomes a
-# visible source after at least one layer has updated it.
+# Source list at every layer of block Bk:
+#     [v0, B1 .. B(k-1), active Bk]
+# The active block sum is included even when it is still zero at the first
+# layer of the block; it normalises to zero and scores 0.
 VISIBLE_SOURCE_COUNTS: Final[Mapping[int, int]] = MappingProxyType(
     {
-        layer_idx: (
-            physical_layer_to_block(layer_idx).value
-            if layer_idx % BLOCK_SIZE == 0
-            else physical_layer_to_block(layer_idx).value + 1
-        )
+        layer_idx: physical_layer_to_block(layer_idx).value + 1
         for layer_idx in range(NUM_PHYSICAL_LAYERS)
     }
 )
@@ -297,45 +310,24 @@ def cache_index(layer_idx: int, pass_idx: int) -> int:
     return 36 + (layer_idx - CORE_START)
 
 
-def visible_source_count(
-    layer_idx: int,
-    *,
-    active_has_updates: bool = False,
-) -> int:
+def visible_source_count(layer_idx: int) -> int:
     """Return the AttnRes source count for a physical layer.
 
-    By default this is the entrance-time count.  At the first layer of a
-    block the active sum is zero and omitted, so Bk starts with ``k`` sources
-    (``v0`` plus ``k - 1`` completed blocks).  Later layers in the block see
-    the active sum as one additional source.
-
-    Pass ``active_has_updates=True`` to include the active sum after an
-    attention update in the first layer of a block.
+    The source list is ``[v0, completed blocks ..., active block]`` at every
+    layer.  The active sum is included even when zero at the first layer of
+    a block, so Bk always reads ``k + 1`` sources.
     """
     layer_idx = validate_layer(layer_idx)
-    if active_has_updates:
-        return VISIBLE_SOURCE_COUNTS[layer_idx] + int(
-            layer_idx % BLOCK_SIZE == 0
-        )
     return VISIBLE_SOURCE_COUNTS[layer_idx]
 
 
-def visible_source_names(
-    layer_idx: int,
-    *,
-    active_has_updates: bool = False,
-) -> tuple[str, ...]:
+def visible_source_names(layer_idx: int) -> tuple[str, ...]:
     """Return human-readable source names in read order."""
     layer_idx = validate_layer(layer_idx)
     block = physical_layer_to_block(layer_idx)
     completed = tuple(
         f"B{block_index}" for block_index in range(1, block.value)
     )
-    include_active = (
-        layer_idx % BLOCK_SIZE != 0 or active_has_updates
-    )
-    if not include_active:
-        return ("v0", *completed)
     return ("v0", *completed, f"active_{block.name}")
 
 
@@ -383,12 +375,14 @@ __all__ = [
     "CORE_START",
     "CROSS_PASS_QUERY_INDEX",
     "CROSS_PASS_QUERY_ORDER",
+    "CrossPassStream",
     "GATE_PARAMETER_SHAPES",
     "GATE_RANK",
     "HEAD_DIMENSION",
     "HIDDEN_SIZE",
     "K_WIDTH",
     "LoopContract",
+    "NUM_CROSS_PASS_STREAMS",
     "NUM_KEY_VALUE_HEADS",
     "NUM_LOGICAL_VISITS",
     "NUM_PASSES",
