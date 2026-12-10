@@ -1,5 +1,31 @@
 """Independent PyTorch references for loop-aware Inkling 2 Mini operations."""
 
 from .attnres_read_reference import attnres_read_reference
+from .cross_pass_read_reference import cross_pass_read_reference
+from .message_gate_reference import message_gate_reference
+from .query_mapping import (
+    CHECKPOINT_MAPPING_STATUS,
+    INTERNAL_QUERY_SHAPE,
+    NUM_CORE_LOCAL_LAYERS,
+    RAW_QUERY_TENSOR_NAMES,
+    RawQueryLayout,
+    convert_raw_queries,
+    core_local_to_physical_layer,
+    physical_to_core_local_layer,
+    queries_for_visit,
+)
 
-__all__ = ["attnres_read_reference"]
+__all__ = [
+    "CHECKPOINT_MAPPING_STATUS",
+    "INTERNAL_QUERY_SHAPE",
+    "NUM_CORE_LOCAL_LAYERS",
+    "RAW_QUERY_TENSOR_NAMES",
+    "RawQueryLayout",
+    "attnres_read_reference",
+    "convert_raw_queries",
+    "core_local_to_physical_layer",
+    "cross_pass_read_reference",
+    "message_gate_reference",
+    "physical_to_core_local_layer",
+    "queries_for_visit",
+]
