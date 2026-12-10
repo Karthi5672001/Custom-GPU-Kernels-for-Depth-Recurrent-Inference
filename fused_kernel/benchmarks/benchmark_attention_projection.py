@@ -49,28 +49,28 @@ from typing import Callable
 
 import torch
 
-from fused_kernels.kernels.attention_projection import (
+from fused_kernel.kernels.attention_projection import (
     inkling_attention_projection,
 )
 
-from fused_kernels.kernels.inverse_rms import inverse_rms
+from fused_kernel.kernels.inverse_rms import inverse_rms
 
-from fused_kernels.kernels.qk_clip import (
+from fused_kernel.kernels.qk_clip import (
     INKLING_QK_CLIP_THRESHOLD,
     clip_qk,
 )
 
-from fused_kernels.kernels.qkv_projection import (
+from fused_kernel.kernels.qkv_projection import (
     INKLING_2_MINI_LAYOUT,
     QKVLayout,
     fused_rms_qkv_projection,
     split_packed_qkv,
 )
-from fused_kernels.kernels.qkv_postprocess import (
+from fused_kernel.kernels.qkv_postprocess import (
     packed_qkv_postprocess,
 )
 
-from fused_kernels.kernels.v_rmsnorm import v_rmsnorm
+from fused_kernel.kernels.v_rmsnorm import v_rmsnorm
 
 
 DEFAULT_TOKEN_COUNTS = (
