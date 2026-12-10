@@ -1,0 +1,150 @@
+"""Tests for the fused cross-pass + gate-down kernel (Milestone 20)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from kernels.cross_gate_down_fusion import fused_cross_gate_down
+from kernels.message_gate_down import grouped_message_gate_down
+from loop.contract import CONTRACT
+from reference.cross_pass_read_reference import cross_pass_read_reference
+from reference.message_gate_reference import message_gate_reference
+
+D = CONTRACT.hidden_size
+R = CONTRACT.gate_rank
+DTYPES = (torch.float32, torch.bfloat16)
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA-capable GPU is required",
+)
+
+
+def _rand(shape, dtype, seed, scale=1.0):
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    return (
+        torch.randn(shape, generator=generator, dtype=torch.float32) * scale
+    ).to(dtype).cuda()
+
+
+def _case(num_tokens, dtype, seed):
+    x = _rand((num_tokens, D), dtype, seed)
+    b2 = _rand((num_tokens, D), dtype, seed + 1)
+    b3 = _rand((num_tokens, D), dtype, seed + 2)
+    queries = _rand((4, D), dtype, seed + 3)
+    down_weights = torch.stack(
+        [
+            _rand((R, 2 * D), dtype, seed + 10 + s, 1.0 / (2 * D) ** 0.5)
+            for s in range(3)
+        ]
+    ).contiguous()
+    return x, b2, b3, queries, down_weights
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: str(d))
+@pytest.mark.parametrize("num_tokens", [1, 4, 17, 128])
+def test_fused_matches_reference_and_unfused(num_tokens, dtype):
+    x, b2, b3, queries, down_weights = _case(num_tokens, dtype, seed=100)
+
+    z, scores, weights, inv_x, inv_m = fused_cross_gate_down(
+        x, b2, b3, queries, down_weights, return_debug=True
+    )
+
+    assert z.shape == (num_tokens, 3, R)
+    assert z.dtype == torch.float32
+    assert scores.shape == (num_tokens, 4, 2)
+    assert inv_x.shape == (num_tokens,)
+    assert inv_m.shape == (num_tokens, 3)
+
+    _, ref_scores, ref_weights, ref_messages = cross_pass_read_reference(
+        b2, b3, queries
+    )
+    torch.testing.assert_close(scores, ref_scores, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(weights, ref_weights, rtol=1e-4, atol=1e-6)
+
+    # z against per-stream reference gate bottlenecks.
+    zeros_fg = torch.zeros((D, R), device="cuda", dtype=dtype)
+    ref_z = torch.stack(
+        [
+            message_gate_reference(
+                x, ref_messages[:, s], down_weights[s], zeros_fg, zeros_fg
+            )[2]
+            for s in range(3)
+        ],
+        dim=1,
+    )
+    # BF16: reference z comes from BF16-rounded messages while the fused
+    # kernel keeps the mixture in FP32 (measured abs diff ~5e-3).
+    z_rtol = 1e-2 if dtype == torch.bfloat16 else 1e-3
+    z_atol = 1e-2 if dtype == torch.bfloat16 else 1e-4
+    torch.testing.assert_close(z, ref_z, rtol=z_rtol, atol=z_atol)
+
+    # z against the unfused grouped down kernel on reference messages.
+    unfused_z = grouped_message_gate_down(
+        x, ref_messages[:, :3].contiguous(), down_weights
+    )
+    torch.testing.assert_close(z, unfused_z, rtol=z_rtol, atol=z_atol)
+
+    # Inverse-RMS statistics.
+    plain_inv_x = torch.rsqrt((x.float() ** 2).mean(-1) + 1e-6)
+    torch.testing.assert_close(inv_x, plain_inv_x, rtol=1e-5, atol=1e-6)
+    plain_inv_m = torch.rsqrt(
+        (ref_messages[:, :3].float() ** 2).mean(dim=-1) + 1e-6
+    )
+    inv_atol = 1e-3 if dtype == torch.bfloat16 else 1e-5
+    torch.testing.assert_close(
+        inv_m, plain_inv_m, rtol=1e-4, atol=inv_atol
+    )
+
+
+@requires_cuda
+def test_fused_zero_b2_source():
+    dtype = torch.float32
+    x, b2, b3, queries, down_weights = _case(4, dtype, seed=200)
+    b2 = torch.zeros_like(b2)
+
+    z, scores, weights, inv_x, inv_m = fused_cross_gate_down(
+        x, b2, b3, queries, down_weights, return_debug=True
+    )
+
+    assert torch.isfinite(z).all()
+    assert torch.equal(
+        scores[:, :, 0], torch.zeros_like(scores[:, :, 0])
+    )
+    _, ref_scores, _, ref_messages = cross_pass_read_reference(
+        b2, b3, queries
+    )
+    torch.testing.assert_close(scores, ref_scores, rtol=1e-4, atol=1e-6)
+    unfused_z = grouped_message_gate_down(
+        x, ref_messages[:, :3].contiguous(), down_weights
+    )
+    torch.testing.assert_close(z, unfused_z, rtol=1e-4, atol=1e-5)
+
+
+def test_fused_requires_cuda_and_validates():
+    dtype = torch.float32
+    x = torch.randn((1, D))
+    b2 = torch.randn((1, D))
+    queries = torch.randn((4, D))
+    down_weights = torch.randn((3, R, 2 * D))
+
+    with pytest.raises(ValueError):
+        fused_cross_gate_down(x, b2, b2, queries, down_weights)
+
+
+@requires_cuda
+def test_fused_rejects_invalid_inputs():
+    dtype = torch.float32
+    x, b2, b3, queries, down_weights = _case(4, dtype, seed=300)
+
+    with pytest.raises(ValueError):
+        fused_cross_gate_down(x, b2, b3[:3], queries, down_weights)
+    with pytest.raises(ValueError):
+        fused_cross_gate_down(x, b2, b3, queries[:3], down_weights)
+    with pytest.raises(ValueError):
+        fused_cross_gate_down(x, b2, b3, queries, down_weights[0])
+    with pytest.raises(TypeError):
+        fused_cross_gate_down(
+            x, b2.to(torch.bfloat16), b3, queries, down_weights
+        )
