@@ -1,19 +1,83 @@
 # Checkpoint Mapping
 
-No loop checkpoint has been loaded or converted in Milestones 1–3. This file
-records the mapping rules that must be confirmed before integration.
+> **Cross-pass query mapping status: CONTRACTUAL, NOT CHECKPOINT-VERIFIED.**
+> No checkpoint weights exist in this repository, so the raw query tensor
+> shapes and stream orderings below have not been inspected. Everything in
+> the cross-pass section is a declared contract for the loader to confirm
+> against real weights — not a verified description of a checkpoint.
+
+No loop checkpoint has been loaded or converted yet. This file records the
+mapping rules that must be confirmed before integration.
 
 ## Cross-pass reader queries
 
-Required logical order:
+Internal (target) order, indexed only through
+`loop.contract.CrossPassStream`:
 
 ```text
-Q, K, V, MOE
+Q = 0, K = 1, V = 2, MOE = 3
 ```
 
-If the checkpoint stores these in another order, the loader must reorder them
-once and record the source order here. Kernels must not guess or reorder at
-runtime.
+Internal tensor shape after conversion:
+
+```text
+[12, 4, 2304]   # core-local layers 0-11 × streams × hidden
+```
+
+### Reported raw tensors
+
+The raw checkpoint reportedly stores two tensors:
+
+| Raw tensor name | Raw shape | Layer dimension | Raw stream ordering |
+|---|---|---|---|
+| `middle_cycle_cross_pass_queries` | **unknown** | **unknown** | **unknown** |
+| `middle_cycle_cross_pass_kv_queries` | **unknown** | **unknown** | **unknown** |
+
+Do not assume the two tensors concatenate into `[Q, K, V, MOE]` in either
+order, and do not infer stream membership from the tensor names (e.g. that
+the `_kv_` tensor holds K/V). Until weights are inspected, every entry
+above except the names themselves is unverified.
+
+### Conversion contract (`reference/query_mapping.py`)
+
+Conversion is explicit and declaration-driven:
+
+1. The loader inspects the real checkpoint and declares, per raw tensor, a
+   `RawQueryLayout`: exact tensor name, the internal stream held by each
+   raw stream slot, and which axis (0 or 1) carries the 12 core-local
+   layers.
+2. `convert_raw_queries()` validates that the declared layouts partition
+   the four streams exactly once, checks shapes (`12` layers, declared
+   stream count, hidden 2304) and dtype/device consistency, then places
+   each raw slice at its `CrossPassStream` index. No concatenation order
+   is assumed anywhere.
+3. The result is `[12, 4, 2304]` in core-local layer order.
+
+### Layer mapping
+
+```text
+core-local 0..11  <->  physical 6..17
+physical = core-local + 6
+```
+
+| Core-local | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Physical | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 |
+
+The internal queries are per physical core layer and identical across
+passes 1-3 (`queries_for_visit` still validates the visit schedule).
+
+### Open questions for first checkpoint inspection
+
+- Exact rank/shape of each raw tensor; which axis is the layer axis.
+- Which streams each tensor holds, and in what raw slot order.
+- Dtype and device of the stored tensors.
+- Whether any tensor is shared/broadcast across layers instead of
+  per-layer (shape would show it).
+
+Until these are answered from real weights, the status stays
+**CONTRACTUAL, NOT CHECKPOINT-VERIFIED**, and the cross-pass reference /
+kernel work uses synthetic queries already in `[Q, K, V, MOE]` order.
 
 ## Message-gate weights
 
