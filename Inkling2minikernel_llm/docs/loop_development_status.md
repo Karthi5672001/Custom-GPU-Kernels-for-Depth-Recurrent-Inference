@@ -322,6 +322,16 @@ are deferred to the Milestone 18 pass.
   remains the executor default. Gate-up→inverse-RMS fusion was not
   pursued: inverse-RMS needs a whole-row reduction the chunked up
   kernel cannot finish in its epilogue.
+* Follow-up measurements: full-schedule graph replay **4.27 ms vs
+  30.5 ms eager at T=1 (7.1x)**, 7.08 vs 35.2 ms at T=128 (5.0x).
+  Token-count dispatch implemented from measured crossovers: fusion
+  `num_warps=8` for T<=256 (0 spills) else 4; `three_gate_qkv`
+  `dispatch="auto"` grouped for T<=256 else independent. Cold AttnRes
+  (thrash bench): 0.026-0.032 ms, speedup 5.0-6.9x vs eager cold.
+  Additional Nsight spot profiles (T=128): AttnRes 7.3 us/48 regs
+  (DRAM 23.7%, SM 6.3%, tensor 0%); stream inverse-RMS 8.0 us/28 regs;
+  loop-QKV GEMM launch 34.7 us/60 regs with tensor-pipe 8.6% of peak
+  (captured launch landed in the autotune window; treat as indicative).
 
 ## Tests
 
@@ -332,10 +342,9 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **343 passed** (341 through the M18-M20 stack + static
-bank/streaming test + full-schedule graph test). Under the CPU-only
-system Python the same run gives 194 passed / 149 skipped (CUDA kernel
-tests skip).
+Result (GPU venv): **345 passed** (343 + dispatch/large-T fusion tests).
+Under the CPU-only system Python the same run gives 194 passed /
+151 skipped (CUDA kernel tests skip).
 
 The tests also pass when launched from the repository root with:
 

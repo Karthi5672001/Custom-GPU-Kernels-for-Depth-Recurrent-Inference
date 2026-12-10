@@ -54,6 +54,26 @@ def time_repeated(fn, warmup: int, iterations: int, repeats: int) -> tuple[float
     return median, q3 - q1
 
 
+def time_cold(fn, buffer, iterations: int, repeats: int) -> tuple[float, float]:
+    """Median/IQR of single-call latency with L2 thrashed between calls."""
+    samples_ms: list[float] = []
+    for _ in range(repeats):
+        for _ in range(iterations):
+            buffer.fill_(1)
+            torch.cuda.synchronize()
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            fn()
+            end.record()
+            torch.cuda.synchronize()
+            samples_ms.append(start.elapsed_time(end))
+
+    median = statistics.median(samples_ms)
+    q1, _, q3 = statistics.quantiles(samples_ms, n=4, method="inclusive")
+    return median, q3 - q1
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -67,6 +87,18 @@ def main() -> None:
     )
     parser.add_argument(
         "--repeats", type=int, default=9, help="Independent timing repeats."
+    )
+    parser.add_argument(
+        "--cold-iterations",
+        type=int,
+        default=100,
+        help="Cold-cache timed calls per repeat.",
+    )
+    parser.add_argument(
+        "--cold-repeats",
+        type=int,
+        default=5,
+        help="Cold-cache repeats (pooled samples).",
     )
     parser.add_argument(
         "--output",
@@ -83,6 +115,9 @@ def main() -> None:
     print(f"PyTorch: {torch.__version__}")
 
     rows: list[dict[str, object]] = []
+    cold_buffer = torch.empty(
+        256 * 1024 * 1024, device="cuda", dtype=torch.uint8
+    )
 
     for num_tokens in TOKEN_COUNTS:
         for num_sources in SOURCE_COUNTS:
@@ -127,11 +162,45 @@ def main() -> None:
                     "num_tokens": num_tokens,
                     "num_sources": num_sources,
                     "dtype": "bfloat16",
+                    "mode": "warm",
                     "triton_ms": triton_ms,
                     "triton_iqr_ms": triton_iqr,
                     "eager_ms": eager_ms,
                     "eager_iqr_ms": eager_iqr,
                     "speedup": speedup,
+                }
+            )
+
+            cold_triton_ms, cold_triton_iqr = time_cold(
+                lambda: attnres_read(states, query),
+                cold_buffer,
+                args.cold_iterations,
+                args.cold_repeats,
+            )
+            cold_eager_ms, cold_eager_iqr = time_cold(
+                lambda: attnres_read_reference(states, query),
+                cold_buffer,
+                args.cold_iterations,
+                args.cold_repeats,
+            )
+            cold_speedup = cold_eager_ms / cold_triton_ms
+            print(
+                f"T={num_tokens:4d} S={num_sources}  cold triton "
+                f"{cold_triton_ms:.4f} ms (IQR {cold_triton_iqr:.4f})  "
+                f"eager {cold_eager_ms:.4f} ms (IQR {cold_eager_iqr:.4f})  "
+                f"speedup {cold_speedup:.2f}x"
+            )
+            rows.append(
+                {
+                    "num_tokens": num_tokens,
+                    "num_sources": num_sources,
+                    "dtype": "bfloat16",
+                    "mode": "cold",
+                    "triton_ms": cold_triton_ms,
+                    "triton_iqr_ms": cold_triton_iqr,
+                    "eager_ms": cold_eager_ms,
+                    "eager_iqr_ms": cold_eager_iqr,
+                    "speedup": cold_speedup,
                 }
             )
 

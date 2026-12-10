@@ -125,6 +125,12 @@ def _validate_three_gate_inputs(
             )
 
 
+# Measured crossover (warm, RTX 5090): grouped wins at T <= 256
+# (e.g. 0.050 vs 0.157 ms at T=1, 0.134 vs 0.158 ms at T=256) and loses
+# at T=512 (0.277 vs 0.190 ms) due to redundant current-mix loads.
+_GROUPED_MAX_TOKENS = 256
+
+
 def three_gate_qkv(
     current_mix: torch.Tensor,
     messages: torch.Tensor,
@@ -132,15 +138,38 @@ def three_gate_qkv(
     forget_weights: torch.Tensor,
     gain_weights: torch.Tensor,
     epsilon: float = 1e-6,
+    *,
+    dispatch: str = "auto",
 ) -> torch.Tensor:
-    """Independent Q/K/V gates sharing the current mix.
+    """Q/K/V gates sharing the current mix, with measured dispatch.
 
     ``messages: [T, 3, 2304]`` in Q/K/V order; weights stacked as
     ``[3, ...]`` in the same order.  Returns ``[T, 3, 2304]``.
+
+    ``dispatch="auto"`` (default) uses the grouped kernels for
+    ``T <= 256`` and the independent per-stream path above that;
+    ``"independent"``/``"grouped"`` force a path.
     """
+    if dispatch not in ("auto", "independent", "grouped"):
+        raise ValueError(
+            f"dispatch must be 'auto', 'independent' or 'grouped', "
+            f"received {dispatch!r}"
+        )
     _validate_three_gate_inputs(
         current_mix, messages, down_weights, forget_weights, gain_weights
     )
+    if dispatch == "grouped" or (
+        dispatch == "auto"
+        and current_mix.shape[0] <= _GROUPED_MAX_TOKENS
+    ):
+        return grouped_three_gate_qkv(
+            current_mix,
+            messages,
+            down_weights,
+            forget_weights,
+            gain_weights,
+            epsilon=epsilon,
+        )
     outputs = [
         message_gate(
             current_mix,

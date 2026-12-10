@@ -31,7 +31,11 @@ from kernels.cross_pass_read import cross_pass_read
 from kernels.loop_qkv_projection import loop_qkv_projection
 from kernels.message_gate_down import grouped_message_gate_down, message_gate_down
 from loop.contract import CONTRACT
-from loop.graph_capture import AttentionInputGraph, attention_input_forward
+from loop.graph_capture import (
+    AttentionInputGraph,
+    FullScheduleGraph,
+    attention_input_forward,
+)
 from loop.loop_executor import (
     LayerParams,
     LoopExecutor,
@@ -329,6 +333,57 @@ def main() -> None:
             args.repeats,
         )
         record("graph", num_tokens, "warm", "cuda_graph_replay", median, iqr)
+
+    # ---- 3b. Full-schedule graph replay vs eager full schedule. ----
+    for num_tokens in (1, 128):
+        v0_graph = _rand((num_tokens, D), seed=300)
+        executor = LoopExecutor(
+            params_by_layer, _stub_attention, _stub_moe, KERNEL_FLAGS
+        )
+        graph = FullScheduleGraph(executor, v0_graph)
+        eager_records, _ = executor.run_full_schedule(
+            v0_graph, use_static_bank=True
+        )
+        replay_records, _ = graph.replay(v0_graph)
+        torch.testing.assert_close(
+            replay_records[-1].attention.packed_qkv,
+            eager_records[-1].attention.packed_qkv,
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+        median, iqr = time_warm(
+            lambda: executor.run_full_schedule(
+                v0_graph, use_static_bank=True
+            ),
+            warmup=3,
+            iterations=10,
+            repeats=5,
+        )
+        record(
+            "full_graph",
+            num_tokens,
+            "warm",
+            "eager_full_schedule",
+            median,
+            iqr,
+            extra="(per 48-visit run)",
+        )
+        median, iqr = time_warm(
+            lambda: graph.replay(v0_graph),
+            warmup=3,
+            iterations=10,
+            repeats=5,
+        )
+        record(
+            "full_graph",
+            num_tokens,
+            "warm",
+            "cuda_graph_replay",
+            median,
+            iqr,
+            extra="(per 48-visit run)",
+        )
 
     # ---- 4/5. Fusion A/B (warm+cold) and cold gate stages. ----
     for num_tokens in (1, 4, 16, 128, 512):

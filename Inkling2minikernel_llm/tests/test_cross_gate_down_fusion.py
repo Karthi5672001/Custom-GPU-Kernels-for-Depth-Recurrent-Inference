@@ -122,6 +122,20 @@ def test_fused_zero_b2_source():
     torch.testing.assert_close(z, unfused_z, rtol=1e-4, atol=1e-5)
 
 
+@requires_cuda
+def test_fused_large_token_count_correctness():
+    # T=384 exercises the num_warps=4 dispatch branch (<=256 uses 8).
+    dtype = torch.bfloat16
+    x, b2, b3, queries, down_weights = _case(384, dtype, seed=400)
+
+    z = fused_cross_gate_down(x, b2, b3, queries, down_weights)
+    _, _, _, ref_messages = cross_pass_read_reference(b2, b3, queries)
+    unfused_z = grouped_message_gate_down(
+        x, ref_messages[:, :3].contiguous(), down_weights
+    )
+    torch.testing.assert_close(z, unfused_z, rtol=1e-2, atol=1e-2)
+
+
 def test_fused_requires_cuda_and_validates():
     dtype = torch.float32
     x = torch.randn((1, D))

@@ -188,6 +188,42 @@ def test_three_gate_stream_order_matches_enum():
 
 
 @requires_cuda
+def test_three_gate_dispatch_modes():
+    dtype = torch.bfloat16
+    # Small T: auto must match explicit grouped.
+    x, messages, down, forget, gain = _three_gate_case(17, dtype, seed=700)
+    auto = three_gate_qkv(x, messages, down, forget, gain)
+    grouped = three_gate_qkv(
+        x, messages, down, forget, gain, dispatch="grouped"
+    )
+    torch.testing.assert_close(auto, grouped, rtol=2e-2, atol=2e-2)
+
+    # Large T (>256): auto must match explicit independent.
+    x_big, messages_big, down_big, forget_big, gain_big = _three_gate_case(
+        384, dtype, seed=800
+    )
+    auto_big = three_gate_qkv(
+        x_big, messages_big, down_big, forget_big, gain_big
+    )
+    independent_big = three_gate_qkv(
+        x_big,
+        messages_big,
+        down_big,
+        forget_big,
+        gain_big,
+        dispatch="independent",
+    )
+    torch.testing.assert_close(
+        auto_big, independent_big, rtol=1e-5, atol=1e-6
+    )
+
+    with pytest.raises(ValueError):
+        three_gate_qkv(
+            x, messages, down, forget, gain, dispatch="bogus"
+        )
+
+
+@requires_cuda
 def test_three_gate_rejects_bad_shapes():
     dtype = torch.float32
     x, messages, down, forget, gain = _three_gate_case(4, dtype, seed=600)

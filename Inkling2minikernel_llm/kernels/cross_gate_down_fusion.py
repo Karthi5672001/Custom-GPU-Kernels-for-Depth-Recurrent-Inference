@@ -37,7 +37,14 @@ _GATE_RANK = CONTRACT.gate_rank
 _NUM_QKV_STREAMS = 3
 _BLOCK_CHUNK = 256
 _BLOCK_K = 128
-_NUM_WARPS = 4
+# Measured crossover (direct kernel timing, RTX 5090): num_warps=8 is
+# faster for T <= 256 (and spill-free, 88 regs) but slower at T >= 384;
+# num_warps=4 (128 regs, 2 minor spills) wins at large T.
+_WARPS8_MAX_TOKENS = 256
+
+
+def _num_warps_for_tokens(num_tokens: int) -> int:
+    return 8 if num_tokens <= _WARPS8_MAX_TOKENS else 4
 
 
 @triton.jit
@@ -332,7 +339,7 @@ def fused_cross_gate_down(
         SCORE_SCALE=1.0 / math.sqrt(_HIDDEN_SIZE),
         EPSILON=float(epsilon),
         RETURN_DEBUG=return_debug,
-        num_warps=_NUM_WARPS,
+        num_warps=_num_warps_for_tokens(num_tokens),
     )
 
     if return_debug:
