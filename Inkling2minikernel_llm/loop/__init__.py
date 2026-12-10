@@ -1,4 +1,4 @@
-"""Loop contract and visit mapping for Inkling 2 Mini."""
+"""Loop contract, visit mapping and state bank for Inkling 2 Mini."""
 
 from .contract import (
     BLOCK_SIZE,
@@ -27,6 +27,7 @@ from .contract import (
     visible_source_count,
     visible_source_names,
 )
+from .state_bank import FrozenPassMessages, LoopStateBank, StateBank
 from .visit_index import (
     Visit,
     execution_visit_indices,
@@ -46,16 +47,19 @@ __all__ = [
     "CORE_START",
     "CROSS_PASS_QUERY_INDEX",
     "CROSS_PASS_QUERY_ORDER",
+    "FrozenPassMessages",
     "GATE_PARAMETER_SHAPES",
     "GATE_RANK",
     "HIDDEN_SIZE",
     "K_WIDTH",
     "LoopContract",
+    "LoopStateBank",
     "NUM_LOGICAL_VISITS",
     "NUM_PASSES",
     "NUM_PHYSICAL_LAYERS",
     "PACKED_QKV_WIDTH",
     "Q_WIDTH",
+    "StateBank",
     "V_WIDTH",
     "Visit",
     "cache_index",
