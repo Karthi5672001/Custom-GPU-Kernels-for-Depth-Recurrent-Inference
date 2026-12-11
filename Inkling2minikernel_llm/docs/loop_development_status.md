@@ -627,6 +627,13 @@ With the Q8_0 GGUF present and authoritative sources fetched
   GEMM-shaped (cuBLAS/Triton-dot territory; CUTLASS BF16 unavailable
   on sm_120). Revisit only if a future kernel is smem-latency-bound
   in a way Triton cannot express.
+* Length-bucketed decode graphs (opt-in): GraphedAssembledDecoder can
+  capture one graph per KV-length bucket sharing the same buffers
+  (smaller buckets scan less masked KV). Measured neutral at tokens
+  260-300 (58.7 vs 58.7 ms/token vs single-4096; attention scan is
+  not the dominant cost there -- absolute time also rose vs the
+  short-context bench, likely sustained-load clocks). Default is a
+  single bucket; bucket-crossing correctness covered by test.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess

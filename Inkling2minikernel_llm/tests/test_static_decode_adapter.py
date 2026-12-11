@@ -36,7 +36,8 @@ KERNEL_FLAGS = LoopFeatureFlags(
 )
 
 
-def _make_decoder(loader, port, load_state_from=None, max_len=2048):
+def _make_decoder(loader, port, load_state_from=None, max_len=2048,
+                  buckets=(256, 1024, 4096)):
     params = build_all_layer_params(
         loader, dtype=torch.bfloat16, device="cuda"
     )
@@ -46,7 +47,8 @@ def _make_decoder(loader, port, load_state_from=None, max_len=2048):
     )
     v0 = port.embedding_row_normed(9707).unsqueeze(0).to(torch.bfloat16)
     decoder = GraphedAssembledDecoder(
-        executor, adapter, port, v0, load_state_from=load_state_from
+        executor, adapter, port, v0,
+        load_state_from=load_state_from, buckets=buckets,
     )
     return decoder
 
@@ -78,6 +80,33 @@ def test_graphed_decode_matches_monolithic_greedy():
         torch.testing.assert_close(
             logits, expected, rtol=0.25, atol=2.5
         )
+        token = int(logits.argmax())
+
+
+@requires_cuda
+@requires_gguf
+def test_graphed_decode_bucketed_matches_monolithic():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+
+    mono = InklingModelReference(loader, device="cuda", rounding="bf16")
+    mono_logits = [mono.decode_token(9707)]
+    for _ in range(5):
+        mono_logits.append(mono.decode_token(int(mono_logits[-1].argmax())))
+    del mono
+    torch.cuda.empty_cache()
+
+    port = InklingModelReference(
+        loader, device="cuda", rounding="bf16", preload_all_experts=True
+    )
+    # Tiny buckets force graph switches mid-sequence (positions 0-3 in
+    # bucket 4, 4-15 in bucket 16); KV storage is shared across graphs.
+    decoder = _make_decoder(loader, port, max_len=16, buckets=(4, 16))
+    assert decoder._buckets == (4, 16)
+
+    token = 9707
+    for expected in mono_logits:
+        logits = decoder.decode_token(token)
+        assert int(logits.argmax()) == int(expected.argmax())
         token = int(logits.argmax())
 
 

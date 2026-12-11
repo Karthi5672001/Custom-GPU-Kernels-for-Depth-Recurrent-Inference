@@ -73,6 +73,10 @@ class StaticDecodeAdapter:
         )
         self._position_counter = 0
         self.last_ffn_out: torch.Tensor | None = None
+        # Visible KV length for decode_attention (<= max_len).  Set by
+        # GraphedAssembledDecoder per length bucket at capture time;
+        # replay does not read this Python attribute.
+        self.seq_len = max_len
 
     # -- state management (host-side, outside capture) -------------------
     @property
@@ -206,13 +210,13 @@ class StaticDecodeAdapter:
 
         context = decode_attention(
             q.unsqueeze(0),
-            self._keys_buf[slot],
-            self._values_buf[slot],
+            self._keys_buf[slot][:, : self.seq_len, :],
+            self._values_buf[slot][:, : self.seq_len, :],
             rel.unsqueeze(0),
             port._layer_weight(layer, "attn_rel_bias"),
             sink.unsqueeze(0),
             self._pos_buf,
-            self._key_pos_buf,
+            self._key_pos_buf[: self.seq_len],
             sliding=sliding,
             window=layout.window,
             rounding=port._rounding_mode,
@@ -285,32 +289,53 @@ class GraphedAssembledDecoder:
         port: InklingModelReference,
         v0: torch.Tensor,
         load_state_from: InklingModelReference | None = None,
+        buckets: tuple[int, ...] = (4096,),
     ):
         from loop.graph_capture import FullScheduleGraph
 
         self._adapter = adapter
         self._port = port
-        self._graph = FullScheduleGraph(executor, v0.detach().clone())
-        # Capture warmups pollute adapter buffers/counters; reset (and
-        # optionally transfer a prefilled port's state) after capture.
-        # Keep the captured ffn_out tensor reference: Python moe_fn does
-        # not re-run on replay, so this pool tensor is the replay output.
-        ffn_ref = adapter.last_ffn_out
+        max_len = adapter._max_len
+        chosen = sorted({b for b in buckets if 0 < b <= max_len} | {max_len})
+        self._buckets = tuple(chosen)
+        # Build one graph per length bucket (all share the adapter's KV
+        # storage; smaller buckets capture shorter decode_attention
+        # scans).  Capture warmups pollute adapter buffers/counters;
+        # reset (and optionally transfer state) after all builds.
+        # Keep each graph's captured ffn_out tensor reference: Python
+        # moe_fn does not re-run on replay, so these pool tensors are
+        # the per-graph replay outputs.
+        self._graphs: dict[int, tuple[FullScheduleGraph, torch.Tensor]] = {}
+        for bucket in chosen:
+            adapter.seq_len = bucket
+            graph = FullScheduleGraph(executor, v0.detach().clone())
+            self._graphs[bucket] = (graph, adapter.last_ffn_out)
+        adapter.seq_len = max_len
         adapter.reset_sequence()
         if load_state_from is not None:
             adapter.load_state_from_port(load_state_from)
-        adapter.last_ffn_out = ffn_ref
         self._next_position = adapter.position
+
+    def _bucket_for(self, position: int) -> int:
+        for bucket in self._buckets:
+            if bucket > position:
+                return bucket
+        raise ValueError(
+            f"position {position} exceeds max_len {self._buckets[-1]}"
+        )
 
     def decode_token(self, token_id: int) -> torch.Tensor:
         port = self._port
+        bucket = self._bucket_for(self._next_position)
         self._adapter.set_position(self._next_position)
+        graph, ffn_ref = self._graphs[bucket]
+        self._adapter.last_ffn_out = ffn_ref
         v0 = (
             port.embedding_row_normed(token_id)
             .unsqueeze(0)
             .to(dtype=torch.bfloat16)
         )
-        records, bank = self._graph.replay(v0)
+        records, bank = graph.replay(v0)
         self._next_position += 1
         final_hidden = (
             records[-1].moe.current_sources[0, -1].float()
