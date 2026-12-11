@@ -158,10 +158,20 @@ def q8_grouped_expert_gemm(
     if present.numel() == 0:
         return output
 
+    # Token-count dispatch (sweep, RTX 5090): BLOCK_TOKENS=64 measured
+    # 1.7-1.8x at T>=512, flat below; baseline config otherwise.
+    if num_tokens >= 256:
+        block_out, block_tokens, num_warps = 64, 64, 4
+    else:
+        block_out, block_tokens, num_warps = (
+            _BLOCK_OUT,
+            _BLOCK_TOKENS,
+            _NUM_WARPS,
+        )
     grid = (
         present.numel(),
-        triton.cdiv(out_dim, _BLOCK_OUT),
-        triton.cdiv(max_count, _BLOCK_TOKENS),
+        triton.cdiv(out_dim, block_out),
+        triton.cdiv(max_count, block_tokens),
     )
     _q8_grouped_kernel[grid](
         x,
@@ -181,10 +191,10 @@ def q8_grouped_expert_gemm(
         OUT_DIM=out_dim,
         NUM_BLOCKS=num_blocks,
         NUM_SLOTS=num_slots,
-        BLOCK_OUT=_BLOCK_OUT,
-        BLOCK_TOKENS=_BLOCK_TOKENS,
+        BLOCK_OUT=block_out,
+        BLOCK_TOKENS=block_tokens,
         BLOCK_K=_BLOCK_K,
-        num_warps=_NUM_WARPS,
+        num_warps=num_warps,
     )
     return output
 
@@ -394,13 +404,21 @@ def q8_grouped_expert_gemm_capturable(
         num_experts, device=x.device, dtype=torch.int32
     )
 
+    if num_tokens >= 256:
+        block_out, block_tokens, num_warps = 64, 64, 4
+    else:
+        block_out, block_tokens, num_warps = (
+            _BLOCK_OUT,
+            _BLOCK_TOKENS,
+            _NUM_WARPS,
+        )
     num_token_blocks_max = triton.cdiv(
-        num_tokens * num_slots, _BLOCK_TOKENS
+        num_tokens * num_slots, block_tokens
     )
     grid_z_actual = max(1, min(grid_z, num_token_blocks_max))
     grid = (
         num_experts,
-        triton.cdiv(out_dim, _BLOCK_OUT),
+        triton.cdiv(out_dim, block_out),
         grid_z_actual,
     )
     _q8_grouped_staticmeta_kernel[grid](
@@ -423,10 +441,10 @@ def q8_grouped_expert_gemm_capturable(
         NUM_SLOTS=num_slots,
         NUM_TOKEN_BLOCKS_MAX=num_token_blocks_max,
         GRID_Z=grid_z_actual,
-        BLOCK_OUT=_BLOCK_OUT,
-        BLOCK_TOKENS=_BLOCK_TOKENS,
+        BLOCK_OUT=block_out,
+        BLOCK_TOKENS=block_tokens,
         BLOCK_K=_BLOCK_K,
-        num_warps=_NUM_WARPS,
+        num_warps=num_warps,
     )
     return output
 
