@@ -615,6 +615,18 @@ With the Q8_0 GGUF present and authoritative sources fetched
   iterations made it 24-75x slower). Not yet wired into the port's
   batched MoE (still grouped wrapper); prerequisite for graphed
   prefill.
+* Native CUDA C++ pilot verdict (benchmarks/cuda_pilot/): the static
+  grouped GEMV reimplemented via torch C++ extension (nvcc sm_120a).
+  v1 (warp-per-8-rows, scalar loads): correct but 0.21-0.42x Triton.
+  v2 (warp-per-row, int4 vectorized loads): parity at T=128
+  (gate_up 1.02x, down 0.80x) but 0.26-0.47x at T=1 (decode latency:
+  too few programs, serial row loops). Eager launch overhead is a
+  wash (wall ~ event time for both). Decision: **stay on Triton** --
+  hand CUDA at best matches it on this kernel and loses where it
+  matters (decode); remaining kernels are bandwidth/latency-bound or
+  GEMM-shaped (cuBLAS/Triton-dot territory; CUTLASS BF16 unavailable
+  on sm_120). Revisit only if a future kernel is smem-latency-bound
+  in a way Triton cannot express.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
