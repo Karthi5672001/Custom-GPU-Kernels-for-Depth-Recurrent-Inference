@@ -1,0 +1,8 @@
+# Pinned GPU development environment (matches requirements.txt at repo root
+# plus the packages this project adds for oracle/benchmark tooling).
+torch==2.15.0+cu134
+triton-windows==3.9.0.post30
+pytest==9.2.0
+numpy
+# Optional: only for running the splash NumPy oracle comparison.
+# gguf

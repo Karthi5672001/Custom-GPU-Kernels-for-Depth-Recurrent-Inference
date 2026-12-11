@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inkling2minikernel-llm"
+version = "0.1.0"
+description = "Loop-aware Triton kernels and reference port for Inkling 2 Mini"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Karthi Sabanadesan" }]
+dependencies = [
+    "torch",
+    "numpy",
+]
+
+[project.optional-dependencies]
+# GPU development environment (pinned to the tested venv versions).
+gpu = [
+    "torch==2.15.0+cu134",
+    "triton-windows==3.9.0.post30",
+    "pytest==9.2.0",
+]
+# Only needed to run the external splash NumPy oracle for comparison.
+oracle = ["gguf"]
+
+[tool.setuptools]
+# Flat top-level packages rooted at the project directory.  These generic
+# names (loop, reference, kernels, tests, benchmarks) are intentional for
+# this self-contained tree; prefer installing into a dedicated venv.
+packages = ["loop", "reference", "kernels", "tests", "benchmarks"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
