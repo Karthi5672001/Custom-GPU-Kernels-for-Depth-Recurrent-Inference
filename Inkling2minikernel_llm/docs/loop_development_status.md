@@ -671,10 +671,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **501 passed, 15 skipped** (real-file smoke/wiring/
+Result (GPU venv): **516 passed, 19 skipped** (real-file smoke/wiring/
 prefill/residency tests skip unless `INKLING_GGUF_PATH` is set; all
 pass against the downloaded Q8_0 file). Under the CPU-only system
-Python the same run gives 220 passed / 296 skipped (CUDA kernel tests
+Python the same run gives 220 passed / 315 skipped (CUDA kernel tests
 skip).
 
 The tests also pass when launched from the repository root with:
