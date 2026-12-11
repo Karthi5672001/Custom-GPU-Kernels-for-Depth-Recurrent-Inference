@@ -407,9 +407,15 @@ With the Q8_0 GGUF present and authoritative sources fetched
   (max diff 3.1e-5, unchanged). LM Studio's bundled llama-server is
   an engine-plugin binary (not standalone-runnable; oldest avx2
   build also lacks inkling2_loop), so splash remains the oracle.
-* Remaining gaps: llama.cpp binary oracle would require building
-  llama.cpp from source; BF16 rounding residuals are accumulation
-  order (documented above).
+* Remaining gaps: BF16 rounding residuals are accumulation order
+  (documented above). Engine oracle now available: llama.cpp built
+  from source (CPU) in Temp; greedy tokens for prompt [9707, 1879]
+  match our port exactly (68014 -> 54081 -> 68014, logprob diffs
+  0.0002-0.15 in both rounding modes). Residency: `build_all_layer_params`
+  loads all 24 layers' real weights BF16 (executor full-schedule test
+  passes); Q8 GEMV kernel validated but slower than dequantized BF16
+  matmul through the wrapper (0.57x at T=1) — retained as a building
+  block, split-K GEMV is the known next step.
 
 ## Tests
 
@@ -420,10 +426,11 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **366 passed, 5 skipped** (real-file smoke/wiring/
-prefill tests skip unless `INKLING_GGUF_PATH` is set; all pass against
-the downloaded Q8_0 file). Under the CPU-only system Python the same
-run gives 211 passed / 160 skipped (CUDA kernel tests skip).
+Result (GPU venv): **379 passed, 7 skipped** (real-file smoke/wiring/
+prefill/residency tests skip unless `INKLING_GGUF_PATH` is set; all
+pass against the downloaded Q8_0 file). Under the CPU-only system
+Python the same run gives 213 passed / 173 skipped (CUDA kernel tests
+skip).
 
 The tests also pass when launched from the repository root with:
 

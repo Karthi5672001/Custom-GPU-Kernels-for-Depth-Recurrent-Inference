@@ -205,6 +205,60 @@ class GGUFLoader:
         slice_count = per_outer * (stop - start)
         return self._load_range(record, start * per_outer, slice_count, slice_shape)
 
+    def q8_matrix(
+        self, name: str, outer_start: int = 0, outer_stop: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Raw Q8_0 blocks for rows [outer_start, outer_stop) of a tensor.
+
+        Returns ``(scales fp16 [rows, blocks], quants int8 [rows, blocks,
+        32])`` on CPU, without dequantizing -- the split form consumed
+        by `kernels.q8_gemv`.  For 3-D expert tensors the outer range
+        selects experts.
+        """
+        record = self._record(name)
+        if record.type_id != 8:
+            raise ValueError(f"tensor {name!r} is not Q8_0")
+        shape = record.shape
+        if len(shape) < 2:
+            raise ValueError(f"tensor {name!r} must be at least 2-D for Q8_0")
+        per_outer = 1
+        for dim in shape[1:]:
+            per_outer *= dim
+        if per_outer % 32 != 0:
+            raise ValueError(
+                f"Q8_0 inner size {per_outer} for {name!r} is not "
+                "divisible by 32"
+            )
+        if outer_stop is None:
+            outer_stop = shape[0]
+        if not (0 <= outer_start < outer_stop <= shape[0]):
+            raise ValueError(
+                f"outer range [{outer_start}, {outer_stop}) invalid for "
+                f"{name!r} with {shape[0]} outer entries"
+            )
+        blocks_per_outer = per_outer // 32
+        rows = outer_stop - outer_start
+        raw = self._read_bytes(
+            record,
+            (outer_start * blocks_per_outer) * 34,
+            rows * blocks_per_outer * 34,
+        )
+        blocked = (
+            np.frombuffer(raw, dtype=np.uint8)
+            .reshape(rows, blocks_per_outer, 34)
+            .copy()
+        )
+        scales = torch.from_numpy(
+            np.ascontiguousarray(blocked[:, :, :2])
+            .view(np.float16)
+            .reshape(rows, blocks_per_outer)
+            .copy()
+        )
+        quants = torch.from_numpy(
+            np.ascontiguousarray(blocked[:, :, 2:]).view(np.int8)
+        )
+        return scales, quants
+
     def _load_full_tensor(self, record: _TensorRecord) -> torch.Tensor:
         return self._load_range(record, 0, record.num_elements, record.shape)
 

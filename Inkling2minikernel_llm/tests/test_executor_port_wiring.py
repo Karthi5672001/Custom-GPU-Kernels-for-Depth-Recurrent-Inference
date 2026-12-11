@@ -18,6 +18,7 @@ from loop.loop_executor import (
     LayerParams,
     LoopExecutor,
     LoopFeatureFlags,
+    build_all_layer_params,
 )
 from reference.gguf_loader import (
     GGUFLoader,
@@ -148,6 +149,54 @@ def test_executor_adapter_matches_monolithic_port():
     exec_logits = exec_model._logits_from_final(final_mix)
     torch.testing.assert_close(
         exec_logits, mono_logits, rtol=1e-3, atol=1e-3
+    )
+
+
+def test_real_params_full_schedule_kernel_mode():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    params_by_layer = build_all_layer_params(
+        loader, dtype=torch.bfloat16, device="cuda"
+    )
+    assert len(params_by_layer) == 24
+    # Spot-check real shapes for a core layer.
+    layer6 = params_by_layer[6]
+    assert layer6.qkv_weights[0].shape == (2304, 3072)
+    assert layer6.cross_pass_queries.shape == (4, 2304)
+
+    def stub_attention(visit, inputs):
+        return torch.full_like(
+            inputs.current_mix, float(visit.layer_idx + 1)
+        )
+
+    def stub_moe(visit, inputs):
+        return torch.full_like(
+            inputs.moe_input, -0.5 * float(visit.layer_idx + 1)
+        )
+
+    executor = LoopExecutor(
+        params_by_layer,
+        stub_attention,
+        stub_moe,
+        LoopFeatureFlags(
+            use_custom_attnres_read=True,
+            use_custom_cross_pass_read=True,
+            use_custom_message_gate=True,
+            use_custom_loop_qkv=True,
+            use_packed_qkv_postprocess=True,
+        ),
+    )
+    v0 = torch.randn((1, D), device="cuda", dtype=torch.bfloat16)
+    records, bank = executor.run_full_schedule(v0)
+
+    assert len(records) == 48
+    for record in records:
+        assert torch.isfinite(record.attention.packed_qkv).all()
+        assert torch.isfinite(record.moe.moe_input).all()
+    torch.testing.assert_close(
+        bank.completed_blocks[3],
+        torch.full_like(bank.completed_blocks[3], 64.5),
+        rtol=2e-2,
+        atol=2e-2,
     )
 
 

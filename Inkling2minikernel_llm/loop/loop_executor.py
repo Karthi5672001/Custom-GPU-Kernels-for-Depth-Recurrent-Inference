@@ -42,6 +42,7 @@ from loop.state_bank import LoopStateBank, StaticLoopStateBank
 from loop.visit_index import Visit, make_visit
 from reference.attnres_read_reference import attnres_read_reference
 from reference.cross_pass_read_reference import cross_pass_read_reference
+from reference.gguf_loader import load_gate_weights
 from reference.message_gate_reference import message_gate_reference
 
 HIDDEN_SIZE = CONTRACT.hidden_size
@@ -271,6 +272,105 @@ def _postprocess(packed, params, flags):
         except Exception:
             pass
     return _plain_postprocess(packed, params)
+
+
+def build_layer_params(
+    loader,
+    layer_idx: int,
+    msg_queries: torch.Tensor | None = None,
+    dtype: torch.dtype = torch.bfloat16,
+    device: str | torch.device = "cuda",
+) -> LayerParams:
+    """Build one layer's executor params from a GGUF loader (residency).
+
+    Q8_0 matrices are dequantized by the loader and cast to ``dtype``;
+    F32 gate/query/norm tensors are cast likewise.  ``msg_queries`` is
+    the stacked ``[12, 4, 2304]`` tensor from
+    `reference.gguf_loader.load_core_msg_queries` (core layers only).
+    """
+    device = torch.device(device)
+
+    def w(name, transpose=False):
+        tensor = loader.tensor(f"blk.{layer_idx}.{name}.weight")
+        if transpose:
+            tensor = tensor.T
+        return tensor.to(device=device, dtype=dtype).contiguous()
+
+    def has(name):
+        return loader.has(f"blk.{layer_idx}.{name}.weight")
+
+    if has("attn_q_inp_norm"):
+        stream_norms = tuple(w(f"attn_{kind}_inp_norm") for kind in ("q", "k", "v"))
+        shared_norm = stream_norms[0]
+    else:
+        shared_norm = w("attn_norm")
+        stream_norms = (shared_norm, shared_norm, shared_norm)
+
+    attn_query = (
+        w("attn_res_query")
+        if has("attn_res_query")
+        else torch.zeros(HIDDEN_SIZE, device=device, dtype=dtype)
+    )
+
+    gates = None
+    cross_queries = None
+    if CONTRACT.core_start <= layer_idx < CONTRACT.core_end:
+        if msg_queries is None:
+            raise ValueError(
+                "core layer params require stacked msg_queries [12, 4, D]"
+            )
+        gates = {
+            name: tuple(
+                t.to(device=device, dtype=dtype).contiguous()
+                for t in triple
+            )
+            for name, triple in load_gate_weights(loader, layer_idx).items()
+        }
+        local_idx = layer_idx - CONTRACT.core_start
+        cross_queries = msg_queries[local_idx].to(
+            device=device, dtype=dtype
+        ).contiguous()
+
+    eps = float(
+        loader.metadata.get(
+            "inkling2_loop.attention.layer_norm_rms_epsilon", 1e-6
+        )
+    )
+    clip = float(
+        loader.metadata.get("inkling2_loop.attention.qk_clip", 22.627416610717773)
+    )
+    return LayerParams(
+        attn_reader_query=attn_query,
+        moe_reader_query=w("ffn_res_query"),
+        shared_norm_weight=shared_norm,
+        qkv_weights=tuple(
+            w(f"attn_{kind}", transpose=True) for kind in ("q", "k", "v")
+        ),
+        stream_norm_weights=stream_norms,
+        post_attention_norm_weight=w("ffn_norm"),
+        v_rms_weight=None,
+        qk_clip_threshold=clip,
+        epsilon=eps,
+        cross_pass_queries=cross_queries,
+        gate_weights=gates,
+    )
+
+
+def build_all_layer_params(
+    loader,
+    dtype: torch.dtype = torch.bfloat16,
+    device: str | torch.device = "cuda",
+) -> dict[int, LayerParams]:
+    """Real-weight params for all 24 physical layers (lazy per tensor)."""
+    from reference.gguf_loader import load_core_msg_queries
+
+    msg_queries = load_core_msg_queries(loader)
+    return {
+        layer_idx: build_layer_params(
+            loader, layer_idx, msg_queries, dtype=dtype, device=device
+        )
+        for layer_idx in range(CONTRACT.num_physical_layers)
+    }
 
 
 def build_attention_inputs(

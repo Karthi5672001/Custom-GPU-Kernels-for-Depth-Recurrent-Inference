@@ -95,6 +95,38 @@ def test_loader_reads_f32_bf16_q8(tmp_path):
         loader.tensor("missing")
 
 
+def test_q8_matrix_slice_synthetic(tmp_path):
+    # One row, 64 inputs = 2 Q8 blocks: scales 0.5 / -0.25, quants ramp.
+    quants_row0 = bytes((q & 0xFF) for q in range(-16, 16))
+    quants_row1 = bytes((q & 0xFF) for q in range(16, -16, -1))
+    data = (
+        struct.pack("<e", 0.5) + quants_row0
+        + struct.pack("<e", 0.5) + quants_row1
+        + struct.pack("<e", -0.25) + quants_row1
+        + struct.pack("<e", -0.25) + quants_row0
+    )
+    path = _write_gguf(
+        tmp_path / "q8.gguf",
+        [("w", (64, 2), 8, data)],
+    )
+    loader = GGUFLoader(path)
+
+    scales, quants = loader.q8_matrix("w", 1, 2)
+    assert scales.shape == (1, 2)
+    assert quants.shape == (1, 2, 32)
+    assert scales.dtype == torch.float16
+    assert quants.dtype == torch.int8
+    assert scales.tolist() == [[-0.25, -0.25]]
+    assert quants[0, 0].tolist() == list(range(16, -16, -1))
+
+    # Dequantized full tensor agrees with the split blocks.
+    full = loader.tensor("w")
+    manual = quants.float() * scales.float().unsqueeze(-1)
+    torch.testing.assert_close(
+        full[1], manual.reshape(-1), rtol=0.0, atol=0.0
+    )
+
+
 def test_loader_shapes_and_names(tmp_path):
     loader = GGUFLoader(_small_synthetic(tmp_path / "small.gguf"))
     assert set(loader.tensor_names) == {"a_f32", "b_q8", "c_bf16"}
