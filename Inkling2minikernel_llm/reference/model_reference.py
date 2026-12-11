@@ -120,6 +120,7 @@ class InklingModelReference:
         rounding="fp32",
         expert_cache_size: int = 64,
         q8_cache_bytes: int = 4 * 1024**3,
+        preload_core_experts: bool = False,
     ):
         if rounding not in ("fp32", "bf16"):
             raise ValueError(
@@ -143,12 +144,48 @@ class InklingModelReference:
         self._q8_layer_cache: OrderedDict[
             int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = OrderedDict()
+        self._q8_layer_capacity = 2
         self.layout = self._read_layout()
         self._device_cache: dict[str, torch.Tensor] = {}
         # Optional per-application trace: list of (slot, attn_out, ffn_out).
         self.record_trace = False
         self.trace: list[tuple[int, torch.Tensor, torch.Tensor]] = []
         self.reset()
+        if preload_core_experts:
+            self.preload_core_expert_blocks()
+
+    def preload_core_expert_blocks(self) -> None:
+        """Pin all core layers' Q8 expert blocks on device (~13 GB).
+
+        Eliminates per-token expert IO/dequantization during decode:
+        every routed expert in layers 6-17 is already resident.
+        Raises RuntimeError if free VRAM is insufficient.
+        """
+        if self._device.type != "cuda":
+            raise ValueError("preload_core_expert_blocks requires CUDA")
+        core_layers = list(
+            range(self.layout.loop_start, self.layout.loop_end)
+        )
+        self._q8_layer_capacity = len(core_layers)
+        # Estimate from tensor shapes before loading anything.
+        needed = 0
+        for layer in core_layers:
+            for name in ("ffn_gate_up_exps", "ffn_down_exps"):
+                record_shape = self._loader.tensor_shape(
+                    f"blk.{layer}.{name}.weight"
+                )
+                elems = 1
+                for dim in record_shape:
+                    elems *= dim
+                needed += (elems // 32) * 34 + elems // 32 * 2 // 2
+        free_bytes, _ = torch.cuda.mem_get_info(self._device)
+        if needed > free_bytes:
+            raise RuntimeError(
+                f"preloading core experts needs ~{needed / 1e9:.1f} GB, "
+                f"only {free_bytes / 1e9:.1f} GB free on {self._device}"
+            )
+        for layer in core_layers:
+            self._q8_expert_blocks(layer)
 
     # -- layout / weights ------------------------------------------------
     def _read_layout(self) -> ModelLayout:
@@ -285,7 +322,21 @@ class InklingModelReference:
         ) * message
 
     def _get_expert_blocks(self, layer: int, expert: int):
-        """Cached on-device Q8 blocks for one expert (both matrices)."""
+        """Cached on-device Q8 blocks for one expert (both matrices).
+
+        Full-layer resident blocks (preloaded core layers) take
+        precedence: slices are views into the layer tensors.
+        """
+        layer_cached = self._q8_layer_cache.get(layer)
+        if layer_cached is not None:
+            self._q8_layer_cache.move_to_end(layer)
+            gu_s, gu_q, dn_s, dn_q = layer_cached
+            return (
+                gu_s[expert],
+                gu_q[expert],
+                dn_s[expert],
+                dn_q[expert],
+            )
         key = (layer, expert)
         cached = self._q8_block_cache.get(key)
         if cached is not None:
@@ -602,7 +653,7 @@ class InklingModelReference:
             blocks.extend([scales, quants])
         result = tuple(blocks)
         self._q8_layer_cache[layer] = result
-        while len(self._q8_layer_cache) > 2:
+        while len(self._q8_layer_cache) > self._q8_layer_capacity:
             self._q8_layer_cache.popitem(last=False)
         return result
 
