@@ -521,6 +521,42 @@ With the Q8_0 GGUF present and authoritative sources fetched
   builders land upstream. Grouped expert GEMM via CUTLASS not
   pursued (no BF16 path; our Q8 Triton grouped kernel already
   beats torch grouped_mm 1.6-2.0x measured earlier).
+* Tiled flash-style prefill attention (`kernels/prefill_attention.py`):
+  program per (16-query block, head), KV streamed in blocks, tl.dot
+  scores/accumulation, rel-bias gather over distance chunks, sink-seeded
+  online softmax, causal+SWA masks, bf16 rounding points matching the
+  port. Beats decode_attention 1.07-1.38x @T=128, ~2x @T=512, 2.8-3.0x
+  @T=2048 (results/prefill-attention/bench.csv); port uses it for
+  chunks >=64 (real-checkpoint prefill==decode-loop and chunking
+  invariance tests pass). No window start-block skip (positions are
+  absolute, loop indices are array-local).
+* Packed-QKV semantics bugfix: unfused branch of build_attention_inputs
+  left packed_qkv as the RAW projection while fused mode stores the
+  post-processed concatenation (benchmark_loop_executor's
+  kernel-vs-reference assert compared raw vs postprocessed -> V-segment
+  mismatches; suite tests compare q/k/v and stayed green). Unfused
+  branch now also stores the post-processed concat.
+* Per-visit launch fusion (persistent-visit, staged form): inverse-RMS
+  + weighted norm-apply fused into one kernel
+  (`qkv_stream_norm_apply`, also serves MoE single-stream norm),
+  replacing the inverse-RMS kernel + ~9 torch ops in
+  build_attention_inputs and 3 ops in build_moe_inputs. Full-schedule
+  kernel launches 2037 -> 933 @T=1; eager 28.5 -> 23.3 ms; graphed
+  replay 3.79 -> 2.87 ms @T=1 (6.51 -> 5.25 ms @T=128). A monolithic
+  one-launch-per-visit kernel (incl. the QKV GEMM phase, needing
+  grid-wide sync between unlike tilings) was not pursued: remaining
+  graph-replay time is dominated by kernel execution (cross+down
+  latency, grouped GEMM), not gaps. See Nsight table below.
+* Nsight fixed-config profiles (results/nsight-profiles/profiles.csv):
+  _q8_grouped_kernel gate_up @T=128: 1.34 ms, DRAM 33%, tensor pipe
+  16%, 66 regs (dequant/load-bound); @T=1 the kernel itself is 78 us
+  vs 263 us wrapper total (~185 us host sort/unique/sync overhead --
+  the static kernel removes it). _fused_cross_gate_down_kernel:
+  66-67 us at BOTH T=1 and T=128 (single program per token; pure
+  latency, tensor pipe 0%) -- at decode ~1.6 ms/token of the 2.87 ms
+  graph replay; splitting its phases/streams across programs is the
+  next kernel-level target. Loop-QKV stream projection fixed-config:
+  35.9 us @T=128, 60 regs, DRAM 23%, tensor 25%.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
@@ -539,10 +575,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **435 passed, 13 skipped** (real-file smoke/wiring/
+Result (GPU venv): **464 passed, 13 skipped** (real-file smoke/wiring/
 prefill/residency tests skip unless `INKLING_GGUF_PATH` is set; all
 pass against the downloaded Q8_0 file). Under the CPU-only system
-Python the same run gives 220 passed / 228 skipped (CUDA kernel tests
+Python the same run gives 220 passed / 257 skipped (CUDA kernel tests
 skip).
 
 The tests also pass when launched from the repository root with:

@@ -1,0 +1,6 @@
+kernel,tokens,duration_us,registers_per_thread,dram_pct_of_peak,sm_pct_of_peak,tensor_pipe_pct_of_peak,warps_active_pct_of_peak,notes
+_stream_projection_kernel (loop_qkv),128,35.87,60,23.34,25.24,25.24,,fixed-config direct launch; DRAM-bound-ish latency
+_q8_grouped_kernel (gate_up 2304x2304),128,1340,66,33.43,15.66,15.66,57.93,grid (128,36,1); dequant + loads bound; tensor pipe low
+_q8_grouped_kernel (gate_up 2304x2304),1,77.76,66,39.56,17.01,17.01,14.95,grid (8,36,1); kernel itself 78us vs 263us wrapper total -> wrapper overhead ~185us (motivation for static kernel)
+_fused_cross_gate_down_kernel,128,66.72,88,3.49,19.01,0.0,16.89,grid (128,1,1)x256thr; elementwise phases; no tensor cores
+_fused_cross_gate_down_kernel,1,66.05,88,2.54,0.14,0.0,16.78,grid (1,1,1)x256thr; same duration as T=128 -> pure latency; ~66us x 24 gated visits ~1.6ms of 2.87ms graph replay at T=1 (optimization target: split streams/phases across programs)

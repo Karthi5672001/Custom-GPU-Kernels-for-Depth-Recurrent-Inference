@@ -223,11 +223,20 @@ def _check_attention_intermediates(bank, params, output, dtype):
     )
     proj_rtol = 2e-2 if dtype == torch.bfloat16 else 1e-2
     proj_atol = 2e-2 if dtype == torch.bfloat16 else 1e-2
-    torch.testing.assert_close(
-        output.packed_qkv, exp_packed, rtol=proj_rtol, atol=proj_atol
-    )
 
     exp_q, exp_k, exp_v = _plain_postprocess(exp_packed, params)
+    # packed_qkv semantics (both modes): post-processed concatenation.
+    exp_packed_post = torch.cat(
+        [
+            exp_q.reshape(exp_packed.shape[0], -1),
+            exp_k.reshape(exp_packed.shape[0], -1),
+            exp_v.reshape(exp_packed.shape[0], -1),
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(
+        output.packed_qkv, exp_packed_post, rtol=proj_rtol, atol=proj_atol
+    )
     torch.testing.assert_close(
         output.q, exp_q, rtol=proj_rtol, atol=proj_atol
     )
