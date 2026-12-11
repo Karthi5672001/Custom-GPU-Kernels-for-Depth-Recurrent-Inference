@@ -30,7 +30,7 @@ from kernels.loop_qkv_projection import (
 )
 from kernels.message_gate import grouped_three_gate_qkv, message_gate
 from kernels.qkv_fused_postprocess import fused_qkv_projection_postprocess
-from kernels.qkv_stream_inverse_rms import qkv_stream_inverse_rms
+from kernels.qkv_stream_inverse_rms import qkv_stream_norm_apply
 from loop.contract import (
     CONTRACT,
     CORE_END,
@@ -525,8 +525,10 @@ def build_attention_inputs(
             )
 
     if flags.use_custom_loop_qkv and mixed_qkv.is_cuda:
-        inverse_rms = qkv_stream_inverse_rms(
-            mixed_qkv, epsilon=params.epsilon
+        # Fused single launch: inverse RMS + weighted norm-apply
+        # (replaces the inverse-RMS kernel plus ~9 torch ops).
+        inverse_rms, input_qkv = qkv_stream_norm_apply(
+            mixed_qkv, norm_weights, epsilon=params.epsilon
         )
     else:
         inverse_rms = torch.stack(
@@ -538,18 +540,17 @@ def build_attention_inputs(
             ],
             dim=1,
         )
-
-    input_qkv = torch.stack(
-        [
-            (
-                mixed_qkv[:, s].float()
-                * inverse_rms[:, s][:, None]
-                * norm_weights[s].float()[None, :]
-            ).to(mixed_qkv.dtype)
-            for s in range(3)
-        ],
-        dim=1,
-    )
+        input_qkv = torch.stack(
+            [
+                (
+                    mixed_qkv[:, s].float()
+                    * inverse_rms[:, s][:, None]
+                    * norm_weights[s].float()[None, :]
+                ).to(mixed_qkv.dtype)
+                for s in range(3)
+            ],
+            dim=1,
+        )
 
     weight_q, weight_k, weight_v = params.qkv_weights
     qkv_args = (
@@ -696,14 +697,26 @@ def build_moe_inputs(
     else:
         mixed_moe = current_mix
 
-    moe_input = (
-        mixed_moe.float()
-        * torch.rsqrt(
-            torch.mean(mixed_moe.float() ** 2, dim=-1, keepdim=True)
-            + params.epsilon
+    if (
+        flags.use_custom_loop_qkv
+        and mixed_moe.is_cuda
+        and not return_debug
+    ):
+        _, normed_moe = qkv_stream_norm_apply(
+            mixed_moe.unsqueeze(1),
+            [params.post_attention_norm_weight],
+            epsilon=params.epsilon,
         )
-        * params.post_attention_norm_weight.float()
-    ).to(mixed_moe.dtype)
+        moe_input = normed_moe[:, 0]
+    else:
+        moe_input = (
+            mixed_moe.float()
+            * torch.rsqrt(
+                torch.mean(mixed_moe.float() ** 2, dim=-1, keepdim=True)
+                + params.epsilon
+            )
+            * params.post_attention_norm_weight.float()
+        ).to(mixed_moe.dtype)
 
     return MoeInputs(
         visit=visit,

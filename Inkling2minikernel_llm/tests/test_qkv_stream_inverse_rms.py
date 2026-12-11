@@ -5,7 +5,10 @@ from __future__ import annotations
 import pytest
 import torch
 
-from kernels.qkv_stream_inverse_rms import qkv_stream_inverse_rms
+from kernels.qkv_stream_inverse_rms import (
+    qkv_stream_inverse_rms,
+    qkv_stream_norm_apply,
+)
 from loop.contract import CONTRACT
 
 D = CONTRACT.hidden_size
@@ -77,6 +80,61 @@ def test_stream_inverse_rms_streams_are_independent():
 def test_stream_inverse_rms_requires_cuda():
     with pytest.raises(ValueError):
         qkv_stream_inverse_rms(torch.randn((1, 3, D)))
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: str(d))
+@pytest.mark.parametrize("num_tokens", [1, 17, 128])
+@pytest.mark.parametrize("num_streams", [1, 3])
+def test_stream_norm_apply_matches_torch(num_tokens, dtype, num_streams):
+    streams = _rand((num_tokens, num_streams, D), dtype, seed=401)
+    weights = [
+        _rand((D,), dtype, seed=410 + s) * 0.1 + 1.0
+        for s in range(num_streams)
+    ]
+
+    inverse_rms, normed = qkv_stream_norm_apply(streams, weights)
+
+    expected_inv = torch.rsqrt(
+        (streams.float() ** 2).mean(dim=-1) + 1e-6
+    )
+    expected_normed = (
+        streams.float()
+        * expected_inv.unsqueeze(-1)
+        * torch.stack(weights).float().unsqueeze(0)
+    ).to(dtype)
+    assert inverse_rms.shape == (num_tokens, num_streams)
+    assert normed.shape == streams.shape
+    assert normed.dtype == dtype
+    torch.testing.assert_close(
+        inverse_rms, expected_inv, rtol=1e-5, atol=1e-6
+    )
+    tol = (
+        dict(rtol=1e-5, atol=1e-6)
+        if dtype == torch.float32
+        else dict(rtol=2e-2, atol=2e-2)
+    )
+    torch.testing.assert_close(normed, expected_normed, **tol)
+    # Inverse RMS agrees with the standalone kernel exactly.
+    if num_streams == 3:
+        torch.testing.assert_close(
+            inverse_rms,
+            qkv_stream_inverse_rms(streams),
+            rtol=0.0,
+            atol=0.0,
+        )
+
+
+@requires_cuda
+def test_stream_norm_apply_rejects_bad_weights():
+    streams = _rand((2, 3, D), torch.bfloat16, seed=501)
+    weights = [_rand((D,), torch.bfloat16, seed=510 + s) for s in range(3)]
+    with pytest.raises(ValueError):
+        qkv_stream_norm_apply(streams, weights[:2])
+    with pytest.raises(ValueError):
+        qkv_stream_norm_apply(
+            streams, [torch.randn((D - 1,), device="cuda")] * 3
+        )
 
 
 @requires_cuda
