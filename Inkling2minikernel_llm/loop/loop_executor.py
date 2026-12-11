@@ -84,6 +84,9 @@ class AttentionInputs:
     visit: Visit
     current_sources: torch.Tensor
     current_mix: torch.Tensor
+    # Post-norm per-stream Q/K/V projection inputs [T, 3, D] (the exact
+    # inputs the real attention projections consume).
+    input_qkv: torch.Tensor
     mixed_qkv: torch.Tensor
     inverse_rms: torch.Tensor
     packed_qkv: torch.Tensor
@@ -406,6 +409,18 @@ def build_attention_inputs(
             dim=1,
         )
 
+    input_qkv = torch.stack(
+        [
+            (
+                mixed_qkv[:, s].float()
+                * inverse_rms[:, s][:, None]
+                * norm_weights[s].float()[None, :]
+            ).to(mixed_qkv.dtype)
+            for s in range(3)
+        ],
+        dim=1,
+    )
+
     weight_q, weight_k, weight_v = params.qkv_weights
     qkv_args = (
         mixed_qkv[:, 0],
@@ -432,6 +447,7 @@ def build_attention_inputs(
         visit=visit,
         current_sources=sources,
         current_mix=current_mix,
+        input_qkv=input_qkv,
         mixed_qkv=mixed_qkv,
         inverse_rms=inverse_rms,
         packed_qkv=packed_qkv,

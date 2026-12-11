@@ -9,7 +9,7 @@ from .gguf_loader import (
     load_gate_weights,
 )
 from .message_gate_reference import message_gate_reference
-from .model_reference import InklingModelReference
+from .model_reference import ExecutorPortAdapter, InklingModelReference
 from .query_mapping import (
     CHECKPOINT_MAPPING_STATUS,
     INTERNAL_QUERY_SHAPE,
@@ -24,6 +24,7 @@ from .query_mapping import (
 
 __all__ = [
     "CHECKPOINT_MAPPING_STATUS",
+    "ExecutorPortAdapter",
     "GGUFLoader",
     "INTERNAL_QUERY_SHAPE",
     "InklingModelReference",

@@ -59,6 +59,9 @@ def test_short_convolution_matches_manual():
     model = object.__new__(InklingModelReference)
     model._conv_hist = {}
     model._device = torch.device("cpu")
+    model._rounding_mode = "fp32"
+    model.record_trace = False
+    model.trace = []
 
     taps = torch.tensor(
         [[1.0, 2.0, 3.0, 4.0], [0.5, -1.0, 0.0, 2.0]]

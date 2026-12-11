@@ -391,11 +391,18 @@ With the Q8_0 GGUF present and authoritative sources fetched
 * Real-params executor timing (layer 6 params dequantized/cast BF16):
   one visit 0.73 ms @T=1, 0.77 ms @T=128 — consistent with synthetic
   benchmarks (weights are the same shapes; launch-bound).
-* Remaining gaps: BF16 rounding-point mode (splash `--rows bf16`) not
-  ported — FP32 port only; prefill is decode-loop (exact, slow);
-  executor stubs not yet replaced by the ported attention/MoE (the
-  port is standalone reference code today); llama.cpp binary oracle
-  not located on this machine (splash NumPy oracle used instead).
+* Executor wiring: `ExecutorPortAdapter` runs the port's attention/FFN
+  halves as executor callables with per-slot caches; env-gated test
+  compares traces + logits vs the monolithic port (pass). BF16 mode
+  (`rounding="bf16"`, splash rounding points): vs splash `--rows bf16`
+  oracle argmax agrees both tokens, cosine 0.998-0.9996, but max logit
+  diff ~1.1-1.6 (mean ~0.2-0.3) — per-application trace comparison
+  shows gradual few-ULP divergence growth over 48 applications
+  (accumulation-order rounding flips), not a single-point error;
+  treat BF16 mode as approximate. FP32 mode remains the exact oracle.
+* Remaining gaps: prefill is decode-loop (exact, slow); llama.cpp
+  binary oracle not located on this machine (splash NumPy oracle
+  used instead).
 
 ## Tests
 
@@ -406,10 +413,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **365 passed, 2 skipped** (real-file smoke tests skip
-unless `INKLING_GGUF_PATH` is set; both pass against the downloaded
-Q8_0 file). Under the CPU-only system Python the same run gives
-210 passed / 157 skipped (CUDA kernel tests skip).
+Result (GPU venv): **365 passed, 3 skipped** (real-file smoke/wiring
+tests skip unless `INKLING_GGUF_PATH` is set; all pass against the
+downloaded Q8_0 file). Under the CPU-only system Python the same run
+gives 210 passed / 158 skipped (CUDA kernel tests skip).
 
 The tests also pass when launched from the repository root with:
 

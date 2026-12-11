@@ -1,28 +1,26 @@
-"""PyTorch (FP32) decode reference port of Inkling 2 Mini.
+"""PyTorch reference port of Inkling 2 Mini (decode, FP32 or BF16-rounded).
 
 Implements the model equations from the authoritative sources
 (llama.cpp `inkling2.cpp`/`inkling2-loop.cpp`, the splash project's
 executable NumPy reference, and the gufo FORWARD.md tensor mapping)
-against GGUF tensors loaded by `reference/gguf_loader.py`:
+against GGUF tensors loaded by `reference/gguf_loader.py`.
 
-* token embedding + weighted RMSNorm;
-* 48 applications per token (prelude, 3 core passes, coda), each with
-  its own KV cache slot and short-conv histories;
-* block AttnRes mixes (layer 0: none; full layers 5/11/17/23: three
-  queries), cross-pass messages from the previous pass's B2/B3 states,
-  rank-64 message gates;
-* attention: Q/K/V/relative/sink/gate projections, short convolutions
-  (dynamic taps on full layers), per-head scales + L2 clips, relative
-  bias table, sink-logit softmax, sigmoid output gate, output proj +
-  post conv;
-* MoE: sigmoid router + selection bias (top-8), SITU experts, post conv;
-* final block mix, output norm, lm_head over the real vocabulary,
-  softcap 30.
+Modes:
+* ``rounding="fp32"``: FP32 throughout (matches splash `--rows fp32`).
+* ``rounding="bf16"``: FP32 compute with BF16 rounding (round-to-nearest
+  even, kept in FP32) at the points the BF16 source rounds, per splash:
+  normed attention/FFN inputs, gate down-projection input/output,
+  q/k/v/relative/sink/gate/output/dynamic-tap projection outputs,
+  q/relative after clip and log-scale, k after clip, v after norm,
+  convolution outputs, gated context, eager-attention scores/bias/
+  probabilities/context, expert projections/activations, MoE output,
+  layer output, embedding-norm output, head norm + lm_head output
+  (softcap stays FP32).  Block mixes, message gates (except down
+  input/output), residual sums and the router stay FP32.
 
-Decode is one token at a time with explicit caches; prefill is the same
-loop over tokens (correct, not optimized).  FP32 throughout -- the
-bf16 rounding points of the original model are a later refinement
-(splash `--rows bf16` documents them).
+The monolithic `decode_token` path and the executor adapter
+(`ExecutorPortAdapter`, used with `loop.loop_executor`) share the same
+attention/FFN halves, so both exercise identical equations.
 """
 
 from __future__ import annotations
@@ -37,6 +35,7 @@ from reference.gguf_loader import GGUFLoader
 
 CLIP_EPSILON = 1e-6
 ROUTING_EPSILON = 1e-20
+_MIX_EPSILON = 1e-6
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +97,7 @@ def _l2_clip(x: torch.Tensor, threshold: float) -> torch.Tensor:
     return x * scale
 
 
-def _block_mix(states, current, queries, eps=1e-6):
+def _block_mix(states, current, queries, eps=_MIX_EPSILON):
     """Softmax mix over [states..., current] normed, per query row."""
     normed = _unweighted_norm(
         torch.stack([*states, current], dim=0), eps
@@ -108,24 +107,22 @@ def _block_mix(states, current, queries, eps=1e-6):
     return weights.T @ normed
 
 
-def _message_gate(x, message, down, forget, gain, eps):
-    joined = torch.cat(
-        (_unweighted_norm(x, eps), _unweighted_norm(message, eps)), dim=-1
-    )
-    gate = down @ joined
-    return (1.0 - torch.tanh(forget @ gate)) * x + torch.tanh(
-        gain @ gate
-    ) * message
-
-
 class InklingModelReference:
     """Single-sequence decode port over a GGUFLoader."""
 
-    def __init__(self, loader: GGUFLoader, device="cpu"):
+    def __init__(self, loader: GGUFLoader, device="cpu", rounding="fp32"):
+        if rounding not in ("fp32", "bf16"):
+            raise ValueError(
+                f"rounding must be 'fp32' or 'bf16', received {rounding!r}"
+            )
         self._loader = loader
         self._device = torch.device(device)
+        self._rounding_mode = rounding
         self.layout = self._read_layout()
         self._device_cache: dict[str, torch.Tensor] = {}
+        # Optional per-application trace: list of (slot, attn_out, ffn_out).
+        self.record_trace = False
+        self.trace: list[tuple[int, torch.Tensor, torch.Tensor]] = []
         self.reset()
 
     # -- layout / weights ------------------------------------------------
@@ -181,9 +178,14 @@ class InklingModelReference:
 
     def reset(self) -> None:
         self._position = 0
-        # slot -> (positions [S], keys [kv,S,dim], values [kv,S,dim])
         self._kv: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._conv_hist: dict[tuple[int, str], torch.Tensor] = {}
+        self.trace = []
+
+    def _round(self, x: torch.Tensor) -> torch.Tensor:
+        if self._rounding_mode == "bf16":
+            return x.to(torch.bfloat16).float()
+        return x
 
     def _weight(self, name: str) -> torch.Tensor:
         cached = self._device_cache.get(name)
@@ -234,7 +236,19 @@ class InklingModelReference:
             out = out + tap * window[width - 1 - lag]
         terms = 2 * width + 1 if dynamic is not None else width + 1
         self._conv_hist[key] = window[1:]
-        return (out + x) / math.sqrt(terms)
+        return self._round((out + x) / math.sqrt(terms))
+
+    def _gate(self, x, message, down, forget, gain, eps):
+        joined = self._round(
+            torch.cat(
+                (_unweighted_norm(x, eps), _unweighted_norm(message, eps)),
+                dim=-1,
+            )
+        )
+        gate = self._round(down @ joined)
+        return (1.0 - torch.tanh(forget @ gate)) * x + torch.tanh(
+            gain @ gate
+        ) * message
 
     def _moe(self, layer: int, x: torch.Tensor) -> torch.Tensor:
         layout = self.layout
@@ -253,17 +267,21 @@ class InklingModelReference:
                 layer, "ffn_gate_up_exps", expert_idx
             )
             down = self._expert_weight(layer, "ffn_down_exps", expert_idx)
-            gate, up = torch.split(gate_up @ x, layout.expert_intermediate)
+            gate, up = torch.split(
+                self._round(gate_up @ x), layout.expert_intermediate
+            )
             activation = (
                 torch.tanh(gate / layout.gate_softcap) * layout.gate_softcap
                 * torch.sigmoid(gate)
                 * torch.tanh(up / layout.up_softcap) * layout.up_softcap
             )
-            out = out + weight * (down @ activation)
-        return out
+            expert_out = self._round(down @ self._round(activation))
+            out = out + weight * expert_out
+        return self._round(out)
 
-    # -- one application ---------------------------------------------------
-    def _application(self, slot, layer, hidden, stack, messages):
+    # -- halves ------------------------------------------------------------
+    def _attention_core(self, slot, layer, inputs, position):
+        """Attention from post-norm Q/K/V inputs [D] each -> attn output."""
         layout = self.layout
         eps = layout.norm_eps
         sliding = layout.sliding[layer]
@@ -272,40 +290,6 @@ class InklingModelReference:
             layout.kv_heads,
             layout.head_dim,
         )
-        position = self._position
-
-        # Attention inputs.
-        if layer == 0 or not self._has(layer, "attn_res_query"):
-            inputs = [hidden, hidden, hidden]
-        else:
-            queries = self._layer_weight(layer, "attn_res_query").reshape(
-                -1, layout.hidden
-            )
-            mixed = _block_mix(stack, hidden, queries, eps)
-            if sliding:
-                inputs = [mixed[0], mixed[0], mixed[0]]
-            else:
-                inputs = [mixed[0], mixed[1], mixed[2]]
-
-        if messages is not None:
-            for j, kind in enumerate(("q", "k", "v")):
-                inputs[j] = _message_gate(
-                    inputs[j],
-                    messages[j],
-                    self._layer_weight(layer, f"loop_{kind}_ctrl_down"),
-                    self._layer_weight(layer, f"loop_{kind}_ctrl_forget"),
-                    self._layer_weight(layer, f"loop_{kind}_ctrl_gain"),
-                    eps,
-                )
-
-        if sliding:
-            norm_w = self._layer_weight(layer, "attn_norm")
-            inputs = [_rms_norm(x, norm_w, eps) for x in inputs]
-        else:
-            inputs = [
-                _rms_norm(x, self._layer_weight(layer, f"attn_{kind}_inp_norm"), eps)
-                for x, kind in zip(inputs, ("q", "k", "v"))
-            ]
         q_in, k_in, v_in = inputs
 
         tau = 1.0
@@ -314,28 +298,34 @@ class InklingModelReference:
                 max((position + 1) / layout.log_scale_floor, 1.0)
             )
 
-        q = (self._layer_weight(layer, "attn_q") @ q_in).view(heads, dim)
-        q = _l2_clip(q * self._layer_weight(layer, "attn_q_clip"), layout.qk_clip)
-        q = q * tau
+        q = self._round(self._layer_weight(layer, "attn_q") @ q_in).view(
+            heads, dim
+        )
+        q = self._round(
+            _l2_clip(q * self._layer_weight(layer, "attn_q_clip"), layout.qk_clip)
+        )
+        q = self._round(q * tau)
 
-        rel = (self._layer_weight(layer, "attn_rel") @ q_in).view(
+        rel = self._round(self._layer_weight(layer, "attn_rel") @ q_in).view(
             heads, layout.relative_length
         )
-        rel = _l2_clip(
-            rel * self._layer_weight(layer, "attn_rel_clip"),
-            layout.relative_clip,
+        rel = self._round(
+            _l2_clip(
+                rel * self._layer_weight(layer, "attn_rel_clip"),
+                layout.relative_clip,
+            )
         )
-        rel = rel * tau
+        rel = self._round(rel * tau)
 
-        sink = self._layer_weight(layer, "attn_sink_proj") @ q_in
-        gate = self._layer_weight(layer, "attn_gate") @ q_in
+        sink = self._round(self._layer_weight(layer, "attn_sink_proj") @ q_in)
+        gate = self._round(self._layer_weight(layer, "attn_gate") @ q_in)
 
         convolved = []
         for x_in, kind in ((k_in, "k"), (v_in, "v")):
-            projected = self._layer_weight(layer, f"attn_{kind}") @ x_in
+            projected = self._round(self._layer_weight(layer, f"attn_{kind}") @ x_in)
             dynamic = None
             if not sliding:
-                dynamic = (
+                dynamic = self._round(
                     self._layer_weight(layer, f"attn_{kind}_conv_proj") @ x_in
                 ).view(kv_heads, layout.conv_taps)
             conv_out = self._short_conv(
@@ -346,10 +336,9 @@ class InklingModelReference:
                 dynamic,
             )
             convolved.append(conv_out.view(kv_heads, dim))
-        k = _l2_clip(convolved[0], layout.qk_clip)
-        v = _unweighted_norm(convolved[1], eps)
+        k = self._round(_l2_clip(convolved[0], layout.qk_clip))
+        v = self._round(_unweighted_norm(convolved[1], eps))
 
-        # Append to this slot's cache; trim sliding caches to the window.
         if slot in self._kv:
             positions, keys, values = self._kv[slot]
             positions = torch.cat(
@@ -367,33 +356,107 @@ class InklingModelReference:
             values = values[:, -layout.window :, :]
         self._kv[slot] = (positions, keys, values)
 
-        # Scores with relative bias + sink softmax.
         group = heads // kv_heads
         keys_expanded = keys.repeat_interleave(group, dim=0)
         values_expanded = values.repeat_interleave(group, dim=0)
-        scores = torch.einsum("hd,hsd->hs", q, keys_expanded) / math.sqrt(dim)
-        table = self._layer_weight(layer, "attn_rel_bias")  # [extent, rel_len]
+        # Splash/eager rounds the raw qk product and the scaled scores
+        # separately; keep the two roundings distinct in bf16 mode.
+        scores = self._round(torch.einsum("hd,hsd->hs", q, keys_expanded))
+        scores = self._round(scores / math.sqrt(dim))
+        table = self._layer_weight(layer, "attn_rel_bias")
         distances = position - positions
         extent = table.shape[0]
         bias_index = distances.clamp(0, extent - 1)
-        bias = torch.einsum("hd,sd->hs", rel, table[bias_index])
+        bias = self._round(torch.einsum("hd,sd->hs", rel, table[bias_index]))
         bias = torch.where(
             (distances < extent).unsqueeze(0), bias, torch.zeros_like(bias)
         )
-        scores = scores + bias
+        scores = self._round(scores + bias)
         peak = torch.maximum(scores.amax(dim=-1), sink)
         exp_scores = torch.exp(scores - peak.unsqueeze(-1))
         denom = exp_scores.sum(dim=-1) + torch.exp(sink - peak)
-        probs = exp_scores / denom.unsqueeze(-1)
-        context = torch.einsum("hs,hsd->hd", probs, values_expanded)
+        probs = self._round(exp_scores / denom.unsqueeze(-1))
+        context = self._round(torch.einsum("hs,hsd->hd", probs, values_expanded))
 
-        gated = context.reshape(heads * dim) * torch.sigmoid(gate)
-        attn_projected = self._layer_weight(layer, "attn_output") @ gated
+        gated = self._round(
+            context.reshape(heads * dim) * torch.sigmoid(gate)
+        )
+        attn_projected = self._round(
+            self._layer_weight(layer, "attn_output") @ gated
+        )
         attn_out = self._short_conv(
             slot,
             "attn",
             attn_projected,
             self._layer_weight(layer, "attn_post_conv"),
+        )
+        if self.record_trace:
+            self.trace.append((slot, attn_out.clone(), None))
+        return attn_out
+
+    def _ffn_core(self, slot, layer, moe_input):
+        moe_out = self._moe(layer, moe_input)
+        ffn_out = self._short_conv(
+            slot,
+            "ffn",
+            moe_out,
+            self._layer_weight(layer, "ffn_post_conv"),
+        )
+        if self.record_trace:
+            for idx in range(len(self.trace) - 1, -1, -1):
+                if self.trace[idx][0] == slot and self.trace[idx][2] is None:
+                    self.trace[idx] = (slot, self.trace[idx][1], ffn_out.clone())
+                    break
+            else:
+                self.trace.append((slot, None, ffn_out.clone()))
+        return ffn_out
+
+    # -- one application ---------------------------------------------------
+    def _application(self, slot, layer, hidden, stack, messages):
+        layout = self.layout
+        eps = layout.norm_eps
+        sliding = layout.sliding[layer]
+
+        if layer == 0 or not self._has(layer, "attn_res_query"):
+            inputs = [hidden, hidden, hidden]
+        else:
+            queries = self._layer_weight(layer, "attn_res_query").reshape(
+                -1, layout.hidden
+            )
+            mixed = _block_mix(stack, hidden, queries, eps)
+            if sliding:
+                inputs = [mixed[0], mixed[0], mixed[0]]
+            else:
+                inputs = [mixed[0], mixed[1], mixed[2]]
+
+        if messages is not None:
+            for j, kind in enumerate(("q", "k", "v")):
+                inputs[j] = self._gate(
+                    inputs[j],
+                    messages[j],
+                    self._layer_weight(layer, f"loop_{kind}_ctrl_down"),
+                    self._layer_weight(layer, f"loop_{kind}_ctrl_forget"),
+                    self._layer_weight(layer, f"loop_{kind}_ctrl_gain"),
+                    eps,
+                )
+
+        if sliding:
+            norm_w = self._layer_weight(layer, "attn_norm")
+            inputs = [self._round(_rms_norm(x, norm_w, eps)) for x in inputs]
+        else:
+            inputs = [
+                self._round(
+                    _rms_norm(
+                        x,
+                        self._layer_weight(layer, f"attn_{kind}_inp_norm"),
+                        eps,
+                    )
+                )
+                for x, kind in zip(inputs, ("q", "k", "v"))
+            ]
+
+        attn_out = self._attention_core(
+            slot, layer, tuple(inputs), self._position
         )
 
         if layer % layout.block_size == 0:
@@ -402,7 +465,6 @@ class InklingModelReference:
         else:
             residual = hidden + attn_out
 
-        # FFN input mix + optional MoE gate.
         ffn_mix = _block_mix(
             stack,
             residual,
@@ -410,7 +472,7 @@ class InklingModelReference:
             eps,
         )[0]
         if messages is not None:
-            ffn_mix = _message_gate(
+            ffn_mix = self._gate(
                 ffn_mix,
                 messages[3],
                 self._layer_weight(layer, "loop_ffn_ctrl_down"),
@@ -418,17 +480,41 @@ class InklingModelReference:
                 self._layer_weight(layer, "loop_ffn_ctrl_gain"),
                 eps,
             )
-        normed = _rms_norm(
-            ffn_mix, self._layer_weight(layer, "ffn_norm"), eps
+        normed = self._round(
+            _rms_norm(ffn_mix, self._layer_weight(layer, "ffn_norm"), eps)
         )
-        moe_out = self._moe(layer, normed)
-        ffn_out = self._short_conv(
-            slot,
-            "ffn",
-            moe_out,
-            self._layer_weight(layer, "ffn_post_conv"),
+        ffn_out = self._ffn_core(slot, layer, normed)
+        output = self._round(residual + ffn_out)
+        return output, stack
+
+    # -- head ---------------------------------------------------------------
+    def _logits_from_final(self, final: torch.Tensor) -> torch.Tensor:
+        layout = self.layout
+        normed = self._round(
+            _rms_norm(
+                final, self._weight("output_norm.weight"), layout.norm_eps
+            )
         )
-        return residual + ffn_out, stack
+        logits = torch.empty(
+            layout.vocabulary, device=self._device, dtype=torch.float32
+        )
+        chunk = 16384
+        for start in range(0, layout.vocabulary, chunk):
+            stop = min(start + chunk, layout.vocabulary)
+            rows = self._loader.tensor_outer_slice(
+                "output.weight", start, stop
+            ).to(device=self._device, dtype=torch.float32)
+            logits[start:stop] = self._round(rows @ normed)
+        return torch.tanh(logits / layout.logit_softcap) * layout.logit_softcap
+
+    def embedding_row_normed(self, token_id: int) -> torch.Tensor:
+        """The normed embedding hidden state entering application 0."""
+        row = self._loader.tensor_outer_slice(
+            "token_embd.weight", token_id, token_id + 1
+        )[0].to(device=self._device, dtype=torch.float32)
+        return self._round(
+            _rms_norm(row, self._weight("token_embd_norm.weight"), self.layout.norm_eps)
+        )
 
     # -- decode ------------------------------------------------------------
     def decode_token(self, token_id: int) -> torch.Tensor:
@@ -436,12 +522,7 @@ class InklingModelReference:
         layout = self.layout
         eps = layout.norm_eps
 
-        emb_row = self._loader.tensor_outer_slice(
-            "token_embd.weight", token_id, token_id + 1
-        )[0].to(device=self._device, dtype=torch.float32)
-        hidden = _rms_norm(
-            emb_row, self._weight("token_embd_norm.weight"), eps
-        )
+        hidden = self.embedding_row_normed(token_id)
         stack: list[torch.Tensor] = []
         slot = 0
 
@@ -483,22 +564,7 @@ class InklingModelReference:
             self._weight("output_res_query.weight").reshape(1, -1),
             eps,
         )[0]
-        normed = _rms_norm(
-            final, self._weight("output_norm.weight"), eps
-        )
-
-        logits = torch.empty(
-            layout.vocabulary, device=self._device, dtype=torch.float32
-        )
-        chunk = 16384
-        for start in range(0, layout.vocabulary, chunk):
-            stop = min(start + chunk, layout.vocabulary)
-            rows = self._loader.tensor_outer_slice(
-                "output.weight", start, stop
-            ).to(device=self._device, dtype=torch.float32)
-            logits[start:stop] = rows @ normed
-        logits = torch.tanh(logits / layout.logit_softcap) * layout.logit_softcap
-
+        logits = self._logits_from_final(final)
         self._position += 1
         return logits
 
@@ -509,7 +575,58 @@ class InklingModelReference:
         )
 
 
+class ExecutorPortAdapter:
+    """Adapt a model port to the executor's attention/MoE callables.
+
+    The executor owns scheduling, mixes and the state bank; this adapter
+    runs the port's attention/FFN halves for single-token (T=1) visits,
+    sharing the port's per-slot KV/conv caches.  In BF16 rounding mode
+    the MoE callable returns a delta that lands the bank's active sum
+    exactly on the rounded layer output (matching the monolithic path).
+    """
+
+    def __init__(self, model: InklingModelReference):
+        self._model = model
+        self._position = 0
+
+    def attention_fn(self, visit, inputs):
+        if inputs.input_qkv is None:
+            raise ValueError("adapter requires AttentionInputs.input_qkv")
+        if inputs.input_qkv.shape[0] != 1:
+            raise ValueError("adapter supports T=1 executor runs only")
+        stream_inputs = tuple(
+            inputs.input_qkv[0, s].float() for s in range(3)
+        )
+        out = self._model._attention_core(
+            visit.visit_index,
+            visit.layer_idx,
+            stream_inputs,
+            self._position,
+        )
+        return out.unsqueeze(0).to(inputs.current_mix.dtype)
+
+    def moe_fn(self, visit, inputs):
+        if inputs.moe_input.shape[0] != 1:
+            raise ValueError("adapter supports T=1 executor runs only")
+        ffn_out = self._model._ffn_core(
+            visit.visit_index,
+            visit.layer_idx,
+            inputs.moe_input[0].float(),
+        )
+        if self._model._rounding_mode == "bf16":
+            residual = inputs.current_sources[0, -1].float()
+            delta = self._model._round(residual + ffn_out) - residual
+        else:
+            delta = ffn_out
+        if visit.visit_index == 47:
+            self._position += 1
+            self._model._position += 1
+        return delta.unsqueeze(0).to(inputs.moe_input.dtype)
+
+
 __all__ = [
+    "CONTRACT",
+    "ExecutorPortAdapter",
     "InklingModelReference",
     "ModelLayout",
 ]
