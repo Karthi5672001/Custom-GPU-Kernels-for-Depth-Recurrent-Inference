@@ -1,0 +1,329 @@
+"""Graph-capturable static-buffer decode adapter for the executor.
+
+``StaticDecodeAdapter`` mirrors ``ExecutorPortAdapter`` (single-token
+attention/MoE halves from the model port) but keeps all recurrent
+state in preallocated buffers with static shapes:
+
+- KV cache: ``[slots, kv_heads, max_len, head_dim]`` buffers written
+  by ``index_copy_`` at the position held in a device tensor, read by
+  the ``decode_attention`` kernel over the full buffer (entries past
+  the current position are masked by absolute key positions).
+- Short-conv history: one preallocated buffer updated in place.
+- Position: device tensor set from the host before each replay.
+
+This makes one full 48-visit executor schedule capturable in a CUDA
+Graph (see ``GraphedAssembledDecoder``).  The monolithic port remains
+the correctness oracle; this adapter is validated against it.
+Prefill/state transfer: ``load_state_from_port`` copies a port that
+has run ``prefill``/``decode_token`` into the static buffers.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from kernels.decode_attention import decode_attention
+from reference.model_reference import (
+    InklingModelReference,
+    _block_mix,
+    _l2_clip,
+    _unweighted_norm,
+)
+
+_CONV_KINDS = {"k": 0, "v": 1, "attn": 2, "ffn": 3}
+
+
+class StaticDecodeAdapter:
+    """Executor attention/MoE callables with static-shape state."""
+
+    def __init__(self, port: InklingModelReference, max_len: int = 2048):
+        if port._device.type != "cuda":
+            raise ValueError("StaticDecodeAdapter requires a CUDA port")
+        if max_len <= 0:
+            raise ValueError("max_len must be positive")
+        self._port = port
+        self._layout = port.layout
+        layout = self._layout
+        self._max_len = max_len
+        self._num_slots = (
+            layout.loop_start
+            + layout.passes * (layout.loop_end - layout.loop_start)
+            + (layout.layers - layout.loop_end)
+        )
+        device = port._device
+        self._keys_buf = torch.zeros(
+            (self._num_slots, layout.kv_heads, max_len, layout.head_dim),
+            device=device,
+            dtype=torch.float32,
+        )
+        self._values_buf = torch.zeros_like(self._keys_buf)
+        self._key_pos_buf = torch.arange(max_len, device=device)
+        self._pos_buf = torch.zeros(1, device=device, dtype=torch.int64)
+        self._conv_buf = torch.zeros(
+            (
+                self._num_slots,
+                len(_CONV_KINDS),
+                layout.conv_taps - 1,
+                layout.hidden,
+            ),
+            device=device,
+            dtype=torch.float32,
+        )
+        self._position_counter = 0
+        self.last_ffn_out: torch.Tensor | None = None
+
+    # -- state management (host-side, outside capture) -------------------
+    @property
+    def position(self) -> int:
+        return self._position_counter
+
+    def set_position(self, position: int) -> None:
+        self._position_counter = int(position)
+        self._pos_buf.fill_(int(position))
+
+    def reset_sequence(self) -> None:
+        self._keys_buf.zero_()
+        self._values_buf.zero_()
+        self._conv_buf.zero_()
+        self.last_ffn_out = None
+        self.set_position(0)
+
+    def load_state_from_port(self, port: InklingModelReference) -> None:
+        """Copy a monolithic port's KV/conv state into static buffers.
+
+        Port slots are *execution-order* indices; adapter buffers are
+        indexed by *logical* visit_index (see loop.visit_index), so
+        entries are remapped through the execution schedule.
+        """
+        from loop.visit_index import iter_execution_schedule
+
+        slot_map = {
+            pos: visit.visit_index
+            for pos, visit in enumerate(iter_execution_schedule())
+        }
+        self.reset_sequence()
+        for mono_slot, (positions, keys, values) in port._kv.items():
+            slot = slot_map.get(mono_slot)
+            if slot is None:
+                continue
+            idx = positions.to(torch.int64)
+            self._keys_buf[slot].index_copy_(1, idx, keys.float())
+            self._values_buf[slot].index_copy_(1, idx, values.float())
+        for (mono_slot, name), hist in port._conv_hist.items():
+            kind = _CONV_KINDS.get(name)
+            slot = slot_map.get(mono_slot)
+            if kind is None or slot is None:
+                continue
+            channels = hist.shape[-1]
+            self._conv_buf[slot, kind, :, :channels].copy_(hist.float())
+        self.set_position(port._position)
+
+    # -- static short convolution (mirrors port._short_conv) ----------
+    def _short_conv_static(self, slot, name, x, taps, dynamic=None):
+        port = self._port
+        width = taps.shape[-1]
+        channels = x.shape[-1]
+        hist = self._conv_buf[slot, _CONV_KINDS[name], :, :channels]
+        window = torch.cat((hist, x.unsqueeze(0)), dim=0)
+        out = torch.zeros_like(x)
+        for lag in range(width):
+            tap = taps[:, width - 1 - lag]
+            if dynamic is not None:
+                group = channels // dynamic.shape[0]
+                tap = tap + dynamic[:, lag].repeat_interleave(group)
+            out = out + tap * window[width - 1 - lag]
+        terms = 2 * width + 1 if dynamic is not None else width + 1
+        hist.copy_(window[1:])
+        return port._round((out + x) / math.sqrt(terms))
+
+    # -- static attention core (mirrors port._attention_core) ----------
+    def _attention_static(self, slot, layer, inputs):
+        port = self._port
+        layout = self._layout
+        eps = layout.norm_eps
+        sliding = layout.sliding[layer]
+        heads, kv_heads, dim = layout.heads, layout.kv_heads, layout.head_dim
+        q_in, k_in, v_in = inputs
+
+        if sliding:
+            tau = 1.0
+        else:
+            tau = 1.0 + layout.log_scale_alpha * torch.log(
+                torch.clamp(
+                    (self._pos_buf.float() + 1) / layout.log_scale_floor,
+                    min=1.0,
+                )
+            )
+
+        q = port._round(port._proj(q_in, port._layer_weight(layer, "attn_q"))).view(
+            heads, dim
+        )
+        q = port._round(
+            _l2_clip(q * port._layer_weight(layer, "attn_q_clip"), layout.qk_clip)
+        )
+        q = port._round(q * tau)
+
+        rel = port._round(
+            port._proj(q_in, port._layer_weight(layer, "attn_rel"))
+        ).view(heads, layout.relative_length)
+        rel = port._round(
+            _l2_clip(
+                rel * port._layer_weight(layer, "attn_rel_clip"),
+                layout.relative_clip,
+            )
+        )
+        rel = port._round(rel * tau)
+
+        sink = port._round(port._layer_weight(layer, "attn_sink_proj") @ q_in)
+        gate = port._round(port._proj(q_in, port._layer_weight(layer, "attn_gate")))
+
+        convolved = []
+        for x_in, kind in ((k_in, "k"), (v_in, "v")):
+            projected = port._round(
+                port._proj(x_in, port._layer_weight(layer, f"attn_{kind}"))
+            )
+            dynamic = None
+            if not sliding:
+                dynamic = port._round(
+                    port._layer_weight(layer, f"attn_{kind}_conv_proj") @ x_in
+                ).view(kv_heads, layout.conv_taps)
+            conv_out = self._short_conv_static(
+                slot,
+                kind,
+                projected,
+                port._layer_weight(layer, f"attn_{kind}_conv"),
+                dynamic,
+            )
+            convolved.append(conv_out.view(kv_heads, dim))
+        k = port._round(_l2_clip(convolved[0], layout.qk_clip))
+        v = port._round(_unweighted_norm(convolved[1], eps))
+
+        # Static KV write at the current position (tensor-indexed).
+        self._keys_buf[slot].index_copy_(1, self._pos_buf, k.unsqueeze(1))
+        self._values_buf[slot].index_copy_(1, self._pos_buf, v.unsqueeze(1))
+
+        context = decode_attention(
+            q.unsqueeze(0),
+            self._keys_buf[slot],
+            self._values_buf[slot],
+            rel.unsqueeze(0),
+            port._layer_weight(layer, "attn_rel_bias"),
+            sink.unsqueeze(0),
+            self._pos_buf,
+            self._key_pos_buf,
+            sliding=sliding,
+            window=layout.window,
+            rounding=port._rounding_mode,
+        )[0]
+
+        gated = port._round(
+            context.reshape(heads * dim) * torch.sigmoid(gate)
+        )
+        attn_projected = port._round(
+            port._proj(gated, port._layer_weight(layer, "attn_output"))
+        )
+        return self._short_conv_static(
+            slot,
+            "attn",
+            attn_projected,
+            port._layer_weight(layer, "attn_post_conv"),
+        )
+
+    # -- executor callables --------------------------------------------
+    def attention_fn(self, visit, inputs):
+        if inputs.input_qkv is None:
+            raise ValueError("adapter requires AttentionInputs.input_qkv")
+        if inputs.input_qkv.shape[0] != 1:
+            raise ValueError("StaticDecodeAdapter is single-token (T=1)")
+        if visit.visit_index >= self._num_slots:
+            raise ValueError(f"visit_index {visit.visit_index} out of range")
+        stream_inputs = tuple(
+            inputs.input_qkv[0, s].float() for s in range(3)
+        )
+        out = self._attention_static(
+            visit.visit_index, visit.layer_idx, stream_inputs
+        )
+        return out.unsqueeze(0).to(inputs.current_mix.dtype)
+
+    def moe_fn(self, visit, inputs):
+        port = self._port
+        if inputs.moe_input.shape[0] != 1:
+            raise ValueError("StaticDecodeAdapter is single-token (T=1)")
+        moe_out = port._moe(visit.layer_idx, inputs.moe_input[0].float())
+        ffn_out = self._short_conv_static(
+            visit.visit_index,
+            "ffn",
+            moe_out,
+            port._layer_weight(visit.layer_idx, "ffn_post_conv"),
+        )
+        self.last_ffn_out = ffn_out
+        ffn_out = ffn_out.unsqueeze(0)
+        if port._rounding_mode == "bf16":
+            residual = inputs.current_sources[:, -1].float()
+            delta = port._round(residual + ffn_out) - residual
+        else:
+            delta = ffn_out
+        if visit.visit_index == self._num_slots - 1:
+            self._position_counter += 1
+        return delta.to(inputs.moe_input.dtype)
+
+
+class GraphedAssembledDecoder:
+    """One CUDA Graph of the full executor schedule with real compute.
+
+    ``decode_token`` replays the graph for one token (position set from
+    the adapter counter, embedding copied into the static ``v0``) and
+    computes softcapped logits eagerly from the replayed bank state.
+    """
+
+    def __init__(
+        self,
+        executor,
+        adapter: StaticDecodeAdapter,
+        port: InklingModelReference,
+        v0: torch.Tensor,
+        load_state_from: InklingModelReference | None = None,
+    ):
+        from loop.graph_capture import FullScheduleGraph
+
+        self._adapter = adapter
+        self._port = port
+        self._graph = FullScheduleGraph(executor, v0.detach().clone())
+        # Capture warmups pollute adapter buffers/counters; reset (and
+        # optionally transfer a prefilled port's state) after capture.
+        # Keep the captured ffn_out tensor reference: Python moe_fn does
+        # not re-run on replay, so this pool tensor is the replay output.
+        ffn_ref = adapter.last_ffn_out
+        adapter.reset_sequence()
+        if load_state_from is not None:
+            adapter.load_state_from_port(load_state_from)
+        adapter.last_ffn_out = ffn_ref
+        self._next_position = adapter.position
+
+    def decode_token(self, token_id: int) -> torch.Tensor:
+        port = self._port
+        self._adapter.set_position(self._next_position)
+        v0 = (
+            port.embedding_row_normed(token_id)
+            .unsqueeze(0)
+            .to(dtype=torch.bfloat16)
+        )
+        records, bank = self._graph.replay(v0)
+        self._next_position += 1
+        final_hidden = (
+            records[-1].moe.current_sources[0, -1].float()
+            + self._adapter.last_ffn_out
+        )
+        stack = [bank.v0[0], *[b[0] for b in bank.completed_blocks[:3]]]
+        final_mix = _block_mix(
+            stack,
+            final_hidden,
+            port._weight("output_res_query.weight").reshape(1, -1),
+            port.layout.norm_eps,
+        )[0]
+        return port._logits_from_final(final_mix)
+
+
+__all__ = ["StaticDecodeAdapter", "GraphedAssembledDecoder"]

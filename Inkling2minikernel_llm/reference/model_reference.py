@@ -1362,7 +1362,9 @@ class ExecutorPortAdapter:
 
     def __init__(self, model: InklingModelReference):
         self._model = model
-        self._position = 0
+        # Sync with the port's counter so attaching after a prefill
+        # (position > 0) uses correct absolute positions.
+        self._position = model._position
 
     def attention_fn(self, visit, inputs):
         if inputs.input_qkv is None:

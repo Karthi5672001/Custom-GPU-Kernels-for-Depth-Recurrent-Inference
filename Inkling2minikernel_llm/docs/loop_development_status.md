@@ -576,6 +576,24 @@ With the Q8_0 GGUF present and authoritative sources fetched
   tensor) is the prerequisite for graphed assembled decode -- scoped
   as the next increment; estimated assembled-graph time once built is
   ~10-20 ms/token (unmeasured).
+* Graphed assembled decode (`reference/static_decode_adapter.py`):
+  StaticDecodeAdapter mirrors ExecutorPortAdapter with preallocated KV
+  ([48, kv, max_len, dim] fp32, index_copy_ at a position tensor),
+  in-place conv-history buffers, and the decode_attention kernel;
+  GraphedAssembledDecoder captures the full 48-visit executor schedule
+  in one CUDA Graph (embedding slice + final logits stay eager).
+  Measured (results/graphed-decode/bench.csv): **31.7 ms/token @
+  max_len=256 (31.5 tok/s), 37.1 ms @2048** -- vs eager assembled
+  ~150 ms, monolithic port ~202 ms, llama.cpp CPU 111 ms/token.
+  Greedy sequences match the monolithic BF16 port; logits diverge at
+  bf16-rounding level (kernel exp-rounding vs port probs-rounding,
+  maxdiff ~1.0 after several steps, argmax stable). State transfer
+  from a prefilled port (load_state_from_port) remaps execution-order
+  port slots to logical visit indices (they differ from position 18
+  onward: coda owns logical 18-23 but executes last). Length-bucketed
+  graphs (shorter SEQ_LEN scans) are the next optimization for long
+  contexts. Also fixed ExecutorPortAdapter._position init (was
+  hardcoded 0; now syncs from the port, fixing attach-after-prefill).
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
