@@ -32,6 +32,7 @@ from dataclasses import dataclass
 import torch
 
 from kernels.decode_attention import decode_attention
+from kernels.prefill_attention import prefill_attention
 from kernels.q8_grouped_gemm import q8_grouped_expert_gemm
 from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from loop.contract import CONTRACT
@@ -926,7 +927,13 @@ class InklingModelReference:
         if q.is_cuda:
             # Fused flash-style kernel (online softmax, sink, rel bias,
             # SWA mask) -- avoids dense [B, H, S] score materialisation.
-            context = decode_attention(
+            # Large chunks use the tiled prefill kernel (tl.dot, KV
+            # tiles shared across query blocks): 1.4-3.0x vs the
+            # per-row decode kernel at T>=128 (bench_prefill_attention).
+            attn_kernel = (
+                prefill_attention if count >= 64 else decode_attention
+            )
+            context = attn_kernel(
                 q,
                 attend_keys,
                 attend_values,
