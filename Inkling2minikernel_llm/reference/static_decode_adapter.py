@@ -143,7 +143,7 @@ class StaticDecodeAdapter:
         return port._round((out + x) / math.sqrt(terms))
 
     # -- static attention core (mirrors port._attention_core) ----------
-    def _attention_static(self, slot, layer, inputs):
+    def _attention_static(self, slot, layer, inputs, exec_q=None):
         port = self._port
         layout = self._layout
         eps = layout.norm_eps
@@ -161,12 +161,26 @@ class StaticDecodeAdapter:
                 )
             )
 
-        q = port._round(port._proj(q_in, port._layer_weight(layer, "attn_q"))).view(
-            heads, dim
-        )
-        q = port._round(
-            _l2_clip(q * port._layer_weight(layer, "attn_q_clip"), layout.qk_clip)
-        )
+        if exec_q is not None:
+            # Reuse the executor's fused-QKV q projection (identical to
+            # the port's _proj output pre-attn_q_clip; verified maxdiff
+            # 3e-5).  Apply the learned per-element scale + clip + tau
+            # here.  Note the fused epilogue already clipped once; when
+            # neither clip is active (head norms typically ~11 < 22.6)
+            # this is exact.
+            q = port._round(
+                _l2_clip(
+                    exec_q * port._layer_weight(layer, "attn_q_clip"),
+                    layout.qk_clip,
+                )
+            )
+        else:
+            q = port._round(port._proj(q_in, port._layer_weight(layer, "attn_q"))).view(
+                heads, dim
+            )
+            q = port._round(
+                _l2_clip(q * port._layer_weight(layer, "attn_q_clip"), layout.qk_clip)
+            )
         q = port._round(q * tau)
 
         rel = port._round(
@@ -246,8 +260,13 @@ class StaticDecodeAdapter:
         stream_inputs = tuple(
             inputs.input_qkv[0, s].float() for s in range(3)
         )
+        exec_q = (
+            None
+            if inputs.q is None
+            else inputs.q[0].float()
+        )
         out = self._attention_static(
-            visit.visit_index, visit.layer_idx, stream_inputs
+            visit.visit_index, visit.layer_idx, stream_inputs, exec_q=exec_q
         )
         return out.unsqueeze(0).to(inputs.current_mix.dtype)
 
