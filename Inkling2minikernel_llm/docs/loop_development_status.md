@@ -458,6 +458,14 @@ With the Q8_0 GGUF present and authoritative sources fetched
   7.7 s/token (per-token disk slice loads) -> 3.8 s (FP32 slice cache)
   -> **1.9 s/token** (Q8 block cache). Remaining decode cost is cache
   misses (new experts per token) + torch-op overhead in the port.
+* CUTLASS probe (Temp, not in tree): legacy `cutlass::gemm::device::Gemm`
+  BF16 kernel builds/runs correctly on sm_120 via torch extension
+  (MSVC + ninja + /Zc:preprocessor) but the default tile is 4-10x
+  slower than torch GEMM — competitive CUTLASS needs SM90/Blackwell
+  warp-specialized kernels (examples/48_hopper_gemm class), scoped as
+  future work. Clean loop-QKV Nsight profile not obtained: autotune
+  launch counts vary run-to-run (5117 counted once), so launch-skip
+  targeting missed twice; a fixed-config kernel variant is the way.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
