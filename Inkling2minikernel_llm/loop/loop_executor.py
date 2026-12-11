@@ -605,6 +605,16 @@ def build_attention_inputs(
         else:
             packed_qkv = loop_qkv_projection_reference(*qkv_args)
         q, k, v = _postprocess(packed_qkv, params, flags)
+        # Match fused-mode semantics: packed_qkv is the post-processed
+        # concatenation (raw projection was only an intermediate here).
+        packed_qkv = torch.cat(
+            [
+                q.reshape(mixed_qkv.shape[0], -1),
+                k.reshape(mixed_qkv.shape[0], -1),
+                v.reshape(mixed_qkv.shape[0], -1),
+            ],
+            dim=1,
+        )
 
     return AttentionInputs(
         visit=visit,
