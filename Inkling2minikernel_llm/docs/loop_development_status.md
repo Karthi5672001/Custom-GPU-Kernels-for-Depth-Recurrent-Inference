@@ -463,9 +463,40 @@ With the Q8_0 GGUF present and authoritative sources fetched
   (MSVC + ninja + /Zc:preprocessor) but the default tile is 4-10x
   slower than torch GEMM — competitive CUTLASS needs SM90/Blackwell
   warp-specialized kernels (examples/48_hopper_gemm class), scoped as
-  future work. Clean loop-QKV Nsight profile not obtained: autotune
-  launch counts vary run-to-run (5117 counted once), so launch-skip
-  targeting missed twice; a fixed-config kernel variant is the way.
+  future work. Clean loop-QKV Nsight profile obtained via a
+  fixed-config direct launch (bypassing autotune): 35.9 us @T=128,
+  60 regs/thread, DRAM 23.3%, tensor-pipe 25.2% of peak.
+* Port decode profiled (torch.profiler, core experts preloaded):
+  wall 1.86 s/token vs CUDA self-time 289 ms/token -- launch/sync/
+  copy-bound, not compute-bound (grouped GEMM 3.6 ms, mm 10 ms per
+  2 tokens). Pageable HtoD memcpy was 39% of CUDA time (expert cache
+  misses; hit-rate 82%); ~16k kernel launches/token and ~700 stream
+  syncs/token (`.tolist()` in the MoE path).
+* All-experts residency: `preload_all_experts` pins all 24 layers'
+  Q8 blocks (~26 GB; 29.3 GB allocated including cached weights and
+  the output head). Decode 1.86 -> 1.20 s/token, expert hit-rate
+  100% (384 hits/token, 0 misses). The output head is now also
+  cached on device (previously re-sliced from the file every token,
+  ~1.8 GB/token of HtoD): decode -> **0.224 s/token** eager.
+* BF16 weight paths in the port: in bf16 rounding mode the
+  attn_q/k/v/rel/gate/output projections and loop ctrl_down weights
+  are BF16-cast and routed through `_proj` (tensor-core matmuls);
+  router, forget/gain, norms and clip scales stay FP32. Added
+  `expert_cache_stats()` hit/miss instrumentation. Single-token
+  MoE with resident layers now gathers blocks by GPU indexing
+  (no host syncs).
+* CUDA-graph capture of port `decode_token` attempted and blocked
+  (probed): (1) embedding lookup is a pageable CPU->GPU copy
+  (capture requires pinned memory); (2) the grouped-GEMM wrapper
+  is data-dependent at launch (`unique_consecutive` shapes,
+  `counts.max().item()`, data-derived grid, `.item()` range
+  validation); (3) Python-int position is baked into tau/distance
+  computations; (4) KV cache and conv-history grow via `torch.cat`
+  (changing shapes). A static-shape decode variant (preallocated
+  KV buffers, position tensor, fixed-grid grouped kernel) is the
+  prerequisite; scoped as future work. The port remains the
+  FP32-exact oracle; the graphed executor path is the performance
+  path.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
@@ -484,10 +515,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **432 passed, 11 skipped** (real-file smoke/wiring/
+Result (GPU venv): **435 passed, 13 skipped** (real-file smoke/wiring/
 prefill/residency tests skip unless `INKLING_GGUF_PATH` is set; all
 pass against the downloaded Q8_0 file). Under the CPU-only system
-Python the same run gives 217 passed / 226 skipped (CUDA kernel tests
+Python the same run gives 220 passed / 228 skipped (CUDA kernel tests
 skip).
 
 The tests also pass when launched from the repository root with:
