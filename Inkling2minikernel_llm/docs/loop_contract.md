@@ -69,52 +69,39 @@ core pass 3:   layers 6–17, pass 2
 coda:          layers 18–23, pass 0
 ```
 
-## Current-depth AttnRes source order
+## Current-depth AttnRes source order (real-model semantics)
 
-At **every** layer of block `Bk` the source list is:
+Aligned 2026-12-10 to the actual model (llama.cpp `inkling2.cpp` mix,
+splash `inkling2_reference.py`, gufo FORWARD.md), superseding the earlier
+plan-prose interpretation. The partial state is the current residual
+stream:
 
-```text
-[v0, B1, B2, ..., B(k-1), active_Bk]
-```
+- **Block's first layer (attention read):** the residual is the previous
+  block's output, not yet stacked, so sources are
+  `[v0, B1, ..., B(k-1)]` — no extra zero source. After the layer's
+  attention output, the partial (attention output alone) joins the list
+  for the MoE read.
+- **Later layers:** `[v0, B1, ..., B(k-1), partial]`.
+- **Layer 0:** no attention mix at all (no query tensor in the
+  checkpoint); Q/K/V inputs are the normed embedding itself. Its MoE
+  read sees `[v0, partial]`.
+- **Full-attention layers (5, 11, 17, 23):** three query rows — one
+  current mix per Q/K/V stream, all passes.
 
-The active block sum is always included, even at the first layer of a block
-where it is the zero vector. Parameter-free RMSNorm maps zero safely to
-zero (`rsqrt(eps) * 0 = 0`), so the zero source scores 0 — but its `exp(0)`
-term still enters the softmax denominator. Omitting it is **not** equivalent:
-with real logits `a_0, a_1`, inclusion gives
-`alpha_j = e^{a_j} / (e^{a_0} + e^{a_1} + 1)`, omission drops the `+1` and
-rescales the mixture.
+Entrance counts (attention read):
 
-Source counts are therefore constant per block:
+| Block | First layer | Later layers |
+|---|---:|---:|
+| B1 | 1 (no mix at layer 0) | 2 |
+| B2 | 2 | 3 |
+| B3 | 3 | 4 |
+| B4 | 4 | 5 |
 
-| Block | Sources (every layer) |
-|---|---:|
-| B1 | 2 |
-| B2 | 3 |
-| B3 | 4 |
-| B4 | 5 |
+Required core checks: layer 6 → 2, 11 → 3, 12 → 3, 17 → 4.
 
-For the required core checks:
-
-| Layer | Sources |
-|---|---:|
-| 6 (first B2) | 3 |
-| 11 (last B2) | 3 |
-| 12 (first B3) | 4 |
-| 17 (last B3) | 4 |
-
-Layer 0 reads `[v0, active_B1]` (`S = 2`). After an attention update in the
-first layer of a block, the MoE read sees the same count with the active
-source now holding the attention output. Every layer 0–23 has
-`S ∈ {2,3,4,5}`, matching the kernel specialisation with no exceptions.
-
-Verification note: this repo contains no pre-existing model reference
-implementation to inspect for source-list construction (the recurrent-update
-files are an unrelated sigmoid kernel). The semantics above follow the
-supplied specification equations. They are pinned by regression tests in
-`tests/test_active_source_semantics.py` (layer 0, layer 6 pass 1, layer 6
-pass 2, layer 12 pass 2, layer 6 pass 2 MoE after update), each checked
-against a hand-computed mixture including the zero source.
+Regression tests in `tests/test_active_source_semantics.py` pin these
+cases (layer 0 no-read, layer 6 pass 1/2, layer 12 pass 2, MoE after
+update, full-layer triple queries) against hand-computed mixtures.
 
 ## State transitions
 

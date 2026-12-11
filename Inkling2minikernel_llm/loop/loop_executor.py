@@ -95,6 +95,11 @@ class AttentionInputs:
     normalised_current_sources: torch.Tensor | None = None
     current_scores: torch.Tensor | None = None
     current_weights: torch.Tensor | None = None
+    # Full-attention layers (5/11/17/23): per-stream current mixes from
+    # the three attn_res_query rows; None on sliding layers.
+    stream_current_mixes: tuple[torch.Tensor, ...] | None = None
+    stream_current_scores: tuple[torch.Tensor, ...] | None = None
+    stream_current_weights: tuple[torch.Tensor, ...] | None = None
     normalised_prev_sources: torch.Tensor | None = None
     cross_scores: torch.Tensor | None = None
     cross_weights: torch.Tensor | None = None
@@ -280,9 +285,50 @@ def build_attention_inputs(
     visit = make_visit(layer_idx, pass_idx)
 
     sources = bank.visible_sources(layer_idx)
-    normalised_cur, cur_scores, cur_weights, current_mix = _read_current(
-        sources, params.attn_reader_query, params, flags, return_debug
-    )
+
+    # Real-model reads (llama.cpp/splash): layer 0 has no attention mix
+    # (its input is the normed embedding itself); full-attention layers
+    # carry three query rows, one current mix per Q/K/V stream; sliding
+    # layers share one mix.
+    stream_inputs: list[torch.Tensor]
+    stream_scores = None
+    stream_weights = None
+    if layer_idx == 0:
+        normalised_cur = cur_scores = cur_weights = None
+        current_mix = sources[:, 0]
+        stream_inputs = [current_mix, current_mix, current_mix]
+    elif params.attn_reader_query.ndim == 2:
+        if params.attn_reader_query.shape != (3, HIDDEN_SIZE):
+            raise ValueError(
+                "full-attention attn_reader_query must have shape "
+                f"[3, {HIDDEN_SIZE}], received "
+                f"{tuple(params.attn_reader_query.shape)}"
+            )
+        per_stream = [
+            _read_current(
+                sources,
+                params.attn_reader_query[stream_idx],
+                params,
+                flags,
+                return_debug,
+            )
+            for stream_idx in range(3)
+        ]
+        normalised_cur = per_stream[0][0]
+        cur_scores = per_stream[0][1]
+        cur_weights = per_stream[0][2]
+        stream_inputs = [entry[3] for entry in per_stream]
+        current_mix = stream_inputs[0]
+        if return_debug:
+            stream_scores = tuple(entry[1] for entry in per_stream)
+            stream_weights = tuple(entry[2] for entry in per_stream)
+    else:
+        normalised_cur, cur_scores, cur_weights, current_mix = (
+            _read_current(
+                sources, params.attn_reader_query, params, flags, return_debug
+            )
+        )
+        stream_inputs = [current_mix, current_mix, current_mix]
 
     gated = pass_idx > 0
     messages = None
@@ -317,7 +363,7 @@ def build_attention_inputs(
         gate_debug = {} if return_debug else None
         for stream in _QKV_STREAMS:
             gate_out = _apply_gate(
-                current_mix,
+                stream_inputs[int(stream)],
                 messages[:, int(stream)],
                 params.gate_weights[stream.name],
                 params,
@@ -332,15 +378,18 @@ def build_attention_inputs(
         mixed_qkv = torch.stack(mixed_streams, dim=1)
         norm_weights = params.stream_norm_weights
     else:
-        # Pass-1 bypass: identical streams, shared norm weight, no gates.
-        mixed_qkv = torch.stack(
-            (current_mix, current_mix, current_mix), dim=1
-        )
-        norm_weights = (
-            params.shared_norm_weight,
-            params.shared_norm_weight,
-            params.shared_norm_weight,
-        )
+        # Pass-1 bypass: no gates/messages.  Sliding layers share one mix
+        # and the shared norm weight; full layers already have per-stream
+        # mixes and use their stream-specific input norms.
+        mixed_qkv = torch.stack(stream_inputs, dim=1)
+        if params.attn_reader_query.ndim == 2 and layer_idx != 0:
+            norm_weights = params.stream_norm_weights
+        else:
+            norm_weights = (
+                params.shared_norm_weight,
+                params.shared_norm_weight,
+                params.shared_norm_weight,
+            )
 
     if flags.use_custom_loop_qkv and mixed_qkv.is_cuda:
         inverse_rms = qkv_stream_inverse_rms(
@@ -392,6 +441,13 @@ def build_attention_inputs(
         normalised_current_sources=normalised_cur,
         current_scores=cur_scores,
         current_weights=cur_weights,
+        stream_current_mixes=(
+            tuple(stream_inputs)
+            if params.attn_reader_query.ndim == 2 and layer_idx != 0
+            else None
+        ),
+        stream_current_scores=stream_scores,
+        stream_current_weights=stream_weights,
         normalised_prev_sources=normalised_prev,
         cross_scores=cross_scores,
         cross_weights=cross_weights,

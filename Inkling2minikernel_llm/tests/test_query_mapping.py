@@ -41,10 +41,7 @@ def _marked_raw(num_layers, stream_markers):
 
 
 def test_status_and_raw_names_are_explicit():
-    assert (
-        CHECKPOINT_MAPPING_STATUS
-        == "CONTRACTUAL, NOT CHECKPOINT-VERIFIED"
-    )
+    assert CHECKPOINT_MAPPING_STATUS.startswith("VERIFIED (GGUF")
     assert RAW_QUERY_TENSOR_NAMES == (
         "middle_cycle_cross_pass_queries",
         "middle_cycle_cross_pass_kv_queries",

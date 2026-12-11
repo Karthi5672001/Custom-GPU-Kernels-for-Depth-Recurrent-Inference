@@ -136,7 +136,8 @@ def _check_attention_intermediates(bank, params, output, dtype):
     state_atol = 2e-2 if dtype == torch.bfloat16 else 1e-5
 
     assert output.visit.cache_index == 24
-    assert output.current_sources.shape == (sources.shape[0], 3, D)
+    # Real-model boundary semantics: layer 6 attention reads [v0, B1].
+    assert output.current_sources.shape == sources.shape
     torch.testing.assert_close(
         output.current_mix, exp_mix, rtol=state_rtol, atol=state_atol
     )

@@ -195,41 +195,47 @@ def test_visit_flags():
 
 
 def test_source_counts_by_block():
-    # The zero active block at a block's first layer is included as a
-    # source, so the count is constant within each block: Bk -> k + 1.
+    # Real-model entrance counts: at a block's first layer the current
+    # residual is the previous block output (already listed), so Bk
+    # starts with k sources; later layers include the partial (k + 1).
     expected = {
-        **{layer: 2 for layer in range(0, 6)},
-        **{layer: 3 for layer in range(6, 12)},
-        **{layer: 4 for layer in range(12, 18)},
-        **{layer: 5 for layer in range(18, 24)},
+        0: 1,
+        **{layer: 2 for layer in range(1, 6)},
+        6: 2,
+        **{layer: 3 for layer in range(7, 12)},
+        12: 3,
+        **{layer: 4 for layer in range(13, 18)},
+        18: 4,
+        **{layer: 5 for layer in range(19, 24)},
     }
     assert set(expected) == set(range(NUM_PHYSICAL_LAYERS))
     for layer_idx, count in expected.items():
         assert visible_source_count(layer_idx) == count
 
-    # The four explicitly required checks.
-    assert visible_source_count(6) == 3
+    # The four explicitly required checks (entrance-time counts).
+    assert visible_source_count(6) == 2
     assert visible_source_count(11) == 3
-    assert visible_source_count(12) == 4
+    assert visible_source_count(12) == 3
     assert visible_source_count(17) == 4
+
+    # After an attention update at a block's first layer, the partial
+    # (attention output alone) becomes a source for the MoE read.
+    assert visible_source_count(6, active_has_updates=True) == 3
+    assert visible_source_count(12, active_has_updates=True) == 4
+    assert visible_source_count(0, active_has_updates=True) == 2
 
 
 def test_source_names():
-    assert visible_source_names(6) == ("v0", "B1", "active_B2")
+    assert visible_source_names(6) == ("v0", "B1")
     assert visible_source_names(11) == ("v0", "B1", "active_B2")
-    assert visible_source_names(12) == (
-        "v0",
-        "B1",
-        "B2",
-        "active_B3",
-    )
+    assert visible_source_names(12) == ("v0", "B1", "B2")
     assert visible_source_names(17) == (
         "v0",
         "B1",
         "B2",
         "active_B3",
     )
-    assert visible_source_names(0) == ("v0", "active_B1")
+    assert visible_source_names(0) == ("v0",)
     assert visible_source_names(1) == ("v0", "active_B1")
     assert visible_source_names(23) == (
         "v0",
@@ -237,6 +243,11 @@ def test_source_names():
         "B2",
         "B3",
         "active_B4",
+    )
+    assert visible_source_names(6, active_has_updates=True) == (
+        "v0",
+        "B1",
+        "active_B2",
     )
 
 

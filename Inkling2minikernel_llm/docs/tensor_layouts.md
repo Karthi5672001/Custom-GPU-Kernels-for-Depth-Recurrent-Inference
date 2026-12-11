@@ -30,9 +30,10 @@ never aliases the active or completed current-pass sums.
 Production kernels must not materialise `normalised_states`; the reference
 returns it for stage-by-stage validation. Reductions and softmax are FP32.
 
-Source counts are `S ∈ {2, 3, 4, 5}` at every layer 0–23. The zero active
-block at a block's first layer is included as a source (score 0, but its
-`exp(0)` term enters the softmax denominator).
+Entrance source counts (real-model semantics): B1 1(no mix at layer 0)/2,
+B2 2/3, B3 3/4, B4 4/5 — first layer of a block reads completed blocks
+only; the accumulating partial joins from the second layer (and for the
+MoE read after the first layer's attention update).
 
 ## Cross-pass read
 

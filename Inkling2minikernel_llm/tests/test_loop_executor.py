@@ -188,13 +188,13 @@ def test_pass1_bypass_and_pass_reset_sources():
         else:
             assert record.attention.messages is None
 
-    # Layer 6, pass 2 entrance: sources are [v0, B1, zero active B2].
+    # Layer 6, pass 2 entrance: sources are [v0, B1] (current residual
+    # is B1 itself, not yet stacked; no zero source).
     pass2_first = next(
         r for r in records if (r.visit.layer_idx, r.visit.pass_idx) == (6, 1)
     )
     sources = pass2_first.attention.current_sources
-    assert sources.shape == (2, 3, D)
-    assert torch.equal(sources[:, 2], torch.zeros_like(sources[:, 2]))
+    assert sources.shape == (2, 2, D)
 
 
 def test_block_sums_and_frozen_bank_values():

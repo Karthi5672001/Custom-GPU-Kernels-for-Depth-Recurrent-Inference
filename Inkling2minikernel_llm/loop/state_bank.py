@@ -20,15 +20,12 @@ consumed.
 
 Source semantics
 ----------------
-The current-depth AttnRes source list at every layer of block ``Bk`` is::
-
-    [v0, B1, ..., B(k-1), active_Bk]
-
-The active block sum is always included, even when it is still the zero
-vector at the first layer of a block.  It normalises to zero and scores 0,
-but its ``exp(0)`` term still enters the softmax denominator, so omitting
-it would change the mixture.  Counts are therefore constant per block:
-B1=2, B2=3, B3=4, B4=5 at every layer.
+Real-model semantics (llama.cpp/splash): the partial state is the
+current residual stream.  Before a block's first layer it equals the
+previous block's output (not yet stacked), so the attention source list
+is ``[v0, B1, ..., B(k-1)]``; after that layer's attention output the
+partial (attention output alone at a boundary) joins the list.  Layer 0
+has no attention mix.  Entrance counts: B1 1/2, B2 2/3, B3 3/4, B4 4/5.
 """
 
 from __future__ import annotations
@@ -367,9 +364,9 @@ class LoopStateBank:
     def visible_sources(self, layer_idx: int) -> torch.Tensor:
         """Return the current source list as ``[T, S, d]``.
 
-        The active sum is always the last source, including when it is still
-        zero at the first layer of a block.  The returned tensor is a fresh
-        allocation preserving order ``[v0, completed blocks..., active]``.
+        The active partial is included only after at least one layer of
+        the block has updated it; at a block's first layer the current
+        residual is the previous completed block (already listed).
         """
         block = self._require_active_layer(layer_idx)
 
@@ -380,7 +377,9 @@ class LoopStateBank:
                 f"blocks, found {len(self._completed)}"
             )
 
-        sources = [self._v0, *self._completed, self._active_sum]
+        sources = [self._v0, *self._completed]
+        if self._active_updates > 0:
+            sources.append(self._active_sum)
 
         expected_count = self.current_source_count(layer_idx)
         if len(sources) != expected_count:
@@ -392,9 +391,12 @@ class LoopStateBank:
         return torch.stack(sources, dim=1)
 
     def current_source_count(self, layer_idx: int) -> int:
-        """Return the number of visible sources (constant per block)."""
+        """Return the number of sources visible right now."""
         self._require_active_layer(layer_idx)
-        return _visible_source_count(layer_idx)
+        return _visible_source_count(
+            layer_idx,
+            active_has_updates=self._active_updates > 0,
+        )
 
     def visible_source_count(self, layer_idx: int) -> int:
         """Alias for :meth:`current_source_count` kept for the reference API."""
@@ -403,7 +405,10 @@ class LoopStateBank:
     def visible_source_names(self, layer_idx: int) -> tuple[str, ...]:
         """Return source names for the current state, in read order."""
         self._require_active_layer(layer_idx)
-        return _visible_source_names(layer_idx)
+        return _visible_source_names(
+            layer_idx,
+            active_has_updates=self._active_updates > 0,
+        )
 
     def __repr__(self) -> str:
         completed = len(self._completed)
@@ -604,20 +609,27 @@ class StaticLoopStateBank:
         sources = [
             self._v0,
             *self._completed_buffers[: self._completed_count],
-            self._active_sum,
         ]
+        if self._active_updates > 0:
+            sources.append(self._active_sum)
         return torch.stack(sources, dim=1)
 
     def current_source_count(self, layer_idx: int) -> int:
         self._require_active_layer(layer_idx)
-        return _visible_source_count(layer_idx)
+        return _visible_source_count(
+            layer_idx,
+            active_has_updates=self._active_updates > 0,
+        )
 
     def visible_source_count(self, layer_idx: int) -> int:
         return self.current_source_count(layer_idx)
 
     def visible_source_names(self, layer_idx: int) -> tuple[str, ...]:
         self._require_active_layer(layer_idx)
-        return _visible_source_names(layer_idx)
+        return _visible_source_names(
+            layer_idx,
+            active_has_updates=self._active_updates > 0,
+        )
 
     def __repr__(self) -> str:
         active = (

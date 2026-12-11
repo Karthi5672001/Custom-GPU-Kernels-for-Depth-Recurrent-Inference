@@ -128,6 +128,15 @@ def test_inspect_checkpoint_dispatches_by_magic(tmp_path):
     assert gguf_infos[0].dtype == "Q8_0"
 
 
+def test_find_query_tensors_matches_gguf_loop_msg_query(tmp_path):
+    path = _write_gguf(tmp_path / "model.gguf")
+    infos = inspect_checkpoint(path)
+    found = find_query_tensors(infos)
+    assert [info.name for info in found] == [
+        "middle_cycle_cross_pass_queries"
+    ]
+
+
 def test_find_query_tensors_and_report(tmp_path):
     path = _write_safetensors(tmp_path / "model.safetensors")
     infos = inspect_checkpoint(path)

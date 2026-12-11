@@ -1,13 +1,12 @@
 # Checkpoint Mapping
 
-> **Cross-pass query mapping status: CONTRACTUAL, NOT CHECKPOINT-VERIFIED.**
-> No checkpoint weights exist in this repository, so the raw query tensor
-> shapes and stream orderings below have not been inspected. Everything in
-> the cross-pass section is a declared contract for the loader to confirm
-> against real weights — not a verified description of a checkpoint.
-
-No loop checkpoint has been loaded or converted yet. This file records the
-mapping rules that must be confirmed before integration.
+> **Cross-pass query mapping status: VERIFIED for the GGUF
+> (`inkling2_loop`) layout** (header inspection of the real Q8_0 file,
+> 2026-12-10, plus the llama.cpp converter packing
+> `stack(q[2i], kv[2i], kv[2i+1], q[2i+1])` = (Q, K, V, FFN)).
+> The HF two-tensor split below is conversion history; the GGUF form is
+> one `[4, 2304]` tensor per core layer. Loader:
+> `reference/gguf_loader.py` (real-file smoke test passes).
 
 ## Cross-pass reader queries
 
@@ -83,6 +82,55 @@ Inspection tooling is ready (`reference/checkpoint_inspect.py`):
 `python -m reference.checkpoint_inspect <path>` prints all tensor
 names/shapes/dtypes and the cross-pass query candidates for both
 safetensors and GGUF files, without loading tensor data.
+
+### Verified from GGUF (2026-12-10, Inkling-2-Mini-Q8_0, 704 tensors)
+
+Header inspection (no tensor data decoded) verifies:
+
+- Architecture `inkling2_loop`; metadata matches the contract exactly:
+  embedding 2304, `loop.start=6`, `loop.end=18`, `loop.count=3`,
+  `loop.gate_rank=64`, `attn_res.block_size=6`, RMS eps 1e-6,
+  `qk_clip=22.6274` (= 16√2, the baseline threshold), heads 24/8 all
+  layers, head dim 128, sliding window 1024.
+- `sliding_window_pattern` is 0 (full attention) exactly at layers
+  **5, 11, 17, 23** and 1 (sliding) elsewhere.
+- Cross-pass queries: one tensor per core layer,
+  `blk.{6..17}.loop_msg_query.weight`, shape `[4, 2304]`, F32. (The GGUF
+  converter merged the reported HF `middle_cycle_cross_pass_*` tensors
+  into this per-layer form.) **Row order within the 4 is still
+  unverified** — see open questions.
+- Gate weights per core layer: `loop_{q,k,v,ffn}_ctrl_down` `[64, 4608]`,
+  `loop_*_ctrl_forget/gain` `[2304, 64]`, all F32 — shapes match the
+  contract's P/F/G exactly, for Q, K, V and MoE (ffn).
+- `attn_res_query`: `[2304]` on most layers, **absent on blk.0**, and
+  `[3, 2304]` on blk.5/11/17/23 (the full-attention layers).
+  `ffn_res_query`: `[2304]` on every layer including blk.0.
+- Separate `attn_{q,k,v}_inp_norm` weights exist **only** on layers
+  5, 11, 17, 23 (the full-attention layers); other layers carry a single
+  `attn_norm`. This matches the plan note that full-attention layers
+  11/17 use distinct Q/K/V norms.
+- Globals: `token_embd.weight` `[201024, 2304]` Q8_0,
+  `output.weight` `[201024, 2304]` Q8_0, `output_norm.weight`,
+  `output_res_query.weight`, `token_embd_norm.weight` (all F32).
+
+### Open semantic questions (do not guess)
+
+1. **Stream row order** in `loop_msg_query` (and the 3 rows of
+   full-layer `attn_res_query`): still CONTRACTUAL until converter/model
+   code confirms. Our kernels take synthetic `[Q, K, V, MOE]` input, so
+   nothing validated so far depends on this.
+2. **Layer 0 attention read**: blk.0 has no `attn_res_query` (its
+   `ffn_res_query` exists). Whether layer 0 skips the read, uses a zero
+   query, or reads with S=1 vs S=2 (zero active) must come from model
+   code — it directly affects the layer-0 corner of the active-source
+   semantics. Core-loop layers are unaffected (queries present).
+3. **Full-attention layers (5/11/17/23)**: three AttnRes queries plus
+   separate Q/K/V input norms strongly suggest stream-specific reads
+   and norms there, possibly already in pass 1. Our executor currently
+   assumes one shared query/norm for pass 1 at every layer; layers
+   11/17 in passes 2-3 are gated-stream anyway, but pass-1 (and
+   prelude/coda full layers 5/23) semantics need model-code confirmation
+   before claiming executor equivalence at those layers.
 
 ## Message-gate weights
 

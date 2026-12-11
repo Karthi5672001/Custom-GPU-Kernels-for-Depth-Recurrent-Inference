@@ -192,12 +192,19 @@ def inspect_checkpoint(path) -> list[TensorInfo]:
 
 
 def find_query_tensors(infos) -> list[TensorInfo]:
-    """Cross-pass query candidate tensors by name (substring, case-folded)."""
+    """Cross-pass query candidate tensors by name (substring, case-folded).
+
+    Matches both the reported HF names (``middle_cycle_cross_pass_*``)
+    and the GGUF/llama.cpp name (``blk.N.loop_msg_query.weight``).
+    """
     return [
         info
         for info in infos
-        if "cross_pass" in info.name.lower()
-        and "quer" in info.name.lower()
+        if (
+            "cross_pass" in info.name.lower()
+            and "quer" in info.name.lower()
+        )
+        or "loop_msg_query" in info.name.lower()
     ]
 
 

@@ -15,13 +15,14 @@ Important conventions
   and ``pass_idx == 2`` are the second and third core passes.
 * Only core layers 6-17 may run with ``pass_idx > 0``.
 * A visit's cache index is identical to its logical visit index.
-* The active block sum is *always* a visible source, including at the first
-  layer of a block where it is the zero vector.  The source list is
-  ``[v0, completed blocks ..., active block]`` at every layer, so Bk always
-  reads ``k + 1`` sources (B1=2, B2=3, B3=4, B4=5, i.e. ``S in {2,3,4,5}``).
-  A zero source normalises to zero and scores 0, but it still enters the
-  softmax denominator with weight ``exp(0)``; omitting it would change every
-  mixture.  See ``docs/loop_contract.md``.
+* Real-model AttnRes semantics (verified against llama.cpp/splash):
+  the partial state is the current residual stream.  At a block's first
+  layer the residual *is* the previous block's output, which is not yet
+  on the stack, so the attention source list is ``[v0, completed
+  blocks ...]`` with no extra zero source; from the second layer on the
+  accumulating partial joins the list.  Layer 0 has no attention mix at
+  all.  Entrance counts are therefore B1: 1(no mix)/2, B2: 2/3, B3: 3/4,
+  B4: 4/5.  See ``docs/loop_contract.md``.
 """
 
 from __future__ import annotations
@@ -280,13 +281,16 @@ def physical_layer_to_block(layer_idx: int) -> BlockId:
     return BlockId(layer_idx // BLOCK_SIZE + 1)
 
 
-# Source list at every layer of block Bk:
-#     [v0, B1 .. B(k-1), active Bk]
-# The active block sum is included even when it is still zero at the first
-# layer of the block; it normalises to zero and scores 0.
+# Entrance source list for block Bk (before any layer of the block runs):
+#     [v0, B1 .. B(k-1)]                     (current residual = B(k-1))
+# Later layers append the accumulating partial.  Layer 0 has no mix.
 VISIBLE_SOURCE_COUNTS: Final[Mapping[int, int]] = MappingProxyType(
     {
-        layer_idx: physical_layer_to_block(layer_idx).value + 1
+        layer_idx: (
+            physical_layer_to_block(layer_idx).value
+            if layer_idx % BLOCK_SIZE == 0
+            else physical_layer_to_block(layer_idx).value + 1
+        )
         for layer_idx in range(NUM_PHYSICAL_LAYERS)
     }
 )
@@ -310,24 +314,45 @@ def cache_index(layer_idx: int, pass_idx: int) -> int:
     return 36 + (layer_idx - CORE_START)
 
 
-def visible_source_count(layer_idx: int) -> int:
+def visible_source_count(
+    layer_idx: int,
+    *,
+    active_has_updates: bool = False,
+) -> int:
     """Return the AttnRes source count for a physical layer.
 
-    The source list is ``[v0, completed blocks ..., active block]`` at every
-    layer.  The active sum is included even when zero at the first layer of
-    a block, so Bk always reads ``k + 1`` sources.
+    By default this is the entrance-time count for the attention read:
+    at a block's first layer the current residual is the previous block
+    output (already the last completed source), so Bk starts with ``k``
+    sources.  Later layers include the accumulating partial (``k + 1``).
+    Pass ``active_has_updates=True`` for reads after an attention update
+    in the first layer of a block (the MoE read), where the partial --
+    now the attention output alone -- is a source.
     """
     layer_idx = validate_layer(layer_idx)
+    if active_has_updates:
+        return VISIBLE_SOURCE_COUNTS[layer_idx] + int(
+            layer_idx % BLOCK_SIZE == 0
+        )
     return VISIBLE_SOURCE_COUNTS[layer_idx]
 
 
-def visible_source_names(layer_idx: int) -> tuple[str, ...]:
+def visible_source_names(
+    layer_idx: int,
+    *,
+    active_has_updates: bool = False,
+) -> tuple[str, ...]:
     """Return human-readable source names in read order."""
     layer_idx = validate_layer(layer_idx)
     block = physical_layer_to_block(layer_idx)
     completed = tuple(
         f"B{block_index}" for block_index in range(1, block.value)
     )
+    include_active = (
+        layer_idx % BLOCK_SIZE != 0 or active_has_updates
+    )
+    if not include_active:
+        return ("v0", *completed)
     return ("v0", *completed, f"active_{block.name}")
 
 

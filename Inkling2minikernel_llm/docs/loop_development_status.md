@@ -149,10 +149,13 @@ swap semantics (columns swap, messages invariant).
 
 ## Checkpoint query ordering — verification gate
 
-Status: **CONTRACTUAL, NOT CHECKPOINT-VERIFIED** (see
-`docs/checkpoint_mapping.md`). No checkpoint weights exist in this repo, so
-the raw shapes/stream orderings of `middle_cycle_cross_pass_queries` and
-`middle_cycle_cross_pass_kv_queries` are unknown. `reference/query_mapping.py`
+Status: **CONTRACTUAL, NOT CHECKPOINT-VERIFIED** for stream ordering
+(see `docs/checkpoint_mapping.md`). Update 2026-12-10: the Q8_0 GGUF
+arrived and was header-inspected — shapes/names/metadata now verified
+(per-layer `blk.{6..17}.loop_msg_query [4,2304]`, gate ctrl weights,
+full-attention layers 5/11/17/23 anomalies). Stream row order, layer-0
+read semantics, and full-layer triple-query semantics remain open
+questions for model code; kernels/references are unaffected. `reference/query_mapping.py`
 refuses to assume a concatenation order: conversion to `[12, 4, 2304]`
 requires an explicit declared `RawQueryLayout` per raw tensor (from future
 checkpoint inspection) and validates that the layouts partition
@@ -332,6 +335,12 @@ are deferred to the Milestone 18 pass.
   (DRAM 23.7%, SM 6.3%, tensor 0%); stream inverse-RMS 8.0 us/28 regs;
   loop-QKV GEMM launch 34.7 us/60 regs with tensor-pipe 8.6% of peak
   (captured launch landed in the autotune window; treat as indicative).
+  AttnRes config sweep (chunk 256-2048 x warps 4/8, T=1/128/512): all
+  configs within noise (0.0135-0.0168 ms, 0 spills) — current config
+  retained, no change warranted. Prefill spot check at T=1024/2048:
+  AttnRes/cross/gate/loop-QKV all match references at BF16 1-ULP scale;
+  three-gate auto-dispatch (independent path above 256) finite and
+  scaling linearly (0.33 ms @1024, 0.67 ms @2048).
 
 ## Checkpoint inspection tooling (pre-download prep)
 
@@ -346,6 +355,25 @@ measured: peak VRAM for a full T=128 schedule drops from 879 MiB
 extreme-scaling (1e4 / 1e-4) spot tests pass for AttnRes, cross-pass
 and composed gate kernels.
 
+## Real-model alignment (2026-12-10, checkpoint downloaded)
+
+With the Q8_0 GGUF present and authoritative sources fetched
+(llama.cpp `inkling2-loop.cpp`, converter packing, splash reference):
+
+* Stream order (q,k,v,ffn) and cache slots verified; query-mapping
+  status flipped to VERIFIED for the GGUF layout.
+* GGUF loader (`reference/gguf_loader.py`, F32/BF16 + Q8_0 dequant)
+  reads the real file: `[12,4,2304]` msg queries and layer-6 gate
+  shapes verified by smoke test.
+* **Semantics aligned to the real model**: boundary attention reads
+  exclude the zero partial (partial = current residual), layer 0 has
+  no attention mix, full-attention layers 5/11/17/23 use triple
+  queries + stream norms. This supersedes the earlier include-zero
+  correction (which followed the plan prose). Bank, contract,
+  executor builder and all affected tests updated; cross-pass
+  messages and MoE-after-update semantics are unchanged and still
+  match (B2/B3 sums equal the real block states by residual algebra).
+
 ## Tests
 
 Commands:
@@ -355,9 +383,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **357 passed** (345 + 6 checkpoint-inspection tests +
-6 FP16/extreme-value tests). Under the CPU-only system Python the same
-run gives 200 passed / 157 skipped (CUDA kernel tests skip).
+Result (GPU venv): **361 passed, 1 skipped** (real-GGUF smoke test skips
+unless `INKLING_GGUF_PATH` is set; it passes against the downloaded
+Q8_0 file). Under the CPU-only system Python the same run gives
+206 passed / 156 skipped (CUDA kernel tests skip).
 
 The tests also pass when launched from the repository root with:
 
@@ -390,22 +419,20 @@ multiply-and-sum).
 
 ## Known limitations and decisions
 
-1. **Active-source semantics (verified decision).** The active block sum is
-   always a visible source, including the zero vector at a block's first
-   layer. Counts are constant per block (B1=2, B2=3, B3=4, B4=5; layers
-   6/11/12/17 → 3, 3, 4, 4; layer 0 → 2). An earlier omit-zero-at-block-start
-   interpretation was **wrong**: the zero source scores 0 but its `exp(0)`
-   enters the softmax denominator, so omission rescales every mixture at
-   block-start layers. Evidence: the specification's exhaustive
-   `S ∈ {2,3,4,5}` specialisation (true at every layer only under
-   inclusion) and the layer-0 equation (`v0` + zero active). No pre-existing
-   model reference implementation exists in this repo to inspect — the
-   recurrent-update files are unrelated — so this rests on the supplied
-   specification, pinned by `tests/test_active_source_semantics.py`. If
-   authoritative model code becomes available and differs, this is the
-   first thing to re-check. Documented in `loop_contract.md`.
-2. No checkpoint has been loaded; query order and gate orientations are
-   contractual, not yet verified against weights.
+1. **Active-source semantics (real-model aligned, supersedes earlier).**
+   The partial is the current residual: at a block's first layer the
+   attention sources are `[v0, completed blocks ...]` with no zero
+   source (layer 6 → 2, 12 → 3); layer 0 has no attention mix;
+   full-attention layers (5/11/17/23) use three queries. This matches
+   llama.cpp/splash/HF and the GGUF tensor inventory. The earlier
+   include-zero decision followed the original plan prose and is
+   superseded. Pinned by `tests/test_active_source_semantics.py`;
+   documented in `loop_contract.md`.
+2. Checkpoint shapes/names/stream order are now verified from the real
+   GGUF (see checkpoint gate section); remaining unknowns are the
+   model-code details needed for a full forward port (conv/relative/
+   sink/gate equations are available in llama.cpp/splash, not yet
+   ported here).
 3. The state bank stores sums in the input dtype. No FP32 master accumulation
    is performed in the reference.
 4. The state bank snapshots at block boundaries. This prioritises alias safety

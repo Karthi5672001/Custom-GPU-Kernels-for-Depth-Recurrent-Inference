@@ -1,10 +1,10 @@
 """Checkpoint query-order conversion for cross-pass reader queries.
 
-Status: **CONTRACTUAL, NOT CHECKPOINT-VERIFIED**.
-
-No checkpoint weights exist in this repository, so the raw shapes and
-stream orderings below have *not* been inspected.  The raw tensor names
-are as reported:
+Status: **VERIFIED for the GGUF (``inkling2_loop``) layout** as of
+2026-12-10 by header inspection of the real Q8_0 file plus the
+llama.cpp converter packing
+``query_i = stack(q[2i], kv[2i], kv[2i+1], q[2i+1])`` = (Q, K, V, FFN).
+The raw HF tensor names were as reported:
 
 * ``middle_cycle_cross_pass_queries``
 * ``middle_cycle_cross_pass_kv_queries``
@@ -19,10 +19,10 @@ shape ``[12, 4, 2304]`` (core-local layers 0-11 × Q/K/V/MOE × hidden),
 validating that the declared layouts partition the four streams exactly
 once.
 
-Once real weights are available, fill in the declared layouts in the
-loader, flip the status in ``docs/checkpoint_mapping.md``, and add a
-checkpoint-backed test.  Until then the cross-pass reference and kernel
-work with synthetic queries already in internal ``[Q, K, V, MoE]`` order.
+The GGUF loader (`reference/gguf_loader.py`) stacks the per-layer
+``loop_msg_query`` tensors and converts them through the declared
+layout machinery above; a checkpoint-backed smoke test runs when
+``INKLING_GGUF_PATH`` is set.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ from loop.contract import (
 )
 
 CHECKPOINT_MAPPING_STATUS: Final[str] = (
-    "CONTRACTUAL, NOT CHECKPOINT-VERIFIED"
+    "VERIFIED (GGUF inkling2_loop layout, 2026-12-10)"
 )
 
 RAW_QUERY_TENSOR_NAMES: Final[tuple[str, str]] = (
