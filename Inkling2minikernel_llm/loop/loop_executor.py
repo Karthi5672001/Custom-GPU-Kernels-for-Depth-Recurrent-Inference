@@ -28,6 +28,7 @@ from kernels.loop_qkv_projection import (
     loop_qkv_projection,
     loop_qkv_projection_reference,
 )
+from kernels.cross_gate_down_fusion import fused_cross_gate_mixed
 from kernels.message_gate import grouped_three_gate_qkv, message_gate
 from kernels.qkv_fused_postprocess import fused_qkv_projection_postprocess
 from kernels.qkv_stream_inverse_rms import qkv_stream_norm_apply
@@ -483,14 +484,29 @@ def build_attention_inputs(
             gain_stack = torch.stack(
                 [params.gate_weights[s.name][2] for s in _QKV_STREAMS]
             ).contiguous()
-            mixed_qkv = grouped_three_gate_qkv(
-                stream_inputs[0],
-                messages[:, :3].contiguous(),
-                down_stack,
-                forget_stack,
-                gain_stack,
-                epsilon=params.epsilon,
-            )
+            if stream_inputs[0].shape[0] <= 128:
+                # Fused cross+gate kernel (one launch; messages still
+                # computed above for AttentionInputs/MoE stream):
+                # 1.73x vs grouped gate stage @T=1, even @T=128.
+                mixed_qkv = fused_cross_gate_mixed(
+                    stream_inputs[0],
+                    previous.b2,
+                    previous.b3,
+                    params.cross_pass_queries,
+                    down_stack,
+                    forget_stack,
+                    gain_stack,
+                    epsilon=params.epsilon,
+                )
+            else:
+                mixed_qkv = grouped_three_gate_qkv(
+                    stream_inputs[0],
+                    messages[:, :3].contiguous(),
+                    down_stack,
+                    forget_stack,
+                    gain_stack,
+                    epsilon=params.epsilon,
+                )
         else:
             mixed_streams = []
             gate_debug = {} if return_debug else None

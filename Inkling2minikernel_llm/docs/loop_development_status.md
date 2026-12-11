@@ -582,9 +582,10 @@ With the Q8_0 GGUF present and authoritative sources fetched
   in-place conv-history buffers, and the decode_attention kernel;
   GraphedAssembledDecoder captures the full 48-visit executor schedule
   in one CUDA Graph (embedding slice + final logits stay eager).
-  Measured (results/graphed-decode/bench.csv): **31.7 ms/token @
-  max_len=256 (31.5 tok/s), 37.1 ms @2048** -- vs eager assembled
-  ~150 ms, monolithic port ~202 ms, llama.cpp CPU 111 ms/token.
+  Measured (results/graphed-decode/bench.csv): **25.2 ms/token @
+  max_len=256 (39.8 tok/s), 29.9 ms @2048** after fused-gate adoption
+  (below); 31.7/37.1 ms before it -- vs eager assembled ~150 ms,
+  monolithic port ~202 ms, llama.cpp CPU 111 ms/token.
   Greedy sequences match the monolithic BF16 port; logits diverge at
   bf16-rounding level (kernel exp-rounding vs port probs-rounding,
   maxdiff ~1.0 after several steps, argmax stable). State transfer
@@ -594,6 +595,15 @@ With the Q8_0 GGUF present and authoritative sources fetched
   graphs (shorter SEQ_LEN scans) are the next optimization for long
   contexts. Also fixed ExecutorPortAdapter._position init (was
   hardcoded 0; now syncs from the port, fixing attach-after-prefill).
+* Fused cross+gate mixed kernel adopted in the executor gated path
+  (`fused_cross_gate_mixed`, Pass D added to the split kernel:
+  forget/gain apply + mixture recompute in one launch, no messages
+  round-trip). Gate stage vs grouped_three_gate_qkv: **1.73x @T=1**
+  (32.7 vs 56.6 us), even @T=128, 1.20x @T=512 (results/
+  fused-gate-mixed/bench.csv); totals incl. cross-read 2.41x @T=1.
+  Executor uses it for shared-mix gated visits at T<=128 (grouped
+  above); cross_pass_read still runs for AttentionInputs.messages /
+  MoE stream. Graphed decode improved 31.7 -> 25.2 ms/token.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
@@ -612,10 +622,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **464 passed, 13 skipped** (real-file smoke/wiring/
+Result (GPU venv): **501 passed, 15 skipped** (real-file smoke/wiring/
 prefill/residency tests skip unless `INKLING_GGUF_PATH` is set; all
 pass against the downloaded Q8_0 file). Under the CPU-only system
-Python the same run gives 220 passed / 257 skipped (CUDA kernel tests
+Python the same run gives 220 passed / 296 skipped (CUDA kernel tests
 skip).
 
 The tests also pass when launched from the repository root with:

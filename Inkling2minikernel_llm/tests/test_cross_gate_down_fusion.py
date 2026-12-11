@@ -8,7 +8,10 @@ import torch
 from kernels.cross_gate_down_fusion import (
     fused_cross_gate_down,
     fused_cross_gate_down_split,
+    fused_cross_gate_mixed,
 )
+from kernels.cross_pass_read import cross_pass_read
+from kernels.message_gate import grouped_three_gate_qkv
 from kernels.message_gate_down import grouped_message_gate_down
 from loop.contract import CONTRACT
 from reference.cross_pass_read_reference import cross_pass_read_reference
@@ -178,6 +181,44 @@ def test_split_matches_unsplit(num_tokens, dtype, rank_blocks):
     torch.testing.assert_close(split_out[2], weights, rtol=1e-4, atol=1e-6)
     torch.testing.assert_close(split_out[3], inv_x, rtol=1e-4, atol=1e-6)
     torch.testing.assert_close(split_out[4], inv_m, rtol=1e-4, atol=1e-6)
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: str(d))
+@pytest.mark.parametrize("num_tokens", [1, 4, 128])
+def test_fused_mixed_matches_sequence(num_tokens, dtype):
+    x, b2, b3, queries, down_weights = _case(
+        num_tokens, dtype, seed=700 + num_tokens
+    )
+    forget = torch.stack(
+        [
+            _rand((D, R), dtype, seed=720 + s, scale=1.0 / R**0.5)
+            for s in range(3)
+        ]
+    ).contiguous()
+    gain = torch.stack(
+        [
+            _rand((D, R), dtype, seed=740 + s, scale=1.0 / R**0.5)
+            for s in range(3)
+        ]
+    ).contiguous()
+
+    mixed = fused_cross_gate_mixed(
+        x, b2, b3, queries, down_weights, forget, gain
+    )
+    messages = cross_pass_read(b2, b3, queries)[:, :3].contiguous()
+    expected = grouped_three_gate_qkv(
+        x, messages.contiguous(), down_weights, forget, gain
+    )
+
+    assert mixed.shape == (num_tokens, 3, D)
+    assert mixed.dtype == dtype
+    tol = (
+        dict(rtol=1e-4, atol=1e-5)
+        if dtype == torch.float32
+        else dict(rtol=2e-2, atol=2e-2)
+    )
+    torch.testing.assert_close(mixed, expected, **tol)
 
 
 @requires_cuda

@@ -1,0 +1,4 @@
+tokens,grouped_gate_us,fused_mixed_us,gate_speedup,total_current_us,total_fused_us,total_speedup
+1,56.6,32.7,1.731,102.0,42.28,2.412
+128,76.07,77.37,0.983,86.41,84.13,1.027
+512,241.58,201.78,1.197,256.23,211.28,1.213
