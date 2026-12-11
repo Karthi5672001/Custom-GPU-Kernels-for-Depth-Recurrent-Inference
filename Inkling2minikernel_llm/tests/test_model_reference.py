@@ -14,7 +14,10 @@ import os
 import pytest
 import torch
 
+from loop.contract import CONTRACT
 from reference.gguf_loader import GGUFLoader
+
+D = CONTRACT.hidden_size
 from reference.model_reference import (
     InklingModelReference,
     _block_mix,
@@ -156,6 +159,28 @@ def test_prefill_chunking_is_invariant():
         chunked_logits, whole_logits, rtol=1e-4, atol=1e-4
     )
     assert chunked._position == whole._position == len(tokens)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("INKLING_GGUF_PATH"),
+    reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
+)
+def test_moe_batched_cuda_grouped_matches_cpu():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    torch.manual_seed(0)
+    x_cpu = torch.randn(64, D)
+
+    cpu_model = InklingModelReference(loader, device="cpu")
+    expected = cpu_model._moe_batched(6, x_cpu)
+
+    cuda_model = InklingModelReference(loader, device="cuda")
+    actual = cuda_model._moe_batched(6, x_cpu.cuda())
+
+    # Grouped kernel computes in BF16 (tl.dot inputs rounded); outputs
+    # are O(10) sums, so absolute tolerance scales accordingly.
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=2e-2, atol=5e-2
+    )
 
 
 @pytest.mark.skipif(

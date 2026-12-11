@@ -59,6 +59,7 @@ def _decode_attention_kernel(
     BLOCK_R: tl.constexpr,
     IS_SLIDING: tl.constexpr,
     WINDOW: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
 ):
     token = tl.program_id(axis=0)
     head = tl.program_id(axis=1)
@@ -113,7 +114,12 @@ def _decode_attention_kernel(
             other=0.0,
         ).to(tl.float32)
 
-        scores = tl.sum(k_tile * q_values[None, :], axis=1) * score_scale
+        scores = tl.sum(k_tile * q_values[None, :], axis=1)
+        if ROUND_BF16:
+            scores = scores.to(tl.bfloat16).to(tl.float32)
+        scores = scores * score_scale
+        if ROUND_BF16:
+            scores = scores.to(tl.bfloat16).to(tl.float32)
 
         bias_idx = tl.clamp(distances, 0, EXTENT - 1)
         table_tile = tl.load(
@@ -127,7 +133,11 @@ def _decode_attention_kernel(
             other=0.0,
         ).to(tl.float32)
         bias = tl.sum(table_tile * rel_values[None, :], axis=1)
+        if ROUND_BF16:
+            bias = bias.to(tl.bfloat16).to(tl.float32)
         scores = scores + bias
+        if ROUND_BF16:
+            scores = scores.to(tl.bfloat16).to(tl.float32)
         scores = tl.where(valid, scores, -float("inf"))
 
         block_max = tl.max(scores, axis=0)
@@ -144,6 +154,8 @@ def _decode_attention_kernel(
             mask=seq_mask[:, None] & dim_mask[None, :],
             other=0.0,
         ).to(tl.float32)
+        if ROUND_BF16:
+            exp_scores = exp_scores.to(tl.bfloat16).to(tl.float32)
         acc = acc * alpha + tl.sum(
             exp_scores[:, None] * v_tile, axis=0
         )
@@ -151,6 +163,8 @@ def _decode_attention_kernel(
         running_max = new_max
 
     context = acc / running_denom
+    if ROUND_BF16:
+        context = context.to(tl.bfloat16).to(tl.float32)
     tl.store(
         out_ptr
         + token * stride_out_token
@@ -173,6 +187,7 @@ def decode_attention(
     *,
     sliding: bool = True,
     window: int = 1024,
+    rounding: str = "fp32",
 ) -> torch.Tensor:
     """Attention for query rows against a KV cache (one slot).
 
@@ -181,6 +196,10 @@ def decode_attention(
     ``sink: [T, heads]``, integer position tensors ``[T]``/``[S]``.
     Returns context ``[T, heads, dim]`` in ``q``'s dtype.
     """
+    if rounding not in ("fp32", "bf16"):
+        raise ValueError(
+            f"rounding must be 'fp32' or 'bf16', received {rounding!r}"
+        )
     _validate_inputs(
         q, keys, values, rel, rel_table, sink,
         query_positions, key_positions, window,
@@ -223,6 +242,7 @@ def decode_attention(
         BLOCK_R=triton.next_power_of_2(rel.shape[2]),
         IS_SLIDING=sliding,
         WINDOW=int(window),
+        ROUND_BF16=rounding == "bf16",
         num_warps=_NUM_WARPS,
     )
     return output

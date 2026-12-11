@@ -31,6 +31,8 @@ from dataclasses import dataclass
 
 import torch
 
+from kernels.decode_attention import decode_attention
+from kernels.q8_grouped_gemm import q8_grouped_expert_gemm
 from loop.contract import CONTRACT
 from reference.gguf_loader import GGUFLoader
 
@@ -128,6 +130,11 @@ class InklingModelReference:
         self._expert_cache_size = expert_cache_size
         self._expert_cache: OrderedDict[
             tuple[int, str, int], torch.Tensor
+        ] = OrderedDict()
+        # Full-layer Q8 blocks for the grouped expert GEMM (prefill path):
+        # layer -> (gate_up scales/quants, down scales/quants) on device.
+        self._q8_layer_cache: OrderedDict[
+            int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = OrderedDict()
         self.layout = self._read_layout()
         self._device_cache: dict[str, torch.Tensor] = {}
@@ -487,6 +494,32 @@ class InklingModelReference:
         self._conv_hist[key] = window[-3:]
         return self._round((out + x) / math.sqrt(terms))
 
+    def _q8_expert_blocks(self, layer: int):
+        cached = self._q8_layer_cache.get(layer)
+        if cached is not None:
+            self._q8_layer_cache.move_to_end(layer)
+            return cached
+        blocks = []
+        for name, rows, cols in (
+            ("ffn_gate_up_exps", 2304, 2304),
+            ("ffn_down_exps", 2304, 1152),
+        ):
+            scales, quants = self._loader.q8_matrix(
+                f"blk.{layer}.{name}.weight", 0, self.layout.experts
+            )
+            scales = scales.reshape(
+                self.layout.experts, rows, cols // 32
+            ).to(device=self._device)
+            quants = quants.reshape(
+                self.layout.experts, rows, cols // 32, 32
+            ).to(device=self._device)
+            blocks.extend([scales, quants])
+        result = tuple(blocks)
+        self._q8_layer_cache[layer] = result
+        while len(self._q8_layer_cache) > 2:
+            self._q8_layer_cache.popitem(last=False)
+        return result
+
     def _moe_batched(self, layer: int, x: torch.Tensor) -> torch.Tensor:
         layout = self.layout
         router = self._layer_weight(layer, "ffn_gate_inp")
@@ -499,6 +532,41 @@ class InklingModelReference:
         weights = chosen_scores / (
             chosen_scores.sum(dim=-1, keepdim=True) + ROUTING_EPSILON
         ) * layout.route_scale
+
+        if x.is_cuda and x.shape[0] >= 32:
+            # Grouped Q8 GEMM path (prefill): resident per-layer blocks,
+            # one grouped launch per projection instead of per-expert
+            # dequantize+matmul loops.
+            gu_scales, gu_quants, dn_scales, dn_quants = (
+                self._q8_expert_blocks(layer)
+            )
+            gate_up = q8_grouped_expert_gemm(
+                x, chosen, gu_scales, gu_quants
+            )
+            gate_up = self._round(gate_up)
+            gate, up = torch.split(
+                gate_up, layout.expert_intermediate, dim=-1
+            )
+            activation = (
+                torch.tanh(gate / layout.gate_softcap) * layout.gate_softcap
+                * torch.sigmoid(gate)
+                * torch.tanh(up / layout.up_softcap) * layout.up_softcap
+            )
+            activation = self._round(activation)
+            num_tokens, num_slots = chosen.shape
+            flat_activation = activation.reshape(
+                num_tokens * num_slots, layout.expert_intermediate
+            )
+            down_out = q8_grouped_expert_gemm(
+                flat_activation,
+                chosen.reshape(-1, 1),
+                dn_scales,
+                dn_quants,
+            ).reshape(num_tokens, num_slots, -1)
+            down_out = self._round(down_out)
+            return self._round(
+                (down_out * weights.unsqueeze(-1)).sum(dim=1)
+            )
 
         out = torch.zeros_like(x)
         for expert_idx in torch.unique(chosen).tolist():
@@ -611,42 +679,59 @@ class InklingModelReference:
         else:
             self._kv[slot] = (attend_pos, attend_keys, attend_values)
 
-        group = heads // kv_heads
-        keys_expanded = attend_keys.repeat_interleave(group, dim=0)
-        values_expanded = attend_values.repeat_interleave(group, dim=0)
-        scores = self._round(
-            torch.einsum("bhd,hsd->bhs", q, keys_expanded)
-        )
-        scores = self._round(scores / math.sqrt(dim))
+        if q.is_cuda:
+            # Fused flash-style kernel (online softmax, sink, rel bias,
+            # SWA mask) -- avoids dense [B, H, S] score materialisation.
+            context = decode_attention(
+                q,
+                attend_keys,
+                attend_values,
+                rel,
+                self._layer_weight(layer, "attn_rel_bias"),
+                sink,
+                positions_row,
+                attend_pos,
+                sliding=sliding,
+                window=layout.window,
+                rounding=self._rounding_mode,
+            )
+        else:
+            group = heads // kv_heads
+            keys_expanded = attend_keys.repeat_interleave(group, dim=0)
+            values_expanded = attend_values.repeat_interleave(group, dim=0)
+            scores = self._round(
+                torch.einsum("bhd,hsd->bhs", q, keys_expanded)
+            )
+            scores = self._round(scores / math.sqrt(dim))
 
-        table = self._layer_weight(layer, "attn_rel_bias")
-        distances = positions_row.unsqueeze(1) - attend_pos.unsqueeze(0)
-        extent = table.shape[0]
-        bias_index = distances.clamp(0, extent - 1)
-        bias = self._round(
-            torch.einsum("bhd,bsd->bhs", rel, table[bias_index])
-        )
-        bias = torch.where(
-            (distances < extent).unsqueeze(1), bias, torch.zeros_like(bias)
-        )
-        scores = self._round(scores + bias)
+            table = self._layer_weight(layer, "attn_rel_bias")
+            distances = positions_row.unsqueeze(1) - attend_pos.unsqueeze(0)
+            extent = table.shape[0]
+            bias_index = distances.clamp(0, extent - 1)
+            bias = self._round(
+                torch.einsum("bhd,bsd->bhs", rel, table[bias_index])
+            )
+            bias = torch.where(
+                (distances < extent).unsqueeze(1), bias, torch.zeros_like(bias)
+            )
+            scores = self._round(scores + bias)
 
-        visible = distances >= 0
-        if sliding:
-            visible = visible & (distances < layout.window)
-        scores = torch.where(
-            visible.unsqueeze(1), scores, torch.full_like(scores, -float("inf"))
-        )
-        peak = torch.maximum(scores.amax(dim=-1), sink)
-        exp_scores = torch.exp(scores - peak.unsqueeze(-1))
-        exp_scores = torch.where(
-            visible.unsqueeze(1), exp_scores, torch.zeros_like(exp_scores)
-        )
-        denom = exp_scores.sum(dim=-1) + torch.exp(sink - peak)
-        probs = self._round(exp_scores / denom.unsqueeze(-1))
-        context = self._round(
-            torch.einsum("bhs,hsd->bhd", probs, values_expanded)
-        )
+            visible = distances >= 0
+            if sliding:
+                visible = visible & (distances < layout.window)
+            scores = torch.where(
+                visible.unsqueeze(1), scores, torch.full_like(scores, -float("inf"))
+            )
+            peak = torch.maximum(scores.amax(dim=-1), sink)
+            exp_scores = torch.exp(scores - peak.unsqueeze(-1))
+            exp_scores = torch.where(
+                visible.unsqueeze(1), exp_scores, torch.zeros_like(exp_scores)
+            )
+            denom = exp_scores.sum(dim=-1) + torch.exp(sink - peak)
+            probs = self._round(exp_scores / denom.unsqueeze(-1))
+            context = self._round(
+                torch.einsum("bhs,hsd->bhd", probs, values_expanded)
+            )
 
         gated = self._round(
             context.reshape(count, heads * dim) * torch.sigmoid(gate)
