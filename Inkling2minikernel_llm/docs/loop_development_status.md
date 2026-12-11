@@ -497,6 +497,30 @@ With the Q8_0 GGUF present and authoritative sources fetched
   prerequisite; scoped as future work. The port remains the
   FP32-exact oracle; the graphed executor path is the performance
   path.
+* Static-shape Q8 grouped GEMM for decode
+  (`kernels/q8_grouped_gemm_static.py`): fixed grid from shapes only,
+  expert id loaded in-kernel, FP32 FMA accumulation, no host syncs
+  (CUDA-graph capturable; verified by capture/replay test). At decode
+  shapes it beats the sorting grouped wrapper **12.4x** (gate_up
+  21 vs 263 us) / 11.6x (down) because wrapper sort/unique/.item()
+  overhead dominates at T=1; at T=128 the grouped kernel rightly
+  wins (static 0.53x). Port single-token MoE now uses it (resident
+  path skips gather copies too): decode 0.224 -> 0.202 s/token.
+  Benchmark: results/q8-grouped-static/bench.csv.
+* CUTLASS on sm_120 re-probed (benchmarks/bench_cutlass_gemm.py,
+  results/cutlass-gemm/bench.csv): CUTLASS 3.x SM120
+  warp-specialized collectives only support F8F6F4 MMA -- plain BF16
+  instantiation static-asserts ("SM120 TmaWarpSpecialized builder
+  currently only supports F8F6F4 MMA"); the FP8 collective compiles
+  but kernels fault with misaligned shared-memory accesses
+  (compute-sanitizer) in the configurations tried (128x128x128,
+  FP32/BF16 epilogues), and FP8 is outside the BF16 scope anyway.
+  Legacy device-GEMM BF16 is correct (err <=7e-6) but 0.10-0.25x
+  torch at QKV shapes (~0.18 ms fixed host overhead). Conclusion:
+  stay with Triton + cuBLAS on this GPU; revisit when SM120 BF16
+  builders land upstream. Grouped expert GEMM via CUTLASS not
+  pursued (no BF16 path; our Q8 Triton grouped kernel already
+  beats torch grouped_mm 1.6-2.0x measured earlier).
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
