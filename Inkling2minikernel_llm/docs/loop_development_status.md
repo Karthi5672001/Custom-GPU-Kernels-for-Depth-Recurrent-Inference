@@ -557,6 +557,25 @@ With the Q8_0 GGUF present and authoritative sources fetched
   graph replay; splitting its phases/streams across programs is the
   next kernel-level target. Loop-QKV stream projection fixed-config:
   35.9 us @T=128, 60 regs, DRAM 23%, tensor 25%.
+* Cross+down split kernel (`fused_cross_gate_down_split`): grid
+  (T, 3*rank_blocks); Passes A/B recomputed per program, Pass C
+  parallelised over streams x rank slices. Nsight @T=1: 24.1 us vs
+  66.1 us unsplit (44 vs 88 regs); event-loop bench (results/
+  cross-gate-down-split/bench.csv): 1.44x @T=1 (rb1), 1.14x @T=128
+  (rb2), neutral at T>=512. Dispatch guidance: rb1 @T=1, rb2
+  1<T<=256, unsplit above. Not yet wired into the executor (which
+  uses separate cross+gate stages; adoption is a follow-up).
+* Assembled executor decode measured (real params + ExecutorPortAdapter
+  + preload_all port, BF16 kernel flags): eager full schedule
+  ~150 ms/token (vs 202 ms monolithic port), logits match monolithic
+  (argmax 68014, maxdiff 0.18). FullScheduleGraph capture with the
+  adapter fails at the port attention core's
+  `torch.tensor([position], device=...)` CPU->GPU copy (pinned memory
+  required); behind it sit KV-cache cat-growth shapes and Python-int
+  position baking. A static-KV adapter (preallocated buffers, position
+  tensor) is the prerequisite for graphed assembled decode -- scoped
+  as the next increment; estimated assembled-graph time once built is
+  ~10-20 ms/token (unmeasured).
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess

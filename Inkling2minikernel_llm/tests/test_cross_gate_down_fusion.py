@@ -5,7 +5,10 @@ from __future__ import annotations
 import pytest
 import torch
 
-from kernels.cross_gate_down_fusion import fused_cross_gate_down
+from kernels.cross_gate_down_fusion import (
+    fused_cross_gate_down,
+    fused_cross_gate_down_split,
+)
 from kernels.message_gate_down import grouped_message_gate_down
 from loop.contract import CONTRACT
 from reference.cross_pass_read_reference import cross_pass_read_reference
@@ -145,6 +148,49 @@ def test_fused_requires_cuda_and_validates():
 
     with pytest.raises(ValueError):
         fused_cross_gate_down(x, b2, b2, queries, down_weights)
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: str(d))
+@pytest.mark.parametrize("num_tokens", [1, 4, 17, 128, 384])
+@pytest.mark.parametrize("rank_blocks", [1, 2, 4])
+def test_split_matches_unsplit(num_tokens, dtype, rank_blocks):
+    x, b2, b3, queries, down_weights = _case(
+        num_tokens, dtype, seed=100 + num_tokens
+    )
+
+    split_out = fused_cross_gate_down_split(
+        x, b2, b3, queries, down_weights,
+        return_debug=True, rank_blocks=rank_blocks,
+    )
+    z, scores, weights, inv_x, inv_m = fused_cross_gate_down(
+        x, b2, b3, queries, down_weights, return_debug=True
+    )
+
+    tol = (
+        dict(rtol=1e-4, atol=1e-5)
+        if dtype == torch.float32
+        else dict(rtol=1e-2, atol=1e-2)
+    )
+    # Pass C reduction order differs by rank slice; Pass A/B identical.
+    torch.testing.assert_close(split_out[0], z, **tol)
+    torch.testing.assert_close(split_out[1], scores, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(split_out[2], weights, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(split_out[3], inv_x, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(split_out[4], inv_m, rtol=1e-4, atol=1e-6)
+
+
+@requires_cuda
+def test_split_rejects_bad_rank_blocks():
+    x, b2, b3, queries, down_weights = _case(2, torch.float32, seed=600)
+    with pytest.raises(ValueError):
+        fused_cross_gate_down_split(
+            x, b2, b3, queries, down_weights, rank_blocks=3
+        )
+    with pytest.raises(ValueError):
+        fused_cross_gate_down_split(
+            x, b2, b3, queries, down_weights, rank_blocks=0
+        )
 
 
 @requires_cuda
