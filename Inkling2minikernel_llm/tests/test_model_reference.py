@@ -1,0 +1,118 @@
+"""Tests for the PyTorch model decode port (Milestone 17 groundwork).
+
+Unit tests cover the port's primitives directly.  The real-checkpoint
+decode smoke test is env-gated (INKLING_GGUF_PATH) because it needs the
+26 GB file; oracle comparison against the splash NumPy reference is a
+separate manual step (see docs/loop_development_status.md).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+
+import pytest
+import torch
+
+from reference.gguf_loader import GGUFLoader
+from reference.model_reference import (
+    InklingModelReference,
+    _block_mix,
+    _l2_clip,
+    _unweighted_norm,
+)
+
+
+def test_block_mix_matches_manual():
+    torch.manual_seed(0)
+    states = [torch.randn(8), torch.randn(8)]
+    current = torch.randn(8)
+    queries = torch.randn(3, 8)
+
+    result = _block_mix(states, current, queries)
+
+    stacked = torch.stack([*states, current])
+    normed = stacked * torch.rsqrt(
+        (stacked * stacked).mean(dim=-1, keepdim=True) + 1e-6
+    )
+    scores = normed @ queries.T / math.sqrt(8)
+    weights = torch.softmax(scores, dim=0)
+    expected = weights.T @ normed
+
+    assert result.shape == (3, 8)
+    torch.testing.assert_close(result, expected, rtol=1e-6, atol=1e-7)
+
+
+def test_l2_clip_scales_only_long_vectors():
+    short = torch.ones(4)
+    long = torch.ones(8) * 10.0
+
+    clipped_short = _l2_clip(short, 22.627)
+    clipped_long = _l2_clip(long, 22.627)
+
+    assert torch.equal(clipped_short, short)
+    norm = torch.linalg.vector_norm(clipped_long)
+    assert abs(norm.item() - 22.627) < 1e-4
+
+
+def test_short_convolution_matches_manual():
+    model = object.__new__(InklingModelReference)
+    model._conv_hist = {}
+    model._device = torch.device("cpu")
+
+    taps = torch.tensor(
+        [[1.0, 2.0, 3.0, 4.0], [0.5, -1.0, 0.0, 2.0]]
+    )  # [channels=2, taps=4] oldest-first, tap3 = current
+    rows = [torch.tensor([1.0, 2.0]), torch.tensor([3.0, 4.0])]
+
+    outputs = []
+    for row in rows:
+        outputs.append(model._short_conv(0, "k", row, taps))
+
+    # Manual: zero history initially.
+    window1 = [torch.zeros(2), torch.zeros(2), torch.zeros(2), rows[0]]
+    manual1 = sum(
+        taps[:, 3 - lag] * window1[3 - lag] for lag in range(4)
+    )
+    manual1 = (manual1 + rows[0]) / math.sqrt(5)
+    window2 = [torch.zeros(2), torch.zeros(2), rows[0], rows[1]]
+    manual2 = sum(
+        taps[:, 3 - lag] * window2[3 - lag] for lag in range(4)
+    )
+    manual2 = (manual2 + rows[1]) / math.sqrt(5)
+
+    torch.testing.assert_close(outputs[0], manual1)
+    torch.testing.assert_close(outputs[1], manual2)
+
+
+def test_unweighted_norm_zero_is_zero():
+    result = _unweighted_norm(torch.zeros(5), 1e-6)
+    assert torch.equal(result, torch.zeros(5))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("INKLING_GGUF_PATH"),
+    reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
+)
+def test_real_checkpoint_decode_smoke():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    model = InklingModelReference(loader, device="cpu")
+
+    tokens = [9707, 1879]
+    logits_1 = model.decode_token(tokens[0])
+    logits_2 = model.decode_token(tokens[1])
+
+    assert logits_1.shape == (model.layout.vocabulary,)
+    assert torch.isfinite(logits_1).all()
+    assert torch.isfinite(logits_2).all()
+    # Softcap bounds logits to [-30, 30].
+    assert logits_1.abs().max().item() <= 30.0 + 1e-4
+
+    # Deterministic: a fresh instance reproduces the same first logits.
+    fresh = InklingModelReference(loader, device="cpu")
+    # Loader tensor cache is shared via the loader; device copies are
+    # per-instance but values identical.
+    logits_1_repeat = fresh.decode_token(tokens[0])
+    torch.testing.assert_close(
+        logits_1_repeat, logits_1, rtol=1e-5, atol=1e-5
+    )

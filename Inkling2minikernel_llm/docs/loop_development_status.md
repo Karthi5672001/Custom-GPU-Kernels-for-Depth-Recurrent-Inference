@@ -374,6 +374,29 @@ With the Q8_0 GGUF present and authoritative sources fetched
   messages and MoE-after-update semantics are unchanged and still
   match (B2/B3 sums equal the real block states by residual algebra).
 
+## Milestone 17 (fp32 oracle) — model port vs splash reference
+
+* `reference/model_reference.py`: FP32 decode port of the full model
+  (embedding, 48 applications with AttnRes mixes incl. layer-0 no-read
+  and full-layer triple queries, short convs incl. dynamic taps,
+  relative bias + sink softmax, output gate, MoE router/SITU experts,
+  final mix/norm/softcap logits), driven by `reference/gguf_loader.py`
+  (F32/BF16 reads, Q8_0 dequant, outer-slice reads for embedding rows
+  and individual experts).
+* Oracle check (2026-12-11): splash `inkling2_reference.py` (NumPy,
+  fp32 mode) vs this port on the real Q8_0 GGUF, tokens [9707, 1879]:
+  **max abs logit diff 3.1e-5 / 1.8e-5, cosine ≈ 1.0, argmax agrees**
+  (next token 68014 both). This validates the port equations and the
+  GGUF weight layout end-to-end in FP32.
+* Real-params executor timing (layer 6 params dequantized/cast BF16):
+  one visit 0.73 ms @T=1, 0.77 ms @T=128 — consistent with synthetic
+  benchmarks (weights are the same shapes; launch-bound).
+* Remaining gaps: BF16 rounding-point mode (splash `--rows bf16`) not
+  ported — FP32 port only; prefill is decode-loop (exact, slow);
+  executor stubs not yet replaced by the ported attention/MoE (the
+  port is standalone reference code today); llama.cpp binary oracle
+  not located on this machine (splash NumPy oracle used instead).
+
 ## Tests
 
 Commands:
@@ -383,10 +406,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **361 passed, 1 skipped** (real-GGUF smoke test skips
-unless `INKLING_GGUF_PATH` is set; it passes against the downloaded
+Result (GPU venv): **365 passed, 2 skipped** (real-file smoke tests skip
+unless `INKLING_GGUF_PATH` is set; both pass against the downloaded
 Q8_0 file). Under the CPU-only system Python the same run gives
-206 passed / 156 skipped (CUDA kernel tests skip).
+210 passed / 157 skipped (CUDA kernel tests skip).
 
 The tests also pass when launched from the repository root with:
 

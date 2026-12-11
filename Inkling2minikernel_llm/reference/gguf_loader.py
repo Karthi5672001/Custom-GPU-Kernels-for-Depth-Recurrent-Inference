@@ -93,6 +93,8 @@ class GGUFLoader:
         self._path = Path(path)
         self._records: dict[str, _TensorRecord] = {}
         self._data_start = 0
+        self._cache: dict[str, torch.Tensor] = {}
+        self.metadata: dict[str, object] = {}
         self._parse_header()
 
     def _parse_header(self) -> None:
@@ -112,9 +114,34 @@ class GGUFLoader:
             for _ in range(kv_count):
                 key = reader.string()
                 value_type = reader.u32()
-                if key == "general.alignment" and value_type in _KV_SCALAR_FORMATS:
+                capture = key.startswith(
+                    "inkling2_loop."
+                ) or key in ("general.alignment", "general.architecture")
+                if capture and value_type in _KV_SCALAR_FORMATS:
                     fmt, size = _KV_SCALAR_FORMATS[value_type]
-                    (alignment,) = struct.unpack(fmt, reader.read(size))
+                    (value,) = struct.unpack(fmt, reader.read(size))
+                    self.metadata[key] = value
+                    if key == "general.alignment":
+                        alignment = int(value)
+                elif capture and value_type == 8:
+                    self.metadata[key] = reader.string()
+                elif capture and value_type == 9:
+                    elem_type = reader.u32()
+                    count = reader.u64()
+                    if elem_type == 8:
+                        self.metadata[key] = [
+                            reader.string() for _ in range(count)
+                        ]
+                    elif elem_type in _KV_SCALAR_FORMATS:
+                        fmt, size = _KV_SCALAR_FORMATS[elem_type]
+                        self.metadata[key] = [
+                            struct.unpack(fmt, reader.read(size))[0]
+                            for _ in range(count)
+                        ]
+                    else:
+                        raise ValueError(
+                            f"unsupported GGUF array element type {elem_type}"
+                        )
                 else:
                     reader.skip_value(value_type)
 
@@ -147,40 +174,88 @@ class GGUFLoader:
             raise KeyError(f"tensor {name!r} not in checkpoint") from exc
 
     def tensor(self, name: str) -> torch.Tensor:
-        """Load one tensor (Q8_0 dequantized to FP32)."""
+        """Load one tensor (Q8_0 dequantized to FP32), cached by name."""
+        if name in self._cache:
+            return self._cache[name]
+        result = self._load_full_tensor(self._record(name))
+        self._cache[name] = result
+        return result
+
+    def tensor_outer_slice(
+        self, name: str, start: int, stop: int
+    ) -> torch.Tensor:
+        """Load rows ``[start, stop)`` of the outermost dimension only.
+
+        Used for embedding rows and individual experts without
+        dequantizing whole 3-D expert tensors.
+        """
         record = self._record(name)
         shape = record.shape
-        count = record.num_elements
+        if len(shape) == 0:
+            raise ValueError(f"tensor {name!r} is scalar, cannot slice")
+        if not (0 <= start < stop <= shape[0]):
+            raise ValueError(
+                f"slice [{start}, {stop}) out of range for {name!r} "
+                f"with outermost dim {shape[0]}"
+            )
+        per_outer = 1
+        for dim in shape[1:]:
+            per_outer *= dim
+        slice_shape = (stop - start, *shape[1:])
+        slice_count = per_outer * (stop - start)
+        return self._load_range(record, start * per_outer, slice_count, slice_shape)
 
+    def _load_full_tensor(self, record: _TensorRecord) -> torch.Tensor:
+        return self._load_range(record, 0, record.num_elements, record.shape)
+
+    def _load_range(
+        self,
+        record: _TensorRecord,
+        elem_start: int,
+        count: int,
+        out_shape: tuple[int, ...],
+    ) -> torch.Tensor:
         if record.type_id == 0:  # F32
-            raw = self._read_bytes(record, count * 4)
+            raw = self._read_bytes(record, elem_start * 4, count * 4)
             return torch.from_numpy(
-                np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
+                np.frombuffer(raw, dtype=np.float32)
+                .reshape(out_shape)
+                .copy()
             )
         if record.type_id == 30:  # BF16
-            raw = self._read_bytes(record, count * 2)
+            raw = self._read_bytes(record, elem_start * 2, count * 2)
             return torch.from_numpy(
                 np.frombuffer(raw, dtype=np.uint16)
-                .view(np.uint16)
-                .reshape(shape)
+                .reshape(out_shape)
                 .copy()
             ).view(torch.bfloat16)
         if record.type_id == 1:  # F16
-            raw = self._read_bytes(record, count * 2)
+            raw = self._read_bytes(record, elem_start * 2, count * 2)
             return torch.from_numpy(
-                np.frombuffer(raw, dtype=np.float16).reshape(shape).copy()
+                np.frombuffer(raw, dtype=np.float16)
+                .reshape(out_shape)
+                .copy()
             )
         if record.type_id == 8:  # Q8_0
-            raw = self._read_bytes(record, (count // 32) * 34)
-            return _dequantize_q8_0(raw, shape)
+            if elem_start % 32 != 0:
+                raise ValueError(
+                    "Q8_0 slice start must be block-aligned (multiple of 32)"
+                )
+            raw = self._read_bytes(
+                record, (elem_start // 32) * 34, (count // 32) * 34
+            )
+            return _dequantize_q8_0(raw, out_shape)
         raise ValueError(
-            f"unsupported tensor type {_GGML_TYPE_NAMES.get(record.type_id, record.type_id)} "
-            f"for {name!r}"
+            f"unsupported tensor type "
+            f"{_GGML_TYPE_NAMES.get(record.type_id, record.type_id)} "
+            f"for {record.name!r}"
         )
 
-    def _read_bytes(self, record: _TensorRecord, size: int) -> bytes:
+    def _read_bytes(
+        self, record: _TensorRecord, byte_offset: int, size: int
+    ) -> bytes:
         with self._path.open("rb") as handle:
-            handle.seek(self._data_start + record.offset)
+            handle.seek(self._data_start + record.offset + byte_offset)
             data = handle.read(size)
         if len(data) != size:
             raise ValueError(f"truncated data for tensor {record.name!r}")
