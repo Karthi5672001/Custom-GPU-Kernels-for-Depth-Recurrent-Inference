@@ -566,16 +566,15 @@ def build_attention_inputs(
         weight_k,
         weight_v,
     )
-    # Measured dispatch: the fused projection+postprocess kernel wins
-    # at decode sizes (11x at T=1 vs GEMM+plain postprocess eager) but
-    # its execution time loses to GEMM+baseline-postprocess under CUDA
-    # Graphs at T=128 (19.3 vs 7.1 ms full-schedule replay), so it is
-    # restricted to T<=16.  In fused mode packed_qkv holds the
-    # *post-processed* concatenation.
+    # Measured dispatch: the blocked-GEMM fused projection+postprocess
+    # kernel (v2) beats GEMM+baseline postprocess at every measured T
+    # (3.3x @T=1, 4.4x @T=16, 3.3x @T=128, 1.6x @T=512 eager), so it is
+    # unconditional in kernel mode.  (The earlier per-head v1 kernel
+    # lost at T>=128 and was threshold-restricted; v2 replaces it.)
+    # In fused mode packed_qkv holds the *post-processed* concatenation.
     use_fused_qkv = (
         flags.use_custom_loop_qkv
         and mixed_qkv.is_cuda
-        and mixed_qkv.shape[0] <= 16
         and not return_debug
     )
     if use_fused_qkv:

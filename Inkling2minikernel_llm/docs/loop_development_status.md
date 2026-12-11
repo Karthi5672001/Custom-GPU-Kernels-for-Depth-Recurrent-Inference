@@ -435,9 +435,14 @@ With the Q8_0 GGUF present and authoritative sources fetched
 * **Grouped Q8 expert GEMM** (`kernels/q8_grouped_gemm.py`, split-K
   GEMV lineage): beats `torch._grouped_mm` on resident BF16 weights
   incl. host sort overhead — 2.01x @T=1, 1.64x @T=8, 1.61x @T=128.
-* **Fused QKV+postprocess** (`kernels/qkv_fused_postprocess.py`):
-  11.4x vs unfused (GEMM + plain postprocess) @T=1, 1.58x @T=128,
-  0.50x @T=512 — decode-oriented, crossover documented.
+* **Fused QKV+postprocess** (`kernels/qkv_fused_postprocess.py`): v1
+  per-head GEMV won @T=1 (11.4x vs plain unfused) but lost @T=512
+  (0.50x). v2 rewrites it as a blocked GEMM with BN=128 aligned to one
+  head (weight-tile reuse across 32 tokens, clip/RMS epilogue
+  in-register): beats GEMM+baseline postprocess at **every** measured
+  T — 3.3x @T=1, 4.4x @T=16, 3.3x @T=128, 1.6x @T=512. Executor
+  dispatch is now unconditional in kernel mode; graphed full
+  schedule: 3.7 ms @T=1, 6.4 ms @T=128, 15.2 ms @T=512.
 * **Decode attention** (`kernels/decode_attention.py`, online softmax
   with sink + relative bias + SWA mask): 9-22x vs eager torch math.
 * **Persistent visit kernel: deferred by measurement.** Graphed
@@ -465,10 +470,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **431 passed, 9 skipped** (real-file smoke/wiring/
+Result (GPU venv): **431 passed, 10 skipped** (real-file smoke/wiring/
 prefill/residency tests skip unless `INKLING_GGUF_PATH` is set; all
 pass against the downloaded Q8_0 file). Under the CPU-only system
-Python the same run gives 216 passed / 224 skipped (CUDA kernel tests
+Python the same run gives 216 passed / 225 skipped (CUDA kernel tests
 skip).
 
 The tests also pass when launched from the repository root with:
