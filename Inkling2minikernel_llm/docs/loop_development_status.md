@@ -604,6 +604,17 @@ With the Q8_0 GGUF present and authoritative sources fetched
   Executor uses it for shared-mix gated visits at T<=128 (grouped
   above); cross_pass_read still runs for AttentionInputs.messages /
   MoE stream. Graphed decode improved 31.7 -> 25.2 ms/token.
+* Capturable grouped Q8 GEMM (`q8_grouped_expert_gemm_capturable`):
+  same math as the grouped wrapper but static-shape launch metadata
+  (argsort + one-hot counts + cumsum; grid (E, out_blocks, grid_z)
+  with an in-kernel stride loop over token blocks and an early-skip
+  branch). No .item()/unique syncs; graph capture + replay with new
+  inputs verified by test. Measured 1.11-1.86x the grouped wrapper's
+  event time at T=1..2048 (results/q8-grouped-capturable/bench.csv) --
+  the early-skip branch is essential (without it, masked token-block
+  iterations made it 24-75x slower). Not yet wired into the port's
+  batched MoE (still grouped wrapper); prerequisite for graphed
+  prefill.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
