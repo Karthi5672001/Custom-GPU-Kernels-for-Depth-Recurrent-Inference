@@ -127,6 +127,40 @@ def test_q8_matrix_slice_synthetic(tmp_path):
     )
 
 
+def test_q8_expert_blocks_synthetic(tmp_path):
+    # 3-D tensor [2 experts, 64 out, 64 in]: 2 blocks/row, 128 bytes/row.
+    def expert_bytes(scale, start):
+        out = b""
+        for _ in range(64):
+            for _block in range(2):
+                quants = bytes(((start + i) & 0xFF) for i in range(32))
+                out += struct.pack("<e", scale) + quants
+        return out
+
+    data = expert_bytes(0.5, 0) + expert_bytes(-0.25, 100)
+    path = _write_gguf(
+        tmp_path / "experts.gguf",
+        [("exps", (64, 64, 2), 8, data)],
+    )
+    loader = GGUFLoader(path)
+
+    scales0, quants0 = loader.q8_expert_blocks("exps", 0)
+    scales1, quants1 = loader.q8_expert_blocks("exps", 1)
+
+    assert scales0.shape == (64, 2)
+    assert quants0.shape == (64, 2, 32)
+    assert scales0.dtype == torch.float16
+    assert quants0.dtype == torch.int8
+    assert scales0[0, 0].item() == 0.5
+    assert scales1[0, 0].item() == -0.25
+    # Expert 1 quants start at offset 100.
+    assert quants1[0, 0, :4].tolist() == [100, 101, 102, 103]
+    assert quants0[0, 0, :4].tolist() == [0, 1, 2, 3]
+
+    with pytest.raises(ValueError):
+        loader.q8_expert_blocks("exps", 2)
+
+
 def test_loader_shapes_and_names(tmp_path):
     loader = GGUFLoader(_small_synthetic(tmp_path / "small.gguf"))
     assert set(loader.tensor_names) == {"a_f32", "b_q8", "c_bf16"}

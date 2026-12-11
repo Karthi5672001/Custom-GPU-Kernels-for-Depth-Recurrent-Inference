@@ -121,6 +121,53 @@ def test_unweighted_norm_zero_is_zero():
     assert torch.equal(result, torch.zeros(5))
 
 
+def test_proj_fp32_weight_is_plain_matmul():
+    model = object.__new__(InklingModelReference)
+    torch.manual_seed(0)
+    x = torch.randn(8)
+    weight = torch.randn(4, 8)
+
+    result = model._proj(x, weight)
+
+    assert result.dtype == torch.float32
+    torch.testing.assert_close(result, x @ weight.T, rtol=0.0, atol=0.0)
+
+
+def test_proj_bf16_weight_uses_bf16_path():
+    model = object.__new__(InklingModelReference)
+    torch.manual_seed(0)
+    x = torch.randn(8)
+    weight = (torch.randn(4, 8) * 0.1).to(torch.bfloat16)
+
+    result = model._proj(x, weight)
+
+    expected = (x.to(torch.bfloat16) @ weight.T).float()
+    assert result.dtype == torch.float32
+    torch.testing.assert_close(result, expected, rtol=0.0, atol=0.0)
+    # Close to the FP32 reference (bf16 rounding only).
+    torch.testing.assert_close(
+        result, x @ weight.float().T, rtol=2e-2, atol=2e-2
+    )
+
+
+def test_expert_cache_stats_initial():
+    from collections import OrderedDict
+
+    model = object.__new__(InklingModelReference)
+    model._q8_cache_stats = {"hits": 3, "misses": 1}
+    model._q8_block_cache = OrderedDict()
+    model._q8_cache_current = 0
+    model._q8_layer_cache = OrderedDict()
+
+    stats = model.expert_cache_stats()
+
+    assert stats["hits"] == 3
+    assert stats["misses"] == 1
+    assert stats["hit_rate"] == 0.75
+    assert stats["block_entries"] == 0
+    assert stats["layer_entries"] == 0
+
+
 @pytest.mark.skipif(
     not os.environ.get("INKLING_GGUF_PATH"),
     reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
@@ -181,6 +228,95 @@ def test_moe_batched_cuda_grouped_matches_cpu():
     torch.testing.assert_close(
         actual.cpu(), expected, rtol=2e-2, atol=5e-2
     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA-capable GPU is required",
+)
+@pytest.mark.skipif(
+    not os.environ.get("INKLING_GGUF_PATH"),
+    reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
+)
+def test_moe_cuda_grouped_matches_cpu_and_caches_blocks():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    torch.manual_seed(0)
+    x_cpu = torch.randn(D)
+
+    cpu_model = InklingModelReference(loader, device="cpu")
+    expected = cpu_model._moe(6, x_cpu)
+
+    cuda_model = InklingModelReference(loader, device="cuda")
+    actual = cuda_model._moe(6, x_cpu.cuda())
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=2e-2, atol=5e-2
+    )
+
+    # Second identical call must hit the Q8 block cache (no new loads).
+    original = loader.q8_expert_blocks
+    calls = []
+
+    def counting(name, expert):
+        calls.append((name, expert))
+        return original(name, expert)
+
+    loader.q8_expert_blocks = counting
+    cuda_model._moe(6, x_cpu.cuda())
+    assert calls == []
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA-capable GPU is required",
+)
+@pytest.mark.skipif(
+    not os.environ.get("INKLING_GGUF_PATH"),
+    reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
+)
+def test_preload_core_experts_matches_decode():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+
+    plain = InklingModelReference(loader, device="cuda", rounding="bf16")
+    expected = plain.decode_token(9707)
+    del plain
+    torch.cuda.empty_cache()
+
+    preloaded = InklingModelReference(
+        loader, device="cuda", rounding="bf16", preload_core_experts=True
+    )
+    assert len(preloaded._q8_layer_cache) == 12
+    actual = preloaded.decode_token(9707)
+
+    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA-capable GPU is required",
+)
+@pytest.mark.skipif(
+    not os.environ.get("INKLING_GGUF_PATH"),
+    reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
+)
+def test_preload_all_experts_matches_decode():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+
+    plain = InklingModelReference(loader, device="cuda", rounding="bf16")
+    expected = plain.decode_token(9707)
+    del plain
+    torch.cuda.empty_cache()
+
+    preloaded = InklingModelReference(
+        loader, device="cuda", rounding="bf16", preload_all_experts=True
+    )
+    assert len(preloaded._q8_layer_cache) == preloaded.layout.layers
+    actual = preloaded.decode_token(9707)
+    # No expert IO during decode: every lookup hits resident layers.
+    stats = preloaded.expert_cache_stats()
+    assert stats["misses"] == 0
+    assert stats["hits"] > 0
+
+    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.skipif(

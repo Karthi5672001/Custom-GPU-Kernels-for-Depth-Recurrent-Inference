@@ -32,7 +32,9 @@ from dataclasses import dataclass
 import torch
 
 from kernels.decode_attention import decode_attention
+from kernels.prefill_attention import prefill_attention
 from kernels.q8_grouped_gemm import q8_grouped_expert_gemm
+from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from loop.contract import CONTRACT
 from reference.gguf_loader import GGUFLoader
 
@@ -119,6 +121,9 @@ class InklingModelReference:
         device="cpu",
         rounding="fp32",
         expert_cache_size: int = 64,
+        q8_cache_bytes: int = 4 * 1024**3,
+        preload_core_experts: bool = False,
+        preload_all_experts: bool = False,
     ):
         if rounding not in ("fp32", "bf16"):
             raise ValueError(
@@ -131,17 +136,91 @@ class InklingModelReference:
         self._expert_cache: OrderedDict[
             tuple[int, str, int], torch.Tensor
         ] = OrderedDict()
+        # Resident Q8 expert blocks (scales+quants on device), byte-budgeted.
+        self._q8_cache_bytes = q8_cache_bytes
+        self._q8_cache_current = 0
+        self._q8_block_cache: OrderedDict[
+            tuple[int, int], tuple[torch.Tensor, ...]
+        ] = OrderedDict()
+        self._q8_cache_stats = {"hits": 0, "misses": 0}
         # Full-layer Q8 blocks for the grouped expert GEMM (prefill path):
         # layer -> (gate_up scales/quants, down scales/quants) on device.
         self._q8_layer_cache: OrderedDict[
             int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = OrderedDict()
+        self._q8_layer_capacity = 2
         self.layout = self._read_layout()
         self._device_cache: dict[str, torch.Tensor] = {}
         # Optional per-application trace: list of (slot, attn_out, ffn_out).
         self.record_trace = False
         self.trace: list[tuple[int, torch.Tensor, torch.Tensor]] = []
         self.reset()
+        if preload_all_experts:
+            self.preload_all_expert_blocks()
+        elif preload_core_experts:
+            self.preload_core_expert_blocks()
+
+    def _pin_expert_layers(self, layers, label: str) -> None:
+        """Pin the given layers' full Q8 expert blocks on device.
+
+        Raises RuntimeError if free VRAM is insufficient (estimated
+        from tensor shapes before loading anything).
+        """
+        if self._device.type != "cuda":
+            raise ValueError(f"{label} requires CUDA")
+        self._q8_layer_capacity = max(
+            self._q8_layer_capacity, len(layers)
+        )
+        needed = 0
+        for layer in layers:
+            for name in ("ffn_gate_up_exps", "ffn_down_exps"):
+                record_shape = self._loader.tensor_shape(
+                    f"blk.{layer}.{name}.weight"
+                )
+                elems = 1
+                for dim in record_shape:
+                    elems *= dim
+                # Stored as FP16 scales + int8 quants: 34 bytes/block
+                # (plus one spare block's worth as headroom).
+                needed += (elems // 32) * 34 + elems // 32 * 2 // 2
+        free_bytes, _ = torch.cuda.mem_get_info(self._device)
+        # Already-resident layers don't consume new memory.
+        resident = sum(
+            1 for layer in layers if layer in self._q8_layer_cache
+        )
+        if resident:
+            needed -= needed * resident // max(len(layers), 1)
+        if needed > free_bytes:
+            raise RuntimeError(
+                f"{label} needs ~{needed / 1e9:.1f} GB, "
+                f"only {free_bytes / 1e9:.1f} GB free on {self._device}"
+            )
+        for layer in layers:
+            self._q8_expert_blocks(layer)
+
+    def preload_core_expert_blocks(self) -> None:
+        """Pin all core layers' Q8 expert blocks on device (~13 GB).
+
+        Eliminates per-token expert IO/dequantization during decode:
+        every routed expert in layers 6-17 is already resident.
+        Raises RuntimeError if free VRAM is insufficient.
+        """
+        core_layers = list(
+            range(self.layout.loop_start, self.layout.loop_end)
+        )
+        self._pin_expert_layers(core_layers, "preloading core experts")
+
+    def preload_all_expert_blocks(self) -> None:
+        """Pin every layer's Q8 expert blocks on device (~26 GB).
+
+        Decode then touches no expert IO at all (prelude/coda layers
+        included); remaining per-token cost is launch/sync overhead.
+        Raises RuntimeError if free VRAM is insufficient.
+        """
+        self._pin_expert_layers(
+            list(range(self.layout.layers)),
+            "preloading all experts",
+        )
 
     # -- layout / weights ------------------------------------------------
     def _read_layout(self) -> ModelLayout:
@@ -214,8 +293,64 @@ class InklingModelReference:
             self._device_cache[name] = cached
         return cached
 
+    # Weights cast to BF16 in bf16 rounding mode (tensor-core matmuls);
+    # router, forget/gain controllers, norms and clip scales stay FP32
+    # to match the source's FP32 islands.
+    _BF16_WEIGHT_NAMES = frozenset(
+        {
+            "attn_q",
+            "attn_k",
+            "attn_v",
+            "attn_rel",
+            "attn_gate",
+            "attn_output",
+            "loop_q_ctrl_down",
+            "loop_k_ctrl_down",
+            "loop_v_ctrl_down",
+            "loop_ffn_ctrl_down",
+        }
+    )
+
+    def expert_cache_stats(self) -> dict:
+        """Q8 block-cache counters: hits, misses, hit_rate, entries, bytes."""
+        hits = self._q8_cache_stats["hits"]
+        misses = self._q8_cache_stats["misses"]
+        total = hits + misses
+        return {
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": (hits / total) if total else 0.0,
+            "block_entries": len(self._q8_block_cache),
+            "block_bytes": self._q8_cache_current,
+            "layer_entries": len(self._q8_layer_cache),
+        }
+
     def _layer_weight(self, layer: int, name: str) -> torch.Tensor:
-        return self._weight(f"blk.{layer}.{name}.weight")
+        full_name = f"blk.{layer}.{name}.weight"
+        cached = self._device_cache.get(full_name)
+        if cached is not None:
+            return cached
+        tensor = self._loader.tensor(full_name)
+        if (
+            self._rounding_mode == "bf16"
+            and name in self._BF16_WEIGHT_NAMES
+        ):
+            # BF16 tensor-core path only in bf16 rounding mode.
+            tensor = tensor.to(device=self._device, dtype=torch.bfloat16)
+        else:
+            tensor = tensor.to(device=self._device, dtype=torch.float32)
+        self._device_cache[full_name] = tensor
+        return tensor
+
+    def _proj(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """``x @ weight.T`` with BF16 tensor-core path in bf16 mode.
+
+        Only activates when the weight was BF16-cast (bf16 rounding
+        mode, listed projections); FP32 mode is a plain matmul.
+        """
+        if weight.dtype == torch.bfloat16:
+            return (x.to(torch.bfloat16) @ weight.T).float()
+        return x @ weight.T
 
     def _has(self, layer: int, name: str) -> bool:
         return self._loader.has(f"blk.{layer}.{name}.weight")
@@ -272,12 +407,122 @@ class InklingModelReference:
                 dim=-1,
             )
         )
-        gate = self._round(down @ joined)
+        gate = self._round(self._proj(joined, down))
         return (1.0 - torch.tanh(forget @ gate)) * x + torch.tanh(
             gain @ gate
         ) * message
 
+    def _get_expert_blocks(self, layer: int, expert: int):
+        """Cached on-device Q8 blocks for one expert (both matrices).
+
+        Full-layer resident blocks (preloaded core layers) take
+        precedence: slices are views into the layer tensors.
+        """
+        layer_cached = self._q8_layer_cache.get(layer)
+        if layer_cached is not None:
+            self._q8_layer_cache.move_to_end(layer)
+            self._q8_cache_stats["hits"] += 1
+            gu_s, gu_q, dn_s, dn_q = layer_cached
+            return (
+                gu_s[expert],
+                gu_q[expert],
+                dn_s[expert],
+                dn_q[expert],
+            )
+        key = (layer, expert)
+        cached = self._q8_block_cache.get(key)
+        if cached is not None:
+            self._q8_block_cache.move_to_end(key)
+            self._q8_cache_stats["hits"] += 1
+            return cached
+        self._q8_cache_stats["misses"] += 1
+        gu_scales, gu_quants = self._loader.q8_expert_blocks(
+            f"blk.{layer}.ffn_gate_up_exps.weight", expert
+        )
+        dn_scales, dn_quants = self._loader.q8_expert_blocks(
+            f"blk.{layer}.ffn_down_exps.weight", expert
+        )
+        blocks = tuple(
+            t.to(device=self._device)
+            for t in (gu_scales, gu_quants, dn_scales, dn_quants)
+        )
+        entry_bytes = sum(
+            t.numel() * t.element_size() for t in blocks
+        )
+        self._q8_block_cache[key] = blocks
+        self._q8_cache_current += entry_bytes
+        while self._q8_cache_current > self._q8_cache_bytes and (
+            len(self._q8_block_cache) > 1
+        ):
+            _, evicted = self._q8_block_cache.popitem(last=False)
+            self._q8_cache_current -= sum(
+                t.numel() * t.element_size() for t in evicted
+            )
+        return blocks
+
+    def _moe_cuda_single(self, layer: int, x: torch.Tensor) -> torch.Tensor:
+        """Single-token MoE via resident Q8 blocks + grouped GEMM."""
+        layout = self.layout
+        router = self._layer_weight(layer, "ffn_gate_inp")
+        bias = self._weight(f"blk.{layer}.exp_probs_b.bias")
+        scores = torch.sigmoid(router @ x)
+        chosen = torch.topk(scores + bias, layout.experts_per_token).indices
+        chosen_scores = scores[chosen]
+        weights = chosen_scores / (
+            chosen_scores.sum() + ROUTING_EPSILON
+        ) * layout.route_scale
+
+        layer_cached = self._q8_layer_cache.get(layer)
+        if layer_cached is not None:
+            # Resident full-layer blocks: static GEMM reads the expert
+            # id in-kernel, so no gather copy and no host sync.
+            self._q8_layer_cache.move_to_end(layer)
+            self._q8_cache_stats["hits"] += int(chosen.numel())
+            gu_scales, gu_quants, dn_scales, dn_quants = layer_cached
+            gate_up_ids = chosen.unsqueeze(0)
+            down_ids = chosen.reshape(-1, 1)
+        else:
+            # Compact the chosen experts (sorted unique) and remap ids
+            # to compact positions; the GEMM indexes blocks by id.
+            present = torch.unique(chosen, sorted=True)
+            compact_ids = torch.searchsorted(present, chosen)
+            blocks_by_expert = {
+                int(e): self._get_expert_blocks(layer, int(e))
+                for e in present.tolist()
+            }
+            ordered_blocks = [
+                blocks_by_expert[int(e)] for e in present.tolist()
+            ]
+            gu_scales = torch.stack([b[0] for b in ordered_blocks])
+            gu_quants = torch.stack([b[1] for b in ordered_blocks])
+            dn_scales = torch.stack([b[2] for b in ordered_blocks])
+            dn_quants = torch.stack([b[3] for b in ordered_blocks])
+            gate_up_ids = compact_ids.unsqueeze(0)
+            down_ids = compact_ids.reshape(-1, 1)
+        gate_up = q8_grouped_expert_gemm_static(
+            x.unsqueeze(0), gate_up_ids, gu_scales, gu_quants
+        )[0]
+        gate_up = self._round(gate_up)
+        gate, up = torch.split(gate_up, layout.expert_intermediate, dim=-1)
+        activation = (
+            torch.tanh(gate / layout.gate_softcap) * layout.gate_softcap
+            * torch.sigmoid(gate)
+            * torch.tanh(up / layout.up_softcap) * layout.up_softcap
+        )
+        activation = self._round(activation)
+
+        down_out = q8_grouped_expert_gemm_static(
+            activation,
+            down_ids,
+            dn_scales,
+            dn_quants,
+        ).reshape(-1, layout.hidden)
+        down_out = self._round(down_out)
+        return self._round((weights.unsqueeze(-1) * down_out).sum(dim=0))
+
     def _moe(self, layer: int, x: torch.Tensor) -> torch.Tensor:
+        if x.is_cuda:
+            return self._moe_cuda_single(layer, x)
         layout = self.layout
         router = self._layer_weight(layer, "ffn_gate_inp")
         bias = self._weight(f"blk.{layer}.exp_probs_b.bias")
@@ -325,7 +570,7 @@ class InklingModelReference:
                 max((position + 1) / layout.log_scale_floor, 1.0)
             )
 
-        q = self._round(self._layer_weight(layer, "attn_q") @ q_in).view(
+        q = self._round(self._proj(q_in, self._layer_weight(layer, "attn_q"))).view(
             heads, dim
         )
         q = self._round(
@@ -333,7 +578,7 @@ class InklingModelReference:
         )
         q = self._round(q * tau)
 
-        rel = self._round(self._layer_weight(layer, "attn_rel") @ q_in).view(
+        rel = self._round(self._proj(q_in, self._layer_weight(layer, "attn_rel"))).view(
             heads, layout.relative_length
         )
         rel = self._round(
@@ -345,11 +590,11 @@ class InklingModelReference:
         rel = self._round(rel * tau)
 
         sink = self._round(self._layer_weight(layer, "attn_sink_proj") @ q_in)
-        gate = self._round(self._layer_weight(layer, "attn_gate") @ q_in)
+        gate = self._round(self._proj(q_in, self._layer_weight(layer, "attn_gate")))
 
         convolved = []
         for x_in, kind in ((k_in, "k"), (v_in, "v")):
-            projected = self._round(self._layer_weight(layer, f"attn_{kind}") @ x_in)
+            projected = self._round(self._proj(x_in, self._layer_weight(layer, f"attn_{kind}")))
             dynamic = None
             if not sliding:
                 dynamic = self._round(
@@ -409,7 +654,7 @@ class InklingModelReference:
             context.reshape(heads * dim) * torch.sigmoid(gate)
         )
         attn_projected = self._round(
-            self._layer_weight(layer, "attn_output") @ gated
+            self._proj(gated, self._layer_weight(layer, "attn_output"))
         )
         attn_out = self._short_conv(
             slot,
@@ -462,7 +707,7 @@ class InklingModelReference:
                 dim=-1,
             )
         )
-        gate = self._round(joined @ down.T)
+        gate = self._round(self._proj(joined, down))
         return (1.0 - torch.tanh(gate @ forget.T)) * x + torch.tanh(
             gate @ gain.T
         ) * message
@@ -516,7 +761,7 @@ class InklingModelReference:
             blocks.extend([scales, quants])
         result = tuple(blocks)
         self._q8_layer_cache[layer] = result
-        while len(self._q8_layer_cache) > 2:
+        while len(self._q8_layer_cache) > self._q8_layer_capacity:
             self._q8_layer_cache.popitem(last=False)
         return result
 
@@ -611,7 +856,7 @@ class InklingModelReference:
                 torch.clamp(ratios, min=1.0)
             )
 
-        q = self._round(q_in @ self._layer_weight(layer, "attn_q").T).view(
+        q = self._round(self._proj(q_in, self._layer_weight(layer, "attn_q"))).view(
             count, heads, dim
         )
         q = self._round(
@@ -620,7 +865,7 @@ class InklingModelReference:
         q = self._round(q * tau.view(count, 1, 1))
 
         rel = self._round(
-            q_in @ self._layer_weight(layer, "attn_rel").T
+            self._proj(q_in, self._layer_weight(layer, "attn_rel"))
         ).view(count, heads, layout.relative_length)
         rel = self._round(
             _l2_clip(
@@ -631,12 +876,12 @@ class InklingModelReference:
         rel = self._round(rel * tau.view(count, 1, 1))
 
         sink = self._round(q_in @ self._layer_weight(layer, "attn_sink_proj").T)
-        gate = self._round(q_in @ self._layer_weight(layer, "attn_gate").T)
+        gate = self._round(self._proj(q_in, self._layer_weight(layer, "attn_gate")))
 
         convolved = []
         for x_in, kind in ((k_in, "k"), (v_in, "v")):
             projected = self._round(
-                x_in @ self._layer_weight(layer, f"attn_{kind}").T
+                self._proj(x_in, self._layer_weight(layer, f"attn_{kind}"))
             )
             dynamic = None
             if not sliding:
@@ -682,7 +927,13 @@ class InklingModelReference:
         if q.is_cuda:
             # Fused flash-style kernel (online softmax, sink, rel bias,
             # SWA mask) -- avoids dense [B, H, S] score materialisation.
-            context = decode_attention(
+            # Large chunks use the tiled prefill kernel (tl.dot, KV
+            # tiles shared across query blocks): 1.4-3.0x vs the
+            # per-row decode kernel at T>=128 (bench_prefill_attention).
+            attn_kernel = (
+                prefill_attention if count >= 64 else decode_attention
+            )
+            context = attn_kernel(
                 q,
                 attend_keys,
                 attend_values,
@@ -737,7 +988,7 @@ class InklingModelReference:
             context.reshape(count, heads * dim) * torch.sigmoid(gate)
         )
         attn_projected = self._round(
-            gated @ self._layer_weight(layer, "attn_output").T
+            self._proj(gated, self._layer_weight(layer, "attn_output"))
         )
         attn_out = self._short_conv_batched(
             slot,
@@ -1025,16 +1276,10 @@ class InklingModelReference:
                 final, self._weight("output_norm.weight"), layout.norm_eps
             )
         )
-        logits = torch.empty(
-            layout.vocabulary, device=self._device, dtype=torch.float32
-        )
-        chunk = 16384
-        for start in range(0, layout.vocabulary, chunk):
-            stop = min(start + chunk, layout.vocabulary)
-            rows = self._loader.tensor_outer_slice(
-                "output.weight", start, stop
-            ).to(device=self._device, dtype=torch.float32)
-            logits[start:stop] = self._round(rows @ normed)
+        # Output head cached on device after first use (was re-sliced
+        # from the file in chunks every token: ~1.8 GB/token of HtoD).
+        weight = self._weight("output.weight")[: layout.vocabulary]
+        logits = self._round(weight @ normed)
         return torch.tanh(logits / layout.logit_softcap) * layout.logit_softcap
 
     def embedding_row_normed(self, token_id: int) -> torch.Tensor:
@@ -1117,7 +1362,9 @@ class ExecutorPortAdapter:
 
     def __init__(self, model: InklingModelReference):
         self._model = model
-        self._position = 0
+        # Sync with the port's counter so attaching after a prefill
+        # (position > 0) uses correct absolute positions.
+        self._position = model._position
 
     def attention_fn(self, visit, inputs):
         if inputs.input_qkv is None:

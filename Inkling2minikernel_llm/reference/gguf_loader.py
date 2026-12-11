@@ -94,8 +94,16 @@ class GGUFLoader:
         self._records: dict[str, _TensorRecord] = {}
         self._data_start = 0
         self._cache: dict[str, torch.Tensor] = {}
+        self._memmap = None
         self.metadata: dict[str, object] = {}
         self._parse_header()
+
+    def _get_memmap(self):
+        if self._memmap is None:
+            self._memmap = np.memmap(
+                self._path, dtype=np.uint8, mode="r"
+            )
+        return self._memmap
 
     def _parse_header(self) -> None:
         with self._path.open("rb") as handle:
@@ -256,6 +264,54 @@ class GGUFLoader:
         )
         quants = torch.from_numpy(
             np.ascontiguousarray(blocked[:, :, 2:]).view(np.int8)
+        )
+        return scales, quants
+
+    def q8_expert_blocks(
+        self, name: str, expert: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Raw Q8 blocks for one expert of a 3-D Q8_0 tensor, via memmap.
+
+        Returns ``(scales [out, blocks] FP16, quants [out, blocks, 32]
+        int8)`` as CPU tensors sharing the memory-mapped file (no
+        read/dequantize copy until the caller moves them to device).
+        """
+        record = self._record(name)
+        if record.type_id != 8:
+            raise ValueError(f"tensor {name!r} is not Q8_0")
+        shape = record.shape
+        if len(shape) != 3:
+            raise ValueError(
+                f"q8_expert_blocks requires a 3-D tensor, got {shape}"
+            )
+        if not (0 <= expert < shape[0]):
+            raise ValueError(
+                f"expert {expert} out of range for {name!r} "
+                f"with {shape[0]} experts"
+            )
+        per_expert_elems = shape[1] * shape[2]
+        if per_expert_elems % 32 != 0:
+            raise ValueError("expert element count must be divisible by 32")
+        blocks_per_outer = shape[2] // 32
+        byte_start = (
+            self._data_start
+            + record.offset
+            + expert * blocks_per_outer * shape[1] * 34
+        )
+        byte_count = shape[1] * blocks_per_outer * 34
+        raw = self._get_memmap()[byte_start : byte_start + byte_count]
+        blocked = np.asarray(raw).reshape(shape[1], blocks_per_outer, 34)
+        scales = torch.from_numpy(
+            np.ascontiguousarray(blocked[:, :, :2])
+            .view(np.float16)
+            .reshape(shape[1], blocks_per_outer)
+            .copy()
+        )
+        quants = torch.from_numpy(
+            np.ascontiguousarray(blocked[:, :, 2:])
+            .view(np.int8)
+            .reshape(shape[1], blocks_per_outer, 32)
+            .copy()
         )
         return scales, quants
 

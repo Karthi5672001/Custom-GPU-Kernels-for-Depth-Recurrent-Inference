@@ -28,9 +28,10 @@ from kernels.loop_qkv_projection import (
     loop_qkv_projection,
     loop_qkv_projection_reference,
 )
+from kernels.cross_gate_down_fusion import fused_cross_gate_mixed
 from kernels.message_gate import grouped_three_gate_qkv, message_gate
 from kernels.qkv_fused_postprocess import fused_qkv_projection_postprocess
-from kernels.qkv_stream_inverse_rms import qkv_stream_inverse_rms
+from kernels.qkv_stream_inverse_rms import qkv_stream_norm_apply
 from loop.contract import (
     CONTRACT,
     CORE_END,
@@ -483,14 +484,29 @@ def build_attention_inputs(
             gain_stack = torch.stack(
                 [params.gate_weights[s.name][2] for s in _QKV_STREAMS]
             ).contiguous()
-            mixed_qkv = grouped_three_gate_qkv(
-                stream_inputs[0],
-                messages[:, :3].contiguous(),
-                down_stack,
-                forget_stack,
-                gain_stack,
-                epsilon=params.epsilon,
-            )
+            if stream_inputs[0].shape[0] <= 128:
+                # Fused cross+gate kernel (one launch; messages still
+                # computed above for AttentionInputs/MoE stream):
+                # 1.73x vs grouped gate stage @T=1, even @T=128.
+                mixed_qkv = fused_cross_gate_mixed(
+                    stream_inputs[0],
+                    previous.b2,
+                    previous.b3,
+                    params.cross_pass_queries,
+                    down_stack,
+                    forget_stack,
+                    gain_stack,
+                    epsilon=params.epsilon,
+                )
+            else:
+                mixed_qkv = grouped_three_gate_qkv(
+                    stream_inputs[0],
+                    messages[:, :3].contiguous(),
+                    down_stack,
+                    forget_stack,
+                    gain_stack,
+                    epsilon=params.epsilon,
+                )
         else:
             mixed_streams = []
             gate_debug = {} if return_debug else None
@@ -525,8 +541,10 @@ def build_attention_inputs(
             )
 
     if flags.use_custom_loop_qkv and mixed_qkv.is_cuda:
-        inverse_rms = qkv_stream_inverse_rms(
-            mixed_qkv, epsilon=params.epsilon
+        # Fused single launch: inverse RMS + weighted norm-apply
+        # (replaces the inverse-RMS kernel plus ~9 torch ops).
+        inverse_rms, input_qkv = qkv_stream_norm_apply(
+            mixed_qkv, norm_weights, epsilon=params.epsilon
         )
     else:
         inverse_rms = torch.stack(
@@ -538,18 +556,17 @@ def build_attention_inputs(
             ],
             dim=1,
         )
-
-    input_qkv = torch.stack(
-        [
-            (
-                mixed_qkv[:, s].float()
-                * inverse_rms[:, s][:, None]
-                * norm_weights[s].float()[None, :]
-            ).to(mixed_qkv.dtype)
-            for s in range(3)
-        ],
-        dim=1,
-    )
+        input_qkv = torch.stack(
+            [
+                (
+                    mixed_qkv[:, s].float()
+                    * inverse_rms[:, s][:, None]
+                    * norm_weights[s].float()[None, :]
+                ).to(mixed_qkv.dtype)
+                for s in range(3)
+            ],
+            dim=1,
+        )
 
     weight_q, weight_k, weight_v = params.qkv_weights
     qkv_args = (
@@ -566,16 +583,15 @@ def build_attention_inputs(
         weight_k,
         weight_v,
     )
-    # Measured dispatch: the fused projection+postprocess kernel wins
-    # at decode sizes (11x at T=1 vs GEMM+plain postprocess eager) but
-    # its execution time loses to GEMM+baseline-postprocess under CUDA
-    # Graphs at T=128 (19.3 vs 7.1 ms full-schedule replay), so it is
-    # restricted to T<=16.  In fused mode packed_qkv holds the
-    # *post-processed* concatenation.
+    # Measured dispatch: the blocked-GEMM fused projection+postprocess
+    # kernel (v2) beats GEMM+baseline postprocess at every measured T
+    # (3.3x @T=1, 4.4x @T=16, 3.3x @T=128, 1.6x @T=512 eager), so it is
+    # unconditional in kernel mode.  (The earlier per-head v1 kernel
+    # lost at T>=128 and was threshold-restricted; v2 replaces it.)
+    # In fused mode packed_qkv holds the *post-processed* concatenation.
     use_fused_qkv = (
         flags.use_custom_loop_qkv
         and mixed_qkv.is_cuda
-        and mixed_qkv.shape[0] <= 16
         and not return_debug
     )
     if use_fused_qkv:
@@ -606,6 +622,16 @@ def build_attention_inputs(
         else:
             packed_qkv = loop_qkv_projection_reference(*qkv_args)
         q, k, v = _postprocess(packed_qkv, params, flags)
+        # Match fused-mode semantics: packed_qkv is the post-processed
+        # concatenation (raw projection was only an intermediate here).
+        packed_qkv = torch.cat(
+            [
+                q.reshape(mixed_qkv.shape[0], -1),
+                k.reshape(mixed_qkv.shape[0], -1),
+                v.reshape(mixed_qkv.shape[0], -1),
+            ],
+            dim=1,
+        )
 
     return AttentionInputs(
         visit=visit,
@@ -687,14 +713,26 @@ def build_moe_inputs(
     else:
         mixed_moe = current_mix
 
-    moe_input = (
-        mixed_moe.float()
-        * torch.rsqrt(
-            torch.mean(mixed_moe.float() ** 2, dim=-1, keepdim=True)
-            + params.epsilon
+    if (
+        flags.use_custom_loop_qkv
+        and mixed_moe.is_cuda
+        and not return_debug
+    ):
+        _, normed_moe = qkv_stream_norm_apply(
+            mixed_moe.unsqueeze(1),
+            [params.post_attention_norm_weight],
+            epsilon=params.epsilon,
         )
-        * params.post_attention_norm_weight.float()
-    ).to(mixed_moe.dtype)
+        moe_input = normed_moe[:, 0]
+    else:
+        moe_input = (
+            mixed_moe.float()
+            * torch.rsqrt(
+                torch.mean(mixed_moe.float() ** 2, dim=-1, keepdim=True)
+                + params.epsilon
+            )
+            * params.post_attention_norm_weight.float()
+        ).to(mixed_moe.dtype)
 
     return MoeInputs(
         visit=visit,

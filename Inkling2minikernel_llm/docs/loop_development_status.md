@@ -435,9 +435,14 @@ With the Q8_0 GGUF present and authoritative sources fetched
 * **Grouped Q8 expert GEMM** (`kernels/q8_grouped_gemm.py`, split-K
   GEMV lineage): beats `torch._grouped_mm` on resident BF16 weights
   incl. host sort overhead — 2.01x @T=1, 1.64x @T=8, 1.61x @T=128.
-* **Fused QKV+postprocess** (`kernels/qkv_fused_postprocess.py`):
-  11.4x vs unfused (GEMM + plain postprocess) @T=1, 1.58x @T=128,
-  0.50x @T=512 — decode-oriented, crossover documented.
+* **Fused QKV+postprocess** (`kernels/qkv_fused_postprocess.py`): v1
+  per-head GEMV won @T=1 (11.4x vs plain unfused) but lost @T=512
+  (0.50x). v2 rewrites it as a blocked GEMM with BN=128 aligned to one
+  head (weight-tile reuse across 32 tokens, clip/RMS epilogue
+  in-register): beats GEMM+baseline postprocess at **every** measured
+  T — 3.3x @T=1, 4.4x @T=16, 3.3x @T=128, 1.6x @T=512. Executor
+  dispatch is now unconditional in kernel mode; graphed full
+  schedule: 3.7 ms @T=1, 6.4 ms @T=128, 15.2 ms @T=512.
 * **Decode attention** (`kernels/decode_attention.py`, online softmax
   with sink + relative bias + SWA mask): 9-22x vs eager torch math.
 * **Persistent visit kernel: deferred by measurement.** Graphed
@@ -447,6 +452,158 @@ With the Q8_0 GGUF present and authoritative sources fetched
   plus small intermediate traffic at T=1 — not justified against the
   implementation risk now that graphs exist. Revisit only if a
   profile shows gaps dominating.
+* Per-token expert IO killed on the decode path: Q8 expert blocks are
+  memmap-sliced and cached on-device (byte-budgeted LRU, 4 GiB default
+  ≈ 507 experts) and fed to the grouped GEMM; port decode went
+  7.7 s/token (per-token disk slice loads) -> 3.8 s (FP32 slice cache)
+  -> **1.9 s/token** (Q8 block cache). Remaining decode cost is cache
+  misses (new experts per token) + torch-op overhead in the port.
+* CUTLASS probe (Temp, not in tree): legacy `cutlass::gemm::device::Gemm`
+  BF16 kernel builds/runs correctly on sm_120 via torch extension
+  (MSVC + ninja + /Zc:preprocessor) but the default tile is 4-10x
+  slower than torch GEMM — competitive CUTLASS needs SM90/Blackwell
+  warp-specialized kernels (examples/48_hopper_gemm class), scoped as
+  future work. Clean loop-QKV Nsight profile obtained via a
+  fixed-config direct launch (bypassing autotune): 35.9 us @T=128,
+  60 regs/thread, DRAM 23.3%, tensor-pipe 25.2% of peak.
+* Port decode profiled (torch.profiler, core experts preloaded):
+  wall 1.86 s/token vs CUDA self-time 289 ms/token -- launch/sync/
+  copy-bound, not compute-bound (grouped GEMM 3.6 ms, mm 10 ms per
+  2 tokens). Pageable HtoD memcpy was 39% of CUDA time (expert cache
+  misses; hit-rate 82%); ~16k kernel launches/token and ~700 stream
+  syncs/token (`.tolist()` in the MoE path).
+* All-experts residency: `preload_all_experts` pins all 24 layers'
+  Q8 blocks (~26 GB; 29.3 GB allocated including cached weights and
+  the output head). Decode 1.86 -> 1.20 s/token, expert hit-rate
+  100% (384 hits/token, 0 misses). The output head is now also
+  cached on device (previously re-sliced from the file every token,
+  ~1.8 GB/token of HtoD): decode -> **0.224 s/token** eager.
+* BF16 weight paths in the port: in bf16 rounding mode the
+  attn_q/k/v/rel/gate/output projections and loop ctrl_down weights
+  are BF16-cast and routed through `_proj` (tensor-core matmuls);
+  router, forget/gain, norms and clip scales stay FP32. Added
+  `expert_cache_stats()` hit/miss instrumentation. Single-token
+  MoE with resident layers now gathers blocks by GPU indexing
+  (no host syncs).
+* CUDA-graph capture of port `decode_token` attempted and blocked
+  (probed): (1) embedding lookup is a pageable CPU->GPU copy
+  (capture requires pinned memory); (2) the grouped-GEMM wrapper
+  is data-dependent at launch (`unique_consecutive` shapes,
+  `counts.max().item()`, data-derived grid, `.item()` range
+  validation); (3) Python-int position is baked into tau/distance
+  computations; (4) KV cache and conv-history grow via `torch.cat`
+  (changing shapes). A static-shape decode variant (preallocated
+  KV buffers, position tensor, fixed-grid grouped kernel) is the
+  prerequisite; scoped as future work. The port remains the
+  FP32-exact oracle; the graphed executor path is the performance
+  path.
+* Static-shape Q8 grouped GEMM for decode
+  (`kernels/q8_grouped_gemm_static.py`): fixed grid from shapes only,
+  expert id loaded in-kernel, FP32 FMA accumulation, no host syncs
+  (CUDA-graph capturable; verified by capture/replay test). At decode
+  shapes it beats the sorting grouped wrapper **12.4x** (gate_up
+  21 vs 263 us) / 11.6x (down) because wrapper sort/unique/.item()
+  overhead dominates at T=1; at T=128 the grouped kernel rightly
+  wins (static 0.53x). Port single-token MoE now uses it (resident
+  path skips gather copies too): decode 0.224 -> 0.202 s/token.
+  Benchmark: results/q8-grouped-static/bench.csv.
+* CUTLASS on sm_120 re-probed (benchmarks/bench_cutlass_gemm.py,
+  results/cutlass-gemm/bench.csv): CUTLASS 3.x SM120
+  warp-specialized collectives only support F8F6F4 MMA -- plain BF16
+  instantiation static-asserts ("SM120 TmaWarpSpecialized builder
+  currently only supports F8F6F4 MMA"); the FP8 collective compiles
+  but kernels fault with misaligned shared-memory accesses
+  (compute-sanitizer) in the configurations tried (128x128x128,
+  FP32/BF16 epilogues), and FP8 is outside the BF16 scope anyway.
+  Legacy device-GEMM BF16 is correct (err <=7e-6) but 0.10-0.25x
+  torch at QKV shapes (~0.18 ms fixed host overhead). Conclusion:
+  stay with Triton + cuBLAS on this GPU; revisit when SM120 BF16
+  builders land upstream. Grouped expert GEMM via CUTLASS not
+  pursued (no BF16 path; our Q8 Triton grouped kernel already
+  beats torch grouped_mm 1.6-2.0x measured earlier).
+* Tiled flash-style prefill attention (`kernels/prefill_attention.py`):
+  program per (16-query block, head), KV streamed in blocks, tl.dot
+  scores/accumulation, rel-bias gather over distance chunks, sink-seeded
+  online softmax, causal+SWA masks, bf16 rounding points matching the
+  port. Beats decode_attention 1.07-1.38x @T=128, ~2x @T=512, 2.8-3.0x
+  @T=2048 (results/prefill-attention/bench.csv); port uses it for
+  chunks >=64 (real-checkpoint prefill==decode-loop and chunking
+  invariance tests pass). No window start-block skip (positions are
+  absolute, loop indices are array-local).
+* Packed-QKV semantics bugfix: unfused branch of build_attention_inputs
+  left packed_qkv as the RAW projection while fused mode stores the
+  post-processed concatenation (benchmark_loop_executor's
+  kernel-vs-reference assert compared raw vs postprocessed -> V-segment
+  mismatches; suite tests compare q/k/v and stayed green). Unfused
+  branch now also stores the post-processed concat.
+* Per-visit launch fusion (persistent-visit, staged form): inverse-RMS
+  + weighted norm-apply fused into one kernel
+  (`qkv_stream_norm_apply`, also serves MoE single-stream norm),
+  replacing the inverse-RMS kernel + ~9 torch ops in
+  build_attention_inputs and 3 ops in build_moe_inputs. Full-schedule
+  kernel launches 2037 -> 933 @T=1; eager 28.5 -> 23.3 ms; graphed
+  replay 3.79 -> 2.87 ms @T=1 (6.51 -> 5.25 ms @T=128). A monolithic
+  one-launch-per-visit kernel (incl. the QKV GEMM phase, needing
+  grid-wide sync between unlike tilings) was not pursued: remaining
+  graph-replay time is dominated by kernel execution (cross+down
+  latency, grouped GEMM), not gaps. See Nsight table below.
+* Nsight fixed-config profiles (results/nsight-profiles/profiles.csv):
+  _q8_grouped_kernel gate_up @T=128: 1.34 ms, DRAM 33%, tensor pipe
+  16%, 66 regs (dequant/load-bound); @T=1 the kernel itself is 78 us
+  vs 263 us wrapper total (~185 us host sort/unique/sync overhead --
+  the static kernel removes it). _fused_cross_gate_down_kernel:
+  66-67 us at BOTH T=1 and T=128 (single program per token; pure
+  latency, tensor pipe 0%) -- at decode ~1.6 ms/token of the 2.87 ms
+  graph replay; splitting its phases/streams across programs is the
+  next kernel-level target. Loop-QKV stream projection fixed-config:
+  35.9 us @T=128, 60 regs, DRAM 23%, tensor 25%.
+* Cross+down split kernel (`fused_cross_gate_down_split`): grid
+  (T, 3*rank_blocks); Passes A/B recomputed per program, Pass C
+  parallelised over streams x rank slices. Nsight @T=1: 24.1 us vs
+  66.1 us unsplit (44 vs 88 regs); event-loop bench (results/
+  cross-gate-down-split/bench.csv): 1.44x @T=1 (rb1), 1.14x @T=128
+  (rb2), neutral at T>=512. Dispatch guidance: rb1 @T=1, rb2
+  1<T<=256, unsplit above. Not yet wired into the executor (which
+  uses separate cross+gate stages; adoption is a follow-up).
+* Assembled executor decode measured (real params + ExecutorPortAdapter
+  + preload_all port, BF16 kernel flags): eager full schedule
+  ~150 ms/token (vs 202 ms monolithic port), logits match monolithic
+  (argmax 68014, maxdiff 0.18). FullScheduleGraph capture with the
+  adapter fails at the port attention core's
+  `torch.tensor([position], device=...)` CPU->GPU copy (pinned memory
+  required); behind it sit KV-cache cat-growth shapes and Python-int
+  position baking. A static-KV adapter (preallocated buffers, position
+  tensor) is the prerequisite for graphed assembled decode -- scoped
+  as the next increment; estimated assembled-graph time once built is
+  ~10-20 ms/token (unmeasured).
+* Graphed assembled decode (`reference/static_decode_adapter.py`):
+  StaticDecodeAdapter mirrors ExecutorPortAdapter with preallocated KV
+  ([48, kv, max_len, dim] fp32, index_copy_ at a position tensor),
+  in-place conv-history buffers, and the decode_attention kernel;
+  GraphedAssembledDecoder captures the full 48-visit executor schedule
+  in one CUDA Graph (embedding slice + final logits stay eager).
+  Measured (results/graphed-decode/bench.csv): **25.2 ms/token @
+  max_len=256 (39.8 tok/s), 29.9 ms @2048** after fused-gate adoption
+  (below); 31.7/37.1 ms before it -- vs eager assembled ~150 ms,
+  monolithic port ~202 ms, llama.cpp CPU 111 ms/token.
+  Greedy sequences match the monolithic BF16 port; logits diverge at
+  bf16-rounding level (kernel exp-rounding vs port probs-rounding,
+  maxdiff ~1.0 after several steps, argmax stable). State transfer
+  from a prefilled port (load_state_from_port) remaps execution-order
+  port slots to logical visit indices (they differ from position 18
+  onward: coda owns logical 18-23 but executes last). Length-bucketed
+  graphs (shorter SEQ_LEN scans) are the next optimization for long
+  contexts. Also fixed ExecutorPortAdapter._position init (was
+  hardcoded 0; now syncs from the port, fixing attach-after-prefill).
+* Fused cross+gate mixed kernel adopted in the executor gated path
+  (`fused_cross_gate_mixed`, Pass D added to the split kernel:
+  forget/gain apply + mixture recompute in one launch, no messages
+  round-trip). Gate stage vs grouped_three_gate_qkv: **1.73x @T=1**
+  (32.7 vs 56.6 us), even @T=128, 1.20x @T=512 (results/
+  fused-gate-mixed/bench.csv); totals incl. cross-read 2.41x @T=1.
+  Executor uses it for shared-mix gated visits at T<=128 (grouped
+  above); cross_pass_read still runs for AttentionInputs.messages /
+  MoE stream. Graphed decode improved 31.7 -> 25.2 ms/token.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
@@ -465,10 +622,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **431 passed, 9 skipped** (real-file smoke/wiring/
+Result (GPU venv): **501 passed, 15 skipped** (real-file smoke/wiring/
 prefill/residency tests skip unless `INKLING_GGUF_PATH` is set; all
 pass against the downloaded Q8_0 file). Under the CPU-only system
-Python the same run gives 216 passed / 224 skipped (CUDA kernel tests
+Python the same run gives 220 passed / 296 skipped (CUDA kernel tests
 skip).
 
 The tests also pass when launched from the repository root with:
