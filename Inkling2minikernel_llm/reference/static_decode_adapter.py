@@ -309,8 +309,10 @@ class GraphedAssembledDecoder:
     """One CUDA Graph of the full executor schedule with real compute.
 
     ``decode_token`` replays the graph for one token (position set from
-    the adapter counter, embedding copied into the static ``v0``) and
-    computes softcapped logits eagerly from the replayed bank state.
+    the adapter counter, embedding copied into the static ``v0``).  With
+    ``include_logits`` (default) the final mix + softcapped logits are
+    computed inside the captured graph into a static buffer; otherwise
+    they are computed eagerly from the replayed bank state.
     """
 
     def __init__(
@@ -321,14 +323,25 @@ class GraphedAssembledDecoder:
         v0: torch.Tensor,
         load_state_from: InklingModelReference | None = None,
         buckets: tuple[int, ...] = (4096,),
+        include_logits: bool = True,
     ):
-        from loop.graph_capture import FullScheduleGraph
-
         self._adapter = adapter
         self._port = port
+        self._executor = executor
+        self._include_logits = include_logits
         max_len = adapter._max_len
         chosen = sorted({b for b in buckets if 0 < b <= max_len} | {max_len})
         self._buckets = tuple(chosen)
+        self._v0_static = v0.detach().clone()
+        self._logits_buf = (
+            torch.empty(
+                port.layout.vocabulary,
+                device=port._device,
+                dtype=torch.float32,
+            )
+            if include_logits
+            else None
+        )
         # Build one graph per length bucket (all share the adapter's KV
         # storage; smaller buckets capture shorter decode_attention
         # scans).  Capture warmups pollute adapter buffers/counters;
@@ -336,16 +349,54 @@ class GraphedAssembledDecoder:
         # Keep each graph's captured ffn_out tensor reference: Python
         # moe_fn does not re-run on replay, so these pool tensors are
         # the per-graph replay outputs.
-        self._graphs: dict[int, tuple[FullScheduleGraph, torch.Tensor]] = {}
+        self._graphs: dict[int, tuple] = {}
         for bucket in chosen:
-            adapter.seq_len = bucket
-            graph = FullScheduleGraph(executor, v0.detach().clone())
-            self._graphs[bucket] = (graph, adapter.last_ffn_out)
+            self._graphs[bucket] = self._capture_bucket(bucket)
         adapter.seq_len = max_len
         adapter.reset_sequence()
         if load_state_from is not None:
             adapter.load_state_from_port(load_state_from)
         self._next_position = adapter.position
+
+    def _capture_bucket(self, bucket: int):
+        adapter = self._adapter
+        port = self._port
+        adapter.seq_len = bucket
+        for _ in range(2):
+            self._executor.run_full_schedule(
+                self._v0_static,
+                use_static_bank=True,
+                retain_records=False,
+            )
+        torch.cuda.synchronize()
+        if self._include_logits:
+            # Pre-cache logits weights on device (first-use CPU->GPU
+            # copies are illegal during capture).
+            port._weight("output_res_query.weight")
+            port._weight("output_norm.weight")
+            port._weight("output.weight")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            records, bank = self._executor.run_full_schedule(
+                self._v0_static, use_static_bank=True, retain_records=True
+            )
+            if self._include_logits:
+                final_hidden = (
+                    records[-1].moe.current_sources[0, -1].float()
+                    + adapter.last_ffn_out
+                )
+                stack = [
+                    bank.v0[0],
+                    *[b[0] for b in bank.completed_blocks[:3]],
+                ]
+                final_mix = _block_mix(
+                    stack,
+                    final_hidden,
+                    port._weight("output_res_query.weight").reshape(1, -1),
+                    port.layout.norm_eps,
+                )[0]
+                self._logits_buf.copy_(port._logits_from_final(final_mix))
+        return graph, adapter.last_ffn_out, records, bank
 
     def _bucket_for(self, position: int) -> int:
         for bucket in self._buckets:
@@ -359,15 +410,18 @@ class GraphedAssembledDecoder:
         port = self._port
         bucket = self._bucket_for(self._next_position)
         self._adapter.set_position(self._next_position)
-        graph, ffn_ref = self._graphs[bucket]
+        graph, ffn_ref, records, bank = self._graphs[bucket]
         self._adapter.last_ffn_out = ffn_ref
         v0 = (
             port.embedding_row_normed(token_id)
             .unsqueeze(0)
             .to(dtype=torch.bfloat16)
         )
-        records, bank = graph.replay(v0)
+        self._v0_static.copy_(v0)
+        graph.replay()
         self._next_position += 1
+        if self._include_logits:
+            return self._logits_buf.clone()
         final_hidden = (
             records[-1].moe.current_sources[0, -1].float()
             + self._adapter.last_ffn_out
