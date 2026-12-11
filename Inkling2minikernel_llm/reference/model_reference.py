@@ -33,6 +33,7 @@ import torch
 
 from kernels.decode_attention import decode_attention
 from kernels.q8_grouped_gemm import q8_grouped_expert_gemm
+from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from loop.contract import CONTRACT
 from reference.gguf_loader import GGUFLoader
 
@@ -472,22 +473,16 @@ class InklingModelReference:
 
         layer_cached = self._q8_layer_cache.get(layer)
         if layer_cached is not None:
-            # Resident full-layer blocks: gather on GPU by chosen ids
-            # (no host sync; graph-capturable). Blocks are in chosen
-            # order, so grouped ids are simply 0..experts_per_token-1.
+            # Resident full-layer blocks: static GEMM reads the expert
+            # id in-kernel, so no gather copy and no host sync.
             self._q8_layer_cache.move_to_end(layer)
             self._q8_cache_stats["hits"] += int(chosen.numel())
-            gu_s, gu_q, dn_s, dn_q = layer_cached
-            positions = torch.arange(
-                chosen.numel(), device=chosen.device
-            )
-            gu_scales, gu_quants = gu_s[chosen], gu_q[chosen]
-            dn_scales, dn_quants = dn_s[chosen], dn_q[chosen]
-            gate_up_ids = positions.unsqueeze(0)
-            down_ids = positions.reshape(-1, 1)
+            gu_scales, gu_quants, dn_scales, dn_quants = layer_cached
+            gate_up_ids = chosen.unsqueeze(0)
+            down_ids = chosen.reshape(-1, 1)
         else:
             # Compact the chosen experts (sorted unique) and remap ids
-            # to compact positions; the grouped kernel indexes by id.
+            # to compact positions; the GEMM indexes blocks by id.
             present = torch.unique(chosen, sorted=True)
             compact_ids = torch.searchsorted(present, chosen)
             blocks_by_expert = {
@@ -503,7 +498,7 @@ class InklingModelReference:
             dn_quants = torch.stack([b[3] for b in ordered_blocks])
             gate_up_ids = compact_ids.unsqueeze(0)
             down_ids = compact_ids.reshape(-1, 1)
-        gate_up = q8_grouped_expert_gemm(
+        gate_up = q8_grouped_expert_gemm_static(
             x.unsqueeze(0), gate_up_ids, gu_scales, gu_quants
         )[0]
         gate_up = self._round(gate_up)
@@ -515,7 +510,7 @@ class InklingModelReference:
         )
         activation = self._round(activation)
 
-        down_out = q8_grouped_expert_gemm(
+        down_out = q8_grouped_expert_gemm_static(
             activation,
             down_ids,
             dn_scales,
