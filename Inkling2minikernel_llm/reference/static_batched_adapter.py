@@ -1,0 +1,364 @@
+"""Static-buffer batched (prefill) adapter + graphed prefill driver.
+
+``StaticBatchedAdapter`` extends ``StaticDecodeAdapter`` with a
+batched (chunk) attention/MoE path using the same preallocated KV /
+conv buffers: chunk KV writes via ``index_copy_`` at a host-filled
+position buffer, ``prefill_attention`` kernels, and the capturable
+grouped Q8 GEMM for expert projections.  ``GraphedBatchedPrefill``
+captures one executor schedule graph per chunk size and replays
+chunks over a token sequence.  The monolithic port remains the
+oracle; this path is validated against ``port.prefill``.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from kernels.decode_attention import decode_attention
+from kernels.prefill_attention import prefill_attention
+from kernels.q8_grouped_gemm import q8_grouped_expert_gemm_capturable
+from reference.model_reference import (
+    ROUTING_EPSILON,
+    InklingModelReference,
+    _l2_clip,
+    _unweighted_norm,
+)
+from reference.static_decode_adapter import StaticDecodeAdapter, _CONV_KINDS
+
+
+class StaticBatchedAdapter(StaticDecodeAdapter):
+    """Single-token path inherited; batched path added here."""
+
+    def __init__(
+        self,
+        port: InklingModelReference,
+        max_len: int = 2048,
+        max_chunk: int = 512,
+    ):
+        super().__init__(port, max_len=max_len)
+        if max_chunk <= 0:
+            raise ValueError("max_chunk must be positive")
+        self._max_chunk = max_chunk
+        self._pos_chunk_buf = torch.zeros(
+            max_chunk, device=port._device, dtype=torch.int64
+        )
+
+    def set_chunk_position(self, start: int, count: int) -> None:
+        """Host-side: fill chunk positions [start, start+count)."""
+        if count > self._max_chunk:
+            raise ValueError(
+                f"chunk count {count} exceeds max_chunk {self._max_chunk}"
+            )
+        positions = torch.arange(
+            start, start + count, device=self._port._device
+        )
+        self._pos_chunk_buf[:count].copy_(positions)
+        self._position_counter = start + count
+        self._pos_buf.fill_(start + count)
+
+    # -- batched short convolution (mirrors port._short_conv_batched) --
+    def _short_conv_batched_static(self, slot, name, x, taps, dynamic=None):
+        port = self._port
+        width = taps.shape[-1]
+        count, channels = x.shape
+        hist = self._conv_buf[slot, _CONV_KINDS[name], :, :channels]
+        window = torch.cat((hist, x), dim=0)
+        out = torch.zeros_like(x)
+        for lag in range(width):
+            rows = window[width - 1 - lag : width - 1 - lag + count]
+            if dynamic is not None:
+                group = channels // dynamic.shape[1]
+                tap = taps[:, width - 1 - lag].unsqueeze(0) + dynamic[
+                    :, :, lag
+                ].repeat_interleave(group, dim=1)
+                out = out + tap * rows
+            else:
+                out = out + taps[:, width - 1 - lag] * rows
+        terms = 2 * width + 1 if dynamic is not None else width + 1
+        hist.copy_(window[-3:])
+        return port._round((out + x) / math.sqrt(terms))
+
+    # -- batched attention (mirrors port._attention_core_batched) -------
+    def _attention_batched_static(self, slot, layer, inputs, count, exec_q=None):
+        port = self._port
+        layout = self._layout
+        eps = layout.norm_eps
+        sliding = layout.sliding[layer]
+        heads, kv_heads, dim = (
+            layout.heads,
+            layout.kv_heads,
+            layout.head_dim,
+        )
+        q_in, k_in, v_in = inputs
+        positions_row = self._pos_chunk_buf[:count]
+
+        if sliding:
+            tau = torch.ones(count, device=q_in.device)
+        else:
+            ratios = (positions_row.float() + 1) / layout.log_scale_floor
+            tau = 1.0 + layout.log_scale_alpha * torch.log(
+                torch.clamp(ratios, min=1.0)
+            )
+
+        if exec_q is not None:
+            q = port._round(
+                _l2_clip(
+                    exec_q.float() * port._layer_weight(layer, "attn_q_clip"),
+                    layout.qk_clip,
+                )
+            )
+        else:
+            q = port._round(port._proj(q_in, port._layer_weight(layer, "attn_q"))).view(
+                count, heads, dim
+            )
+            q = port._round(
+                _l2_clip(q * port._layer_weight(layer, "attn_q_clip"), layout.qk_clip)
+            )
+        q = port._round(q * tau.view(count, 1, 1))
+
+        rel = port._round(
+            port._proj(q_in, port._layer_weight(layer, "attn_rel"))
+        ).view(count, heads, layout.relative_length)
+        rel = port._round(
+            _l2_clip(
+                rel * port._layer_weight(layer, "attn_rel_clip"),
+                layout.relative_clip,
+            )
+        )
+        rel = port._round(rel * tau.view(count, 1, 1))
+
+        sink = port._round(q_in @ port._layer_weight(layer, "attn_sink_proj").T)
+        gate = port._round(port._proj(q_in, port._layer_weight(layer, "attn_gate")))
+
+        convolved = []
+        for x_in, kind in ((k_in, "k"), (v_in, "v")):
+            projected = port._round(
+                port._proj(x_in, port._layer_weight(layer, f"attn_{kind}"))
+            )
+            dynamic = None
+            if not sliding:
+                dynamic = port._round(
+                    x_in
+                    @ port._layer_weight(layer, f"attn_{kind}_conv_proj").T
+                ).view(count, kv_heads, layout.conv_taps)
+            conv_out = self._short_conv_batched_static(
+                slot,
+                kind,
+                projected,
+                port._layer_weight(layer, f"attn_{kind}_conv"),
+                dynamic,
+            )
+            convolved.append(conv_out.view(count, kv_heads, dim))
+        k = port._round(_l2_clip(convolved[0], layout.qk_clip))
+        v = port._round(_unweighted_norm(convolved[1], eps))
+
+        self._keys_buf[slot].index_copy_(
+            1, positions_row, k.transpose(0, 1)
+        )
+        self._values_buf[slot].index_copy_(
+            1, positions_row, v.transpose(0, 1)
+        )
+
+        attn_kernel = (
+            prefill_attention if count >= 64 else decode_attention
+        )
+        context = attn_kernel(
+            q,
+            self._keys_buf[slot][:, : self.seq_len, :],
+            self._values_buf[slot][:, : self.seq_len, :],
+            rel,
+            port._layer_weight(layer, "attn_rel_bias"),
+            sink,
+            positions_row,
+            self._key_pos_buf[: self.seq_len],
+            sliding=sliding,
+            window=layout.window,
+            rounding=port._rounding_mode,
+        )
+
+        gated = port._round(
+            context.reshape(count, heads * dim) * torch.sigmoid(gate)
+        )
+        attn_projected = port._round(
+            port._proj(gated, port._layer_weight(layer, "attn_output"))
+        )
+        return self._short_conv_batched_static(
+            slot,
+            "attn",
+            attn_projected,
+            port._layer_weight(layer, "attn_post_conv"),
+        )
+
+    # -- batched MoE (mirrors port._moe_batched grouped branch) ---------
+    def _moe_batched_static(self, layer: int, x: torch.Tensor) -> torch.Tensor:
+        port = self._port
+        layout = self._layout
+        router = port._layer_weight(layer, "ffn_gate_inp")
+        bias = port._weight(f"blk.{layer}.exp_probs_b.bias")
+        scores = torch.sigmoid(x @ router.T)
+        chosen = torch.topk(
+            scores + bias, layout.experts_per_token, dim=-1
+        ).indices
+        chosen_scores = torch.gather(scores, 1, chosen)
+        weights = chosen_scores / (
+            chosen_scores.sum(dim=-1, keepdim=True) + ROUTING_EPSILON
+        ) * layout.route_scale
+
+        gu_s, gu_q, dn_s, dn_q = port._q8_expert_blocks(layer)
+        gate_up = port._round(
+            q8_grouped_expert_gemm_capturable(x, chosen, gu_s, gu_q)
+        )
+        gate, up = torch.split(
+            gate_up, layout.expert_intermediate, dim=-1
+        )
+        activation = (
+            torch.tanh(gate / layout.gate_softcap) * layout.gate_softcap
+            * torch.sigmoid(gate)
+            * torch.tanh(up / layout.up_softcap) * layout.up_softcap
+        )
+        activation = port._round(activation)
+        num_tokens, num_slots = chosen.shape
+        flat_activation = activation.reshape(
+            num_tokens * num_slots, layout.expert_intermediate
+        )
+        down_out = q8_grouped_expert_gemm_capturable(
+            flat_activation,
+            chosen.reshape(-1, 1),
+            dn_s,
+            dn_q,
+        ).reshape(num_tokens, num_slots, -1)
+        down_out = port._round(down_out)
+        return port._round(
+            (down_out * weights.unsqueeze(-1)).sum(dim=1)
+        )
+
+    # -- executor callables (dispatch on chunk size) --------------------
+    def attention_fn(self, visit, inputs):
+        if inputs.input_qkv is None:
+            raise ValueError("adapter requires AttentionInputs.input_qkv")
+        count = inputs.input_qkv.shape[0]
+        if count == 1:
+            return super().attention_fn(visit, inputs)
+        if visit.visit_index >= self._num_slots:
+            raise ValueError(f"visit_index {visit.visit_index} out of range")
+        stream_inputs = tuple(
+            inputs.input_qkv[:, s].float() for s in range(3)
+        )
+        out = self._attention_batched_static(
+            visit.visit_index,
+            visit.layer_idx,
+            stream_inputs,
+            count,
+            exec_q=inputs.q,
+        )
+        return out.to(inputs.current_mix.dtype)
+
+    def moe_fn(self, visit, inputs):
+        port = self._port
+        count = inputs.moe_input.shape[0]
+        if count == 1:
+            return super().moe_fn(visit, inputs)
+        moe_out = self._moe_batched_static(
+            visit.layer_idx, inputs.moe_input.float()
+        )
+        ffn_out = self._short_conv_batched_static(
+            visit.visit_index,
+            "ffn",
+            moe_out,
+            port._layer_weight(visit.layer_idx, "ffn_post_conv"),
+        )
+        self.last_ffn_out = ffn_out
+        if port._rounding_mode == "bf16":
+            residual = inputs.current_sources[:, -1].float()
+            delta = port._round(residual + ffn_out) - residual
+        else:
+            delta = ffn_out
+        return delta.to(inputs.moe_input.dtype)
+
+
+class GraphedBatchedPrefill:
+    """Graphed chunked prefill over the static batched adapter."""
+
+    def __init__(
+        self,
+        executor,
+        adapter: StaticBatchedAdapter,
+        port: InklingModelReference,
+        chunk_size: int = 512,
+    ):
+        if chunk_size <= 0 or chunk_size > adapter._max_chunk:
+            raise ValueError(
+                f"chunk_size must be in (0, {adapter._max_chunk}]"
+            )
+        self._executor = executor
+        self._adapter = adapter
+        self._port = port
+        self._chunk_size = chunk_size
+        self._graphs: dict[int, tuple[object, torch.Tensor]] = {}
+        # Keep every layer's Q8 blocks resident during capture (no
+        # eviction frees/allocs inside the captured region).
+        port._q8_layer_capacity = max(
+            port._q8_layer_capacity, port.layout.layers
+        )
+
+    def _build_graph(self, count: int) -> None:
+        from loop.graph_capture import FullScheduleGraph
+
+        adapter = self._adapter
+        adapter.seq_len = adapter._max_len
+        v0 = torch.zeros(
+            (count, self._port.layout.hidden),
+            device=self._port._device,
+            dtype=torch.bfloat16,
+        )
+        graph = FullScheduleGraph(self._executor, v0)
+        self._graphs[count] = (graph, adapter.last_ffn_out)
+
+    def prefill(self, token_ids) -> torch.Tensor:
+        """Prefill a fresh sequence; returns logits [len, vocab]."""
+        port = self._port
+        adapter = self._adapter
+        token_ids = [int(t) for t in token_ids]
+        if not token_ids:
+            raise ValueError("prefill requires at least one token")
+        if adapter.position + len(token_ids) > adapter._max_len:
+            raise ValueError("sequence exceeds adapter max_len")
+
+        chunks = [
+            (start, token_ids[start : start + self._chunk_size])
+            for start in range(0, len(token_ids), self._chunk_size)
+        ]
+        # Build any missing chunk graphs BEFORE running chunks (their
+        # warmups pollute adapter state; reset afterwards).
+        for _, toks in chunks:
+            if len(toks) not in self._graphs:
+                self._build_graph(len(toks))
+        adapter.reset_sequence()
+
+        outputs = []
+        for start, toks in chunks:
+            count = len(toks)
+            v0 = torch.stack(
+                [port.embedding_row_normed(t) for t in toks], dim=0
+            ).to(torch.bfloat16)
+            adapter.set_chunk_position(start, count)
+            graph, ffn_ref = self._graphs[count]
+            adapter.last_ffn_out = ffn_ref
+            records, bank = graph.replay(v0)
+            final_hidden = (
+                records[-1].moe.current_sources[:, -1].float() + ffn_ref
+            )
+            stack = [bank.v0, *[b for b in bank.completed_blocks[:3]]]
+            final_mix = port._block_mix_batched(
+                stack,
+                final_hidden,
+                port._weight("output_res_query.weight").reshape(1, -1),
+                port.layout.norm_eps,
+            )[:, 0]
+            outputs.append(port._logits_from_final_batched(final_mix))
+        return torch.cat(outputs, dim=0)
+
+
+__all__ = ["StaticBatchedAdapter", "GraphedBatchedPrefill"]

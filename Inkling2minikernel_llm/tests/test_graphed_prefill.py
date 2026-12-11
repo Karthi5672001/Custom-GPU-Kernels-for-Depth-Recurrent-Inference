@@ -1,0 +1,120 @@
+"""Env-gated tests for graphed batched prefill (static batched adapter)."""
+
+from __future__ import annotations
+
+import gc
+import os
+
+import pytest
+import torch
+
+from loop.loop_executor import (
+    LoopExecutor,
+    LoopFeatureFlags,
+    build_all_layer_params,
+)
+from reference.gguf_loader import GGUFLoader
+from reference.model_reference import InklingModelReference
+from reference.static_batched_adapter import (
+    GraphedBatchedPrefill,
+    StaticBatchedAdapter,
+)
+
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA-capable GPU is required"
+)
+requires_gguf = pytest.mark.skipif(
+    not os.environ.get("INKLING_GGUF_PATH"),
+    reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
+)
+
+KERNEL_FLAGS = LoopFeatureFlags(
+    use_custom_attnres_read=True,
+    use_custom_cross_pass_read=True,
+    use_custom_message_gate=True,
+    use_custom_loop_qkv=True,
+    use_packed_qkv_postprocess=True,
+)
+
+
+@requires_cuda
+@requires_gguf
+def test_graphed_prefill_matches_port_prefill():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    tokens = [9707, 1879, 11, 220]
+
+    mono = InklingModelReference(loader, device="cuda", rounding="bf16")
+    expected = mono.prefill(tokens)
+    del mono
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    port = InklingModelReference(
+        loader, device="cuda", rounding="bf16", preload_all_experts=True
+    )
+    params = build_all_layer_params(
+        loader, dtype=torch.bfloat16, device="cuda"
+    )
+    adapter = StaticBatchedAdapter(port, max_len=64, max_chunk=2)
+    executor = LoopExecutor(
+        params, adapter.attention_fn, adapter.moe_fn, KERNEL_FLAGS
+    )
+    # chunk_size=2 exercises one batched graph (T=2) only.
+    graphed = GraphedBatchedPrefill(executor, adapter, port, chunk_size=2)
+    logits = graphed.prefill(tokens)
+
+    assert logits.shape == expected.shape
+    # Per-row greedy agreement is the contract; bf16 rounding paths
+    # (kernel attention, capturable GEMM) diverge at logit level.
+    assert (logits.argmax(dim=-1) == expected.argmax(dim=-1)).all()
+    torch.testing.assert_close(logits, expected, rtol=0.3, atol=3.0)
+
+
+@requires_cuda
+@requires_gguf
+def test_graphed_prefill_then_decode_matches_monolithic():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    tokens = [9707, 1879]
+
+    mono = InklingModelReference(loader, device="cuda", rounding="bf16")
+    mono.prefill(tokens)
+    expected_next = mono.decode_token(68014)
+    del mono
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    port = InklingModelReference(
+        loader, device="cuda", rounding="bf16", preload_all_experts=True
+    )
+    params = build_all_layer_params(
+        loader, dtype=torch.bfloat16, device="cuda"
+    )
+    adapter = StaticBatchedAdapter(port, max_len=64, max_chunk=2)
+    executor = LoopExecutor(
+        params, adapter.attention_fn, adapter.moe_fn, KERNEL_FLAGS
+    )
+    graphed = GraphedBatchedPrefill(executor, adapter, port, chunk_size=2)
+    graphed.prefill(tokens)
+
+    # Continue eagerly with the single-token static path on the same
+    # buffers (position counter is at len(tokens) after prefill).
+    from reference.model_reference import _block_mix
+
+    v0 = port.embedding_row_normed(68014).unsqueeze(0).to(torch.bfloat16)
+    records, bank = executor.run_full_schedule(v0, use_static_bank=True)
+    final_hidden = (
+        records[-1].moe.current_sources[0, -1].float()
+        + adapter.last_ffn_out
+    )
+    stack = [bank.v0[0], *[b[0] for b in bank.completed_blocks[:3]]]
+    final_mix = _block_mix(
+        stack,
+        final_hidden,
+        port._weight("output_res_query.weight").reshape(1, -1),
+        port.layout.norm_eps,
+    )[0]
+    logits = port._logits_from_final(final_mix)
+    assert int(logits.argmax()) == int(expected_next.argmax())
+    torch.testing.assert_close(
+        logits, expected_next, rtol=0.3, atol=3.0
+    )
