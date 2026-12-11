@@ -413,9 +413,48 @@ With the Q8_0 GGUF present and authoritative sources fetched
   match our port exactly (68014 -> 54081 -> 68014, logprob diffs
   0.0002-0.15 in both rounding modes). Residency: `build_all_layer_params`
   loads all 24 layers' real weights BF16 (executor full-schedule test
-  passes); Q8 GEMV kernel validated but slower than dequantized BF16
-  matmul through the wrapper (0.57x at T=1) — retained as a building
-  block, split-K GEMV is the known next step.
+  passes). Long-context validation: 2100-token and 8300-token prompts
+  (SWA eviction + log-scale paths) match the engine's next token
+  (220) with logprob diffs <=3e-4; prefill is internally chunked
+  (512 rows) after an OOM at 8300 revealed dense-score memory limits.
+  Full-schedule graph with real params: replay 7.66 ms vs 40.5 ms
+  eager at T=1 (5.3x), bitwise-identical packed outputs. Q8 GEMV:
+  split-K variant implemented (auto splits by T) improves the naive
+  kernel ~1.7x but still trails dequantized BF16 matmul through the
+  wrapper (0.57x at T=1, 0.11x at T=128) — retained as a validated
+  building block, not the default expert path.
+
+## Fusion kernels vs vanilla GPU baselines (Steps 1-4 of perf programme)
+
+`results/benchmark_fusion_kernels.csv` (warm, RTX 5090):
+
+* **Chunk-parallel reads** (`attnres_read_chunked`,
+  `cross_pass_read_chunked`): ~2x *slower* eager than the originals
+  (extra launch + partials traffic); parity under CUDA Graph
+  (0.0079 vs 0.0075 ms attnres @T=1). Originals remain default.
+* **Grouped Q8 expert GEMM** (`kernels/q8_grouped_gemm.py`, split-K
+  GEMV lineage): beats `torch._grouped_mm` on resident BF16 weights
+  incl. host sort overhead — 2.01x @T=1, 1.64x @T=8, 1.61x @T=128.
+* **Fused QKV+postprocess** (`kernels/qkv_fused_postprocess.py`):
+  11.4x vs unfused (GEMM + plain postprocess) @T=1, 1.58x @T=128,
+  0.50x @T=512 — decode-oriented, crossover documented.
+* **Decode attention** (`kernels/decode_attention.py`, online softmax
+  with sink + relative bias + SWA mask): 9-22x vs eager torch math.
+* **Persistent visit kernel: deferred by measurement.** Graphed
+  full-schedule replay (7.66 ms/token, real params) already collapses
+  launches; a persistent kernel's remaining wins are inter-kernel
+  gaps (~1-2 us x ~12 kernels x 48 visits ≈ 0.6-1.2 ms/token, ~10%)
+  plus small intermediate traffic at T=1 — not justified against the
+  implementation risk now that graphs exist. Revisit only if a
+  profile shows gaps dominating.
+* Executor dispatch wired from measurements: grouped gates for
+  T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
+  (at T=128 its execution time loses to GEMM+baseline postprocess
+  under graphs: 19.3 vs 7.4 ms full-schedule replay — threshold set
+  from that regression). With dispatch, graphed full schedule is
+  3.24 ms @T=1. Port expert-slice LRU cache: decode 7.45 -> 3.77
+  s/token at cache=512 (64-entry default is memory-conservative and
+  showed no gain; hot-expert residency is the remaining lever).
 
 ## Tests
 
@@ -426,10 +465,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **379 passed, 7 skipped** (real-file smoke/wiring/
+Result (GPU venv): **431 passed, 9 skipped** (real-file smoke/wiring/
 prefill/residency tests skip unless `INKLING_GGUF_PATH` is set; all
 pass against the downloaded Q8_0 file). Under the CPU-only system
-Python the same run gives 213 passed / 173 skipped (CUDA kernel tests
+Python the same run gives 216 passed / 224 skipped (CUDA kernel tests
 skip).
 
 The tests also pass when launched from the repository root with:

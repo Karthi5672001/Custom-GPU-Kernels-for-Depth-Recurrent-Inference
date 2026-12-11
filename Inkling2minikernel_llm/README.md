@@ -40,7 +40,7 @@ From this directory, with the GPU venv (`C:\Users\Karthi\triton-venv`):
 python -m pytest -q
 ```
 
-Current status: **379 passed** on GPU (RTX 5090, torch 2.15.0+cu134),
+Current status: **431 passed** on GPU (RTX 5090, torch 2.15.0+cu134),
 plus a validated FP32 model port (decode + batched prefill, executor
 adapter) matching both the splash NumPy oracle (max logit diff 3e-5)
 and a freshly built llama.cpp engine's greedy tokens/logprobs on the

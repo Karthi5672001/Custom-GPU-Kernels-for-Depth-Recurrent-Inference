@@ -295,3 +295,27 @@ def test_kernel_rejects_invalid_inputs():
     buffer = _random((4, 2 * D), dtype, seed=1004, device="cuda")
     with pytest.raises(ValueError):
         cross_pass_read(buffer[:, ::2], b3, queries)
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: str(d))
+@pytest.mark.parametrize("num_tokens", [1, 17])
+@pytest.mark.parametrize("chunk_size", [256, 512])
+def test_kernel_chunked_matches_reference(num_tokens, dtype, chunk_size):
+    from kernels.cross_pass_read import cross_pass_read_chunked
+
+    b2 = _random((num_tokens, D), dtype, seed=2001, device="cuda")
+    b3 = _random((num_tokens, D), dtype, seed=2002, device="cuda")
+    queries = _random((NUM_STREAMS, D), dtype, seed=2003, device="cuda")
+
+    _, ref_scores, ref_weights, ref_messages = cross_pass_read_reference(
+        b2, b3, queries
+    )
+    messages, scores, weights = cross_pass_read_chunked(
+        b2, b3, queries, return_debug=True, chunk_size=chunk_size
+    )
+
+    rtol, atol = _output_tolerances(dtype)
+    torch.testing.assert_close(messages, ref_messages, rtol=rtol, atol=atol)
+    torch.testing.assert_close(scores, ref_scores, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(weights, ref_weights, rtol=1e-4, atol=1e-5)

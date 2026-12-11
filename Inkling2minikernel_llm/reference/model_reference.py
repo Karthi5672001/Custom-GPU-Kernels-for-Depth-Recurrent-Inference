@@ -26,6 +26,7 @@ attention/FFN halves, so both exercise identical equations.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import torch
@@ -110,7 +111,13 @@ def _block_mix(states, current, queries, eps=_MIX_EPSILON):
 class InklingModelReference:
     """Single-sequence decode port over a GGUFLoader."""
 
-    def __init__(self, loader: GGUFLoader, device="cpu", rounding="fp32"):
+    def __init__(
+        self,
+        loader: GGUFLoader,
+        device="cpu",
+        rounding="fp32",
+        expert_cache_size: int = 64,
+    ):
         if rounding not in ("fp32", "bf16"):
             raise ValueError(
                 f"rounding must be 'fp32' or 'bf16', received {rounding!r}"
@@ -118,6 +125,10 @@ class InklingModelReference:
         self._loader = loader
         self._device = torch.device(device)
         self._rounding_mode = rounding
+        self._expert_cache_size = expert_cache_size
+        self._expert_cache: OrderedDict[
+            tuple[int, str, int], torch.Tensor
+        ] = OrderedDict()
         self.layout = self._read_layout()
         self._device_cache: dict[str, torch.Tensor] = {}
         # Optional per-application trace: list of (slot, attn_out, ffn_out).
@@ -203,6 +214,11 @@ class InklingModelReference:
         return self._loader.has(f"blk.{layer}.{name}.weight")
 
     def _expert_weight(self, layer: int, name: str, expert: int) -> torch.Tensor:
+        cache_key = (layer, name, expert)
+        cached = self._expert_cache.get(cache_key)
+        if cached is not None:
+            self._expert_cache.move_to_end(cache_key)
+            return cached
         matrix = self._loader.tensor_outer_slice(
             f"blk.{layer}.{name}.weight", expert, expert + 1
         )[0].to(device=self._device, dtype=torch.float32)
@@ -212,6 +228,10 @@ class InklingModelReference:
                 device=self._device, dtype=torch.float32
             )
             matrix = matrix * scale[expert]
+        if self._expert_cache_size > 0:
+            self._expert_cache[cache_key] = matrix
+            while len(self._expert_cache) > self._expert_cache_size:
+                self._expert_cache.popitem(last=False)
         return matrix
 
     # -- primitives --------------------------------------------------------
@@ -752,18 +772,9 @@ class InklingModelReference:
             logits[:, start:stop] = self._round(rows @ normed.T).T
         return torch.tanh(logits / layout.logit_softcap) * layout.logit_softcap
 
-    def prefill(self, token_ids) -> torch.Tensor:
-        """Batched prefill over a token chunk; returns logits [count, vocab].
-
-        Shares KV/conv caches and position counter with `decode_token`,
-        so prefill followed by decode steps is one continuous sequence.
-        """
-        token_ids = [int(t) for t in token_ids]
-        if not token_ids:
-            raise ValueError("prefill requires at least one token")
+    def _prefill_chunk(self, token_ids, position_start) -> torch.Tensor:
         layout = self.layout
         eps = layout.norm_eps
-        position_start = self._position
 
         hidden = torch.stack(
             [self.embedding_row_normed(t) for t in token_ids], dim=0
@@ -815,8 +826,35 @@ class InklingModelReference:
             eps,
         )[:, 0]
         logits = self._logits_from_final_batched(final)
-        self._position += len(token_ids)
         return logits
+
+    def prefill(
+        self, token_ids, *, chunk_size: int = 512, last_only: bool = False
+    ) -> torch.Tensor:
+        """Batched prefill over a token sequence; returns logits.
+
+        Shares KV/conv caches and position counter with `decode_token`,
+        so prefill followed by decode steps is one continuous sequence.
+        Internally chunked (default 512 rows) to bound attention-score
+        memory at long contexts.  ``last_only=True`` returns just the
+        final row ``[vocab]`` instead of ``[count, vocab]``.
+        """
+        token_ids = [int(t) for t in token_ids]
+        if not token_ids:
+            raise ValueError("prefill requires at least one token")
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+
+        chunks = []
+        for start in range(0, len(token_ids), chunk_size):
+            chunk = token_ids[start : start + chunk_size]
+            logits = self._prefill_chunk(chunk, self._position)
+            self._position += len(chunk)
+            chunks.append(logits[-1:] if last_only else logits)
+
+        if last_only:
+            return chunks[-1][0]
+        return torch.cat(chunks, dim=0)
 
     # -- one application ---------------------------------------------------
     def _application(self, slot, layer, hidden, stack, messages):

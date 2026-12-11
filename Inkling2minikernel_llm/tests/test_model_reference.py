@@ -142,6 +142,26 @@ def test_real_checkpoint_prefill_matches_decode_loop():
     not os.environ.get("INKLING_GGUF_PATH"),
     reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
 )
+def test_prefill_chunking_is_invariant():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    tokens = [9707, 1879, 11, 220, 45]
+
+    whole = InklingModelReference(loader, device="cpu")
+    whole_logits = whole.prefill(tokens, chunk_size=512)
+
+    chunked = InklingModelReference(loader, device="cpu")
+    chunked_logits = chunked.prefill(tokens, chunk_size=2)
+
+    torch.testing.assert_close(
+        chunked_logits, whole_logits, rtol=1e-4, atol=1e-4
+    )
+    assert chunked._position == whole._position == len(tokens)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("INKLING_GGUF_PATH"),
+    reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
+)
 def test_real_checkpoint_decode_smoke():
     loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
     model = InklingModelReference(loader, device="cpu")

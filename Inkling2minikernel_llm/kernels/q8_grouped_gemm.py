@@ -1,0 +1,252 @@
+"""Grouped Q8_0 expert GEMM kernel.
+
+Computes ``out[t, s, :] = W[expert_ids[t, s]] @ x[t]`` for all tokens and
+their 8 routed experts in one launch.  Tokens are sorted by expert on
+the host (torch.argsort); the kernel grid is
+``(present_experts, out_blocks, token_blocks)`` and each program loops
+over K blocks, dequantizing Q8 tiles to BF16 for `tl.dot` tensor-core
+execution.  Weights stay in native Q8_0 block layout
+(scales ``[E, out, blocks]`` FP16, quants ``[E, out, blocks, 32]`` int8).
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+_ALLOWED_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+)
+
+_BLOCK_OUT = 64
+_BLOCK_TOKENS = 32
+_BLOCK_K = 32
+_NUM_WARPS = 4
+
+
+@triton.jit
+def _q8_grouped_kernel(
+    x_ptr,
+    scales_ptr,
+    quants_ptr,
+    expert_ids_ptr,
+    token_offsets_ptr,
+    sorted_idx_ptr,
+    out_ptr,
+    stride_x_row,
+    stride_scale_expert,
+    stride_quant_expert,
+    stride_quant_out,
+    stride_out_token,
+    stride_out_slot,
+    IN_DIM: tl.constexpr,
+    OUT_DIM: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    NUM_SLOTS: tl.constexpr,
+    BLOCK_OUT: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_e = tl.program_id(axis=0)
+    pid_o = tl.program_id(axis=1)
+    pid_t = tl.program_id(axis=2)
+
+    expert = tl.load(expert_ids_ptr + pid_e)
+    group_start = tl.load(token_offsets_ptr + pid_e)
+    group_end = tl.load(token_offsets_ptr + pid_e + 1)
+
+    token_offsets = (
+        group_start + pid_t * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
+    )
+    token_mask = token_offsets < group_end
+    flat_idx = tl.load(
+        sorted_idx_ptr + token_offsets, mask=token_mask, other=0
+    )
+    tokens = flat_idx // NUM_SLOTS
+    slots = flat_idx % NUM_SLOTS
+
+    out_offsets = pid_o * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+    out_mask = out_offsets < OUT_DIM
+    k_offsets = tl.arange(0, BLOCK_K)
+
+    acc = tl.zeros([BLOCK_TOKENS, BLOCK_OUT], dtype=tl.float32)
+
+    for block_idx in range(NUM_BLOCKS):
+        scales = tl.load(
+            scales_ptr
+            + expert * stride_scale_expert
+            + out_offsets * NUM_BLOCKS
+            + block_idx,
+            mask=out_mask,
+            other=0.0,
+        ).to(tl.float32)
+        quants = tl.load(
+            quants_ptr
+            + expert * stride_quant_expert
+            + out_offsets[:, None] * stride_quant_out
+            + block_idx * BLOCK_K
+            + k_offsets[None, :],
+            mask=out_mask[:, None],
+            other=0.0,
+        )
+        weight_tile = (
+            quants.to(tl.float32) * scales[:, None]
+        ).to(tl.bfloat16)  # [BLOCK_OUT, BLOCK_K]
+        x_tile = tl.load(
+            x_ptr
+            + tokens[:, None] * stride_x_row
+            + block_idx * BLOCK_K
+            + k_offsets[None, :],
+            mask=token_mask[:, None],
+            other=0.0,
+        )
+        if x_tile.dtype == tl.float32:
+            x_tile_bf16 = x_tile.to(tl.bfloat16)
+        else:
+            x_tile_bf16 = x_tile
+        acc = tl.dot(x_tile_bf16, tl.trans(weight_tile), acc)
+
+    tl.store(
+        out_ptr
+        + tokens[:, None] * stride_out_token
+        + slots[:, None] * stride_out_slot
+        + out_offsets[None, :],
+        acc,
+        mask=token_mask[:, None] & out_mask[None, :],
+    )
+
+
+def q8_grouped_expert_gemm(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scales: torch.Tensor,
+    quants: torch.Tensor,
+) -> torch.Tensor:
+    """Grouped Q8 expert GEMM: ``out[t,s,:] = W[expert_ids[t,s]] @ x[t]``.
+
+    ``x: [T, in]``, ``expert_ids: [T, S]`` int64/int32,
+    ``scales: [E, out, in/32]`` FP16, ``quants: [E, out, in/32, 32]`` int8.
+    Returns FP32 ``[T, S, out]``.
+    """
+    _validate_inputs(x, expert_ids, scales, quants)
+
+    num_tokens, in_dim = x.shape
+    num_slots = expert_ids.shape[1]
+    num_experts, out_dim, num_blocks = scales.shape
+
+    flat_ids = expert_ids.reshape(-1)
+    order = torch.argsort(flat_ids, stable=True)
+    present, counts = torch.unique_consecutive(
+        flat_ids[order], return_counts=True
+    )
+    offsets = torch.zeros(
+        present.numel() + 1,
+        device=x.device,
+        dtype=torch.int32,
+    )
+    torch.cumsum(counts.to(torch.int32), dim=0, out=offsets[1:])
+    max_count = int(counts.max().item()) if present.numel() else 0
+
+    output = torch.empty(
+        (num_tokens, num_slots, out_dim),
+        device=x.device,
+        dtype=torch.float32,
+    )
+    if present.numel() == 0:
+        return output
+
+    grid = (
+        present.numel(),
+        triton.cdiv(out_dim, _BLOCK_OUT),
+        triton.cdiv(max_count, _BLOCK_TOKENS),
+    )
+    _q8_grouped_kernel[grid](
+        x,
+        scales,
+        quants,
+        present.to(torch.int32),
+        offsets,
+        order.to(torch.int32),
+        output,
+        x.stride(0),
+        scales.stride(0),
+        quants.stride(0),
+        quants.stride(1),
+        output.stride(0),
+        output.stride(1),
+        IN_DIM=in_dim,
+        OUT_DIM=out_dim,
+        NUM_BLOCKS=num_blocks,
+        NUM_SLOTS=num_slots,
+        BLOCK_OUT=_BLOCK_OUT,
+        BLOCK_TOKENS=_BLOCK_TOKENS,
+        BLOCK_K=_BLOCK_K,
+        num_warps=_NUM_WARPS,
+    )
+    return output
+
+
+def _validate_inputs(x, expert_ids, scales, quants):
+    for name, tensor in (
+        ("x", x),
+        ("expert_ids", expert_ids),
+        ("scales", scales),
+        ("quants", quants),
+    ):
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor")
+        if not tensor.is_cuda:
+            raise ValueError(f"{name} must be a CUDA tensor")
+
+    if x.ndim != 2:
+        raise ValueError("x must have shape [num_tokens, in_dim]")
+    if x.dtype not in _ALLOWED_DTYPES:
+        raise TypeError(f"x must use FP16/BF16/FP32, received {x.dtype}")
+    if x.stride(-1) != 1:
+        raise ValueError("x must be contiguous along in_dim")
+    if x.shape[1] % 32 != 0:
+        raise ValueError("in_dim must be divisible by 32")
+
+    if expert_ids.ndim != 2 or expert_ids.shape[0] != x.shape[0]:
+        raise ValueError("expert_ids must have shape [num_tokens, slots]")
+    if expert_ids.dtype not in (torch.int32, torch.int64):
+        raise TypeError("expert_ids must be int32 or int64")
+    if expert_ids.device != x.device:
+        raise ValueError("expert_ids and x must be on the same device")
+
+    if scales.ndim != 3:
+        raise ValueError("scales must have shape [experts, out, blocks]")
+    if scales.dtype != torch.float16:
+        raise TypeError(f"scales must be FP16, received {scales.dtype}")
+    if scales.shape[2] != x.shape[1] // 32:
+        raise ValueError("scales blocks must equal in_dim / 32")
+    if scales.stride(-1) != 1:
+        raise ValueError("scales must be contiguous along blocks")
+
+    if tuple(quants.shape) != (
+        scales.shape[0],
+        scales.shape[1],
+        scales.shape[2],
+        32,
+    ):
+        raise ValueError(
+            f"quants must have shape [E, out, blocks, 32], "
+            f"received {tuple(quants.shape)}"
+        )
+    if quants.dtype != torch.int8:
+        raise TypeError(f"quants must be int8, received {quants.dtype}")
+    if quants.stride(-1) != 1:
+        raise ValueError("quants must be contiguous along the block dim")
+    if scales.device != x.device or quants.device != x.device:
+        raise ValueError("weights and x must be on the same device")
+    if expert_ids.numel() and (
+        int(expert_ids.min().item()) < 0
+        or int(expert_ids.max().item()) >= scales.shape[0]
+    ):
+        raise ValueError("expert_ids out of range")
+
+
+__all__ = ["q8_grouped_expert_gemm"]

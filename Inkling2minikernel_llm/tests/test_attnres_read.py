@@ -647,3 +647,31 @@ def test_kernel_rejects_dtype_mismatch_and_bad_stride():
 
     with pytest.raises(ValueError):
         attnres_read(non_contiguous, query32)
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: str(d))
+@pytest.mark.parametrize("num_tokens", [1, 17])
+@pytest.mark.parametrize("chunk_size", [256, 512, 1024])
+def test_kernel_chunked_matches_reference(num_tokens, dtype, chunk_size):
+    from kernels.attnres_read import attnres_read_chunked
+
+    states_cpu, query_cpu = _make_inputs(
+        num_tokens, 5, dtype, seed=num_tokens * 7 + chunk_size
+    )
+    states = states_cpu.cuda()
+    query = query_cpu.cuda()
+    _, ref_scores, ref_weights, ref_mixed = attnres_read_reference(
+        states, query
+    )
+
+    mixed, scores, weights = attnres_read_chunked(
+        states, query, return_debug=True, chunk_size=chunk_size
+    )
+
+    output_rtol, output_atol = _kernel_tolerances(dtype)
+    torch.testing.assert_close(
+        mixed, ref_mixed, rtol=output_rtol, atol=output_atol
+    )
+    torch.testing.assert_close(scores, ref_scores, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(weights, ref_weights, rtol=1e-4, atol=1e-5)

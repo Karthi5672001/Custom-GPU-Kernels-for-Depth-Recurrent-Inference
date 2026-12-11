@@ -1,0 +1,35 @@
+section,num_tokens,mode,implementation,median_ms,iqr_ms,extra
+chunked_reads,1,warm,attnres_original,0.01793471908569336,0.0006031360626220714,
+chunked_reads,1,graph,attnres_original,0.007516160011291504,0.0009886401891708368,
+chunked_reads,1,warm,attnres_chunked,0.0381363525390625,0.001764125823974609,
+chunked_reads,1,graph,attnres_chunked,0.007916319966316223,0.0006880003213882453,
+chunked_reads,1,warm,cross_original,0.02042064094543457,0.0008233280181884767,
+chunked_reads,1,graph,cross_original,0.009826719760894775,0.00010847985744476263,
+chunked_reads,1,warm,cross_chunked,0.04034332656860352,0.0026174392700195337,
+chunked_reads,1,graph,cross_chunked,0.009262400269508362,0.002174400091171266,
+chunked_reads,128,warm,attnres_original,0.01838128089904785,0.0003472633361816385,
+chunked_reads,128,graph,attnres_original,0.008245760202407837,0.0005875200033187856,
+chunked_reads,128,warm,attnres_chunked,0.03899849700927734,0.0029298210144042963,
+chunked_reads,128,graph,attnres_chunked,0.00915615975856781,0.00035392045974731376,
+chunked_reads,128,warm,cross_original,0.02198406410217285,0.0028776645660400398,
+chunked_reads,128,graph,cross_original,0.008718079924583434,4.5279860496520025e-05,
+chunked_reads,128,warm,cross_chunked,0.04370182418823242,0.0033053131103515584,
+chunked_reads,128,graph,cross_chunked,0.009083840250968932,0.0002710396051406848,
+grouped_expert,1,warm,q8_grouped,0.3760229187011719,0.022076293945312464,speedup_vs_grouped_mm=2.01x
+grouped_expert,1,warm,torch_grouped_mm_bf16,0.7576658935546875,0.0701816406250001,
+grouped_expert,8,warm,q8_grouped,0.8623519287109375,0.05353015136718753,speedup_vs_grouped_mm=1.64x
+grouped_expert,8,warm,torch_grouped_mm_bf16,1.4149898681640625,0.07662866210937502,
+grouped_expert,128,warm,q8_grouped,1.7499053955078125,0.03721203613281254,speedup_vs_grouped_mm=1.61x
+grouped_expert,128,warm,torch_grouped_mm_bf16,2.81426806640625,0.09545117187500018,
+fused_qkv_postprocess,1,warm,fused,0.04491500854492188,0.005605854034423825,speedup_vs_unfused=11.36x
+fused_qkv_postprocess,1,warm,unfused,0.5104296264648438,0.05615884399414062,
+fused_qkv_postprocess,128,warm,fused,0.32865625,0.0016209411621093683,speedup_vs_unfused=1.58x
+fused_qkv_postprocess,128,warm,unfused,0.520047119140625,0.04306713867187506,
+fused_qkv_postprocess,512,warm,fused,1.0359886474609374,0.09647137451171872,speedup_vs_unfused=0.50x
+fused_qkv_postprocess,512,warm,unfused,0.5196860961914063,0.05863131713867192,
+decode_attention,1,warm,fused_kernel,0.030504639148712157,0.0050367999076843285,S=512 speedup_vs_eager=21.84x
+decode_attention,1,warm,eager_torch,0.6661089324951172,0.0832782363891601,S=512
+decode_attention,1,warm,fused_kernel,0.06659071922302245,0.0011654424667358332,S=4096 speedup_vs_eager=9.22x
+decode_attention,1,warm,eager_torch,0.6136495971679687,0.05699554443359378,S=4096
+decode_attention,128,warm,fused_kernel,0.038385438919067386,0.004954400062561037,S=128 speedup_vs_eager=16.47x
+decode_attention,128,warm,eager_torch,0.6321049499511718,0.04717906951904294,S=128

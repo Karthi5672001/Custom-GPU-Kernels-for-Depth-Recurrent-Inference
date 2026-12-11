@@ -28,7 +28,8 @@ from kernels.loop_qkv_projection import (
     loop_qkv_projection,
     loop_qkv_projection_reference,
 )
-from kernels.message_gate import message_gate
+from kernels.message_gate import grouped_three_gate_qkv, message_gate
+from kernels.qkv_fused_postprocess import fused_qkv_projection_postprocess
 from kernels.qkv_stream_inverse_rms import qkv_stream_inverse_rms
 from loop.contract import (
     CONTRACT,
@@ -462,23 +463,52 @@ def build_attention_inputs(
             return_debug,
         )
 
-        mixed_streams = []
-        gate_debug = {} if return_debug else None
-        for stream in _QKV_STREAMS:
-            gate_out = _apply_gate(
-                stream_inputs[int(stream)],
-                messages[:, int(stream)],
-                params.gate_weights[stream.name],
-                params,
-                flags,
-                return_debug,
+        # Measured dispatch: grouped kernels win at T<=256 on a shared
+        # (sliding-layer) current mix; full layers keep per-stream gates.
+        use_grouped_gates = (
+            flags.use_custom_message_gate
+            and not return_debug
+            and current_mix.is_cuda
+            and current_mix.shape[0] <= 256
+            and stream_inputs[0] is stream_inputs[1]
+            and stream_inputs[1] is stream_inputs[2]
+        )
+        if use_grouped_gates:
+            down_stack = torch.stack(
+                [params.gate_weights[s.name][0] for s in _QKV_STREAMS]
+            ).contiguous()
+            forget_stack = torch.stack(
+                [params.gate_weights[s.name][1] for s in _QKV_STREAMS]
+            ).contiguous()
+            gain_stack = torch.stack(
+                [params.gate_weights[s.name][2] for s in _QKV_STREAMS]
+            ).contiguous()
+            mixed_qkv = grouped_three_gate_qkv(
+                stream_inputs[0],
+                messages[:, :3].contiguous(),
+                down_stack,
+                forget_stack,
+                gain_stack,
+                epsilon=params.epsilon,
             )
-            if return_debug:
-                gate_debug[stream.name] = gate_out
-                mixed_streams.append(gate_out[7])
-            else:
-                mixed_streams.append(gate_out)
-        mixed_qkv = torch.stack(mixed_streams, dim=1)
+        else:
+            mixed_streams = []
+            gate_debug = {} if return_debug else None
+            for stream in _QKV_STREAMS:
+                gate_out = _apply_gate(
+                    stream_inputs[int(stream)],
+                    messages[:, int(stream)],
+                    params.gate_weights[stream.name],
+                    params,
+                    flags,
+                    return_debug,
+                )
+                if return_debug:
+                    gate_debug[stream.name] = gate_out
+                    mixed_streams.append(gate_out[7])
+                else:
+                    mixed_streams.append(gate_out)
+            mixed_qkv = torch.stack(mixed_streams, dim=1)
         norm_weights = params.stream_norm_weights
     else:
         # Pass-1 bypass: no gates/messages.  Sliding layers share one mix
@@ -536,12 +566,46 @@ def build_attention_inputs(
         weight_k,
         weight_v,
     )
-    if flags.use_custom_loop_qkv and mixed_qkv.is_cuda:
-        packed_qkv = loop_qkv_projection(*qkv_args)
+    # Measured dispatch: the fused projection+postprocess kernel wins
+    # at decode sizes (11x at T=1 vs GEMM+plain postprocess eager) but
+    # its execution time loses to GEMM+baseline-postprocess under CUDA
+    # Graphs at T=128 (19.3 vs 7.1 ms full-schedule replay), so it is
+    # restricted to T<=16.  In fused mode packed_qkv holds the
+    # *post-processed* concatenation.
+    use_fused_qkv = (
+        flags.use_custom_loop_qkv
+        and mixed_qkv.is_cuda
+        and mixed_qkv.shape[0] <= 16
+        and not return_debug
+    )
+    if use_fused_qkv:
+        q, k, v = fused_qkv_projection_postprocess(
+            mixed_qkv,
+            inverse_rms,
+            norm_weights[0],
+            norm_weights[1],
+            norm_weights[2],
+            weight_q,
+            weight_k,
+            weight_v,
+            params.v_rms_weight,
+            clip_threshold=params.qk_clip_threshold,
+            epsilon=params.epsilon,
+        )
+        packed_qkv = torch.cat(
+            [
+                q.reshape(mixed_qkv.shape[0], -1),
+                k.reshape(mixed_qkv.shape[0], -1),
+                v.reshape(mixed_qkv.shape[0], -1),
+            ],
+            dim=1,
+        )
     else:
-        packed_qkv = loop_qkv_projection_reference(*qkv_args)
-
-    q, k, v = _postprocess(packed_qkv, params, flags)
+        if flags.use_custom_loop_qkv and mixed_qkv.is_cuda:
+            packed_qkv = loop_qkv_projection(*qkv_args)
+        else:
+            packed_qkv = loop_qkv_projection_reference(*qkv_args)
+        q, k, v = _postprocess(packed_qkv, params, flags)
 
     return AttentionInputs(
         visit=visit,

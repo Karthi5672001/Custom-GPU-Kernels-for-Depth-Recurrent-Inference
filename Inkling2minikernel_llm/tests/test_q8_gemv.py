@@ -66,6 +66,19 @@ def test_q8_gemv_real_expert_shape():
     torch.testing.assert_close(output, expected, rtol=2e-3, atol=1e-3)
 
 
+@requires_cuda
+@pytest.mark.parametrize("splits", [1, 2, 4, 8])
+def test_q8_gemv_explicit_splits_match(splits):
+    scales_cpu, quants_cpu = _synthetic_q8(128, 256, seed=99)
+    scales = scales_cpu.cuda()
+    quants = quants_cpu.cuda()
+    x = torch.randn((1, 256), device="cuda", dtype=torch.bfloat16)
+
+    output = q8_gemv(x, scales, quants, splits=splits)
+    expected = _dequant_reference(x, scales, quants)
+    torch.testing.assert_close(output, expected, rtol=1e-4, atol=1e-4)
+
+
 def test_q8_gemv_requires_cuda():
     scales, quants = _synthetic_q8(32, 64, seed=1)
     with pytest.raises(ValueError):

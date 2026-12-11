@@ -327,4 +327,231 @@ def _validate_inputs(
         raise ValueError("epsilon must be finite and greater than zero")
 
 
-__all__ = ["attnres_read"]
+@triton.jit
+def _attnres_stats_kernel(
+    states_ptr,
+    query_ptr,
+    ss_partial_ptr,
+    dot_partial_ptr,
+    stride_state_token,
+    stride_state_source,
+    NUM_SOURCES: tl.constexpr,
+    NUM_CHUNK_STRIDE: tl.constexpr,
+    HIDDEN_SIZE: tl.constexpr,
+    BLOCK_CHUNK: tl.constexpr,
+):
+    token = tl.program_id(axis=0)
+    chunk_idx = tl.program_id(axis=1)
+
+    chunk_offsets = chunk_idx * BLOCK_CHUNK + tl.arange(0, BLOCK_CHUNK)
+    chunk_mask = chunk_offsets < HIDDEN_SIZE
+
+    query_values = tl.load(
+        query_ptr + chunk_offsets,
+        mask=chunk_mask,
+        other=0.0,
+    ).to(tl.float32)
+
+    for source_idx in tl.static_range(NUM_SOURCES):
+        values = tl.load(
+            states_ptr
+            + token * stride_state_token
+            + source_idx * stride_state_source
+            + chunk_offsets,
+            mask=chunk_mask,
+            other=0.0,
+        ).to(tl.float32)
+        partial_base = (
+            token * NUM_CHUNK_STRIDE + chunk_idx * NUM_SOURCES + source_idx
+        )
+        tl.store(
+            ss_partial_ptr + partial_base,
+            tl.sum(values * values, axis=0),
+        )
+        tl.store(
+            dot_partial_ptr + partial_base,
+            tl.sum(values * query_values, axis=0),
+        )
+
+
+@triton.jit
+def _attnres_mix_kernel(
+    states_ptr,
+    ss_partial_ptr,
+    dot_partial_ptr,
+    mixed_ptr,
+    scores_ptr,
+    weights_ptr,
+    stride_state_token,
+    stride_state_source,
+    stride_mixed_token,
+    stride_score_token,
+    HIDDEN_SIZE: tl.constexpr,
+    NUM_SOURCES: tl.constexpr,
+    NUM_CHUNKS: tl.constexpr,
+    NUM_CHUNK_STRIDE: tl.constexpr,
+    BLOCK_CHUNK: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    SCORE_SCALE: tl.constexpr,
+    EPSILON: tl.constexpr,
+    RETURN_DEBUG: tl.constexpr,
+):
+    token = tl.program_id(axis=0)
+    chunk_idx = tl.program_id(axis=1)
+
+    src_offsets = tl.arange(0, BLOCK_S)
+    src_mask = src_offsets < NUM_SOURCES
+    chunk_offsets = tl.arange(0, BLOCK_C)
+    chunk_mask = chunk_offsets < NUM_CHUNKS
+
+    partial_mask = chunk_mask[:, None] & src_mask[None, :]
+    partial_ptrs = (
+        token * NUM_CHUNK_STRIDE
+        + chunk_offsets[:, None] * NUM_SOURCES
+        + src_offsets[None, :]
+    )
+    ss_tile = tl.load(
+        ss_partial_ptr + partial_ptrs, mask=partial_mask, other=0.0
+    )
+    dot_tile = tl.load(
+        dot_partial_ptr + partial_ptrs, mask=partial_mask, other=0.0
+    )
+
+    inverse_rms = tl.rsqrt(
+        tl.sum(ss_tile, axis=0) / HIDDEN_SIZE + EPSILON
+    )
+    scores = tl.sum(dot_tile, axis=0) * inverse_rms * SCORE_SCALE
+
+    masked_scores = tl.where(src_mask, scores, -3.4028235e38)
+    max_score = tl.max(masked_scores, axis=0)
+    exp_scores = tl.where(src_mask, tl.exp(scores - max_score), 0.0)
+    weights = exp_scores / tl.sum(exp_scores, axis=0)
+
+    if RETURN_DEBUG and chunk_idx == 0:
+        tl.store(
+            scores_ptr + token * stride_score_token + src_offsets,
+            scores,
+            mask=src_mask,
+        )
+        tl.store(
+            weights_ptr + token * stride_score_token + src_offsets,
+            weights,
+            mask=src_mask,
+        )
+
+    hidden_offsets = chunk_idx * BLOCK_CHUNK + tl.arange(0, BLOCK_CHUNK)
+    hidden_mask = hidden_offsets < HIDDEN_SIZE
+    mixed_chunk = tl.zeros([BLOCK_CHUNK], dtype=tl.float32)
+
+    for source_idx in tl.static_range(NUM_SOURCES):
+        is_source = src_offsets == source_idx
+        weight = tl.sum(tl.where(is_source, weights, 0.0), axis=0)
+        inv = tl.sum(tl.where(is_source, inverse_rms, 0.0), axis=0)
+        values = tl.load(
+            states_ptr
+            + token * stride_state_token
+            + source_idx * stride_state_source
+            + hidden_offsets,
+            mask=hidden_mask,
+            other=0.0,
+        ).to(tl.float32)
+        mixed_chunk += (weight * inv) * values
+
+    tl.store(
+        mixed_ptr + token * stride_mixed_token + hidden_offsets,
+        mixed_chunk,
+        mask=hidden_mask,
+    )
+
+
+def attnres_read_chunked(
+    visible_states: torch.Tensor,
+    reader_query: torch.Tensor,
+    epsilon: float = 1e-6,
+    *,
+    return_debug: bool = False,
+    chunk_size: int = 512,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Chunk-parallel AttnRes read (stats kernel + mix kernel).
+
+    Parallelism is ``T * ceil(D/chunk_size)`` programs per pass instead
+    of ``T``, which helps small-T latency.  Numerics match
+    `attnres_read` up to reduction order.
+    """
+    _validate_inputs(visible_states, reader_query, epsilon)
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+
+    num_tokens, num_sources, hidden_size = visible_states.shape
+    num_chunks = triton.cdiv(hidden_size, chunk_size)
+    chunk_stride = num_chunks * num_sources
+
+    mixed = torch.empty(
+        (num_tokens, hidden_size),
+        device=visible_states.device,
+        dtype=visible_states.dtype,
+    )
+    if return_debug:
+        scores = torch.empty(
+            (num_tokens, num_sources),
+            device=visible_states.device,
+            dtype=torch.float32,
+        )
+        weights = torch.empty_like(scores)
+    else:
+        scores = mixed
+        weights = mixed
+
+    ss_partial = torch.empty(
+        (num_tokens, chunk_stride),
+        device=visible_states.device,
+        dtype=torch.float32,
+    )
+    dot_partial = torch.empty_like(ss_partial)
+
+    grid = (num_tokens, num_chunks)
+    _attnres_stats_kernel[grid](
+        visible_states,
+        reader_query,
+        ss_partial,
+        dot_partial,
+        visible_states.stride(0),
+        visible_states.stride(1),
+        NUM_SOURCES=num_sources,
+        NUM_CHUNK_STRIDE=chunk_stride,
+        HIDDEN_SIZE=hidden_size,
+        BLOCK_CHUNK=chunk_size,
+    )
+    _attnres_mix_kernel[grid](
+        visible_states,
+        ss_partial,
+        dot_partial,
+        mixed,
+        scores,
+        weights,
+        visible_states.stride(0),
+        visible_states.stride(1),
+        mixed.stride(0),
+        scores.stride(0) if return_debug else 1,
+        HIDDEN_SIZE=hidden_size,
+        NUM_SOURCES=num_sources,
+        NUM_CHUNKS=num_chunks,
+        NUM_CHUNK_STRIDE=chunk_stride,
+        BLOCK_CHUNK=chunk_size,
+        BLOCK_S=triton.next_power_of_2(num_sources),
+        BLOCK_C=triton.next_power_of_2(num_chunks),
+        SCORE_SCALE=1.0 / math.sqrt(hidden_size),
+        EPSILON=float(epsilon),
+        RETURN_DEBUG=return_debug,
+        num_warps=4,
+    )
+
+    if return_debug:
+        return mixed, scores, weights
+    return mixed
+
+
+__all__ = ["attnres_read", "attnres_read_chunked"]
+
+

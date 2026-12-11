@@ -44,14 +44,17 @@ def _q8_gemv_kernel(
     stride_quant_out,
     stride_quant_block,
     stride_out_row,
+    stride_split,
     IN_DIM: tl.constexpr,
     OUT_DIM: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
     BLOCK_OUT: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     token = tl.program_id(axis=0)
     pid_out = tl.program_id(axis=1)
+    pid_split = tl.program_id(axis=2)
 
     out_offsets = pid_out * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
     out_mask = out_offsets < OUT_DIM
@@ -59,7 +62,11 @@ def _q8_gemv_kernel(
 
     acc = tl.zeros([BLOCK_OUT], dtype=tl.float32)
 
-    for block_idx in range(NUM_BLOCKS):
+    blocks_per_split = (NUM_BLOCKS + NUM_SPLITS - 1) // NUM_SPLITS
+    block_start = pid_split * blocks_per_split
+    block_end = tl.minimum(block_start + blocks_per_split, NUM_BLOCKS)
+
+    for block_idx in range(block_start, block_end):
         scales = tl.load(
             scales_ptr + out_offsets * stride_scale_out + block_idx,
             mask=out_mask,
@@ -83,7 +90,10 @@ def _q8_gemv_kernel(
         )
 
     tl.store(
-        out_ptr + token * stride_out_row + out_offsets,
+        out_ptr
+        + pid_split * stride_split
+        + token * stride_out_row
+        + out_offsets,
         acc,
         mask=out_mask,
     )
@@ -93,12 +103,18 @@ def q8_gemv(
     x: torch.Tensor,
     scales: torch.Tensor,
     quants: torch.Tensor,
+    *,
+    splits: int | None = None,
 ) -> torch.Tensor:
     """``out = dequantize(scales, quants) @ x`` per token row.
 
     ``x: [T, in]`` FP16/BF16/FP32 CUDA (contiguous last dim);
     ``scales: [out, in/32]`` FP16; ``quants: [out, in/32, 32]`` int8.
     Returns FP32 ``[T, out]``.
+
+    ``splits`` partitions the reduction (K) dimension across programs;
+    ``None`` auto-selects 8 splits for T=1, 4 for T<=8, else 1 (measured
+    decode-favourable; large batches should prefer dequantized GEMM).
     """
     _validate_inputs(x, scales, quants)
 
@@ -106,28 +122,44 @@ def q8_gemv(
     out_dim = scales.shape[0]
     num_blocks = scales.shape[1]
 
-    output = torch.empty(
-        (num_tokens, out_dim), device=x.device, dtype=torch.float32
+    if splits is None:
+        splits = 8 if num_tokens == 1 else 4 if num_tokens <= 8 else 1
+    if splits <= 0:
+        raise ValueError(f"splits must be positive, received {splits}")
+    splits = min(splits, num_blocks)
+
+    partials = torch.empty(
+        (splits, num_tokens, out_dim),
+        device=x.device,
+        dtype=torch.float32,
     )
-    grid = (num_tokens, triton.cdiv(out_dim, _BLOCK_OUT))
+    grid = (
+        num_tokens,
+        triton.cdiv(out_dim, _BLOCK_OUT),
+        splits,
+    )
     _q8_gemv_kernel[grid](
         x,
         scales,
         quants,
-        output,
+        partials,
         x.stride(0),
         scales.stride(0),
         quants.stride(0),
         quants.stride(1),
-        output.stride(0),
+        partials.stride(1),
+        partials.stride(0),
         IN_DIM=in_dim,
         OUT_DIM=out_dim,
         NUM_BLOCKS=num_blocks,
+        NUM_SPLITS=splits,
         BLOCK_OUT=_BLOCK_OUT,
         BLOCK_K=_BLOCK_K,
         num_warps=_NUM_WARPS,
     )
-    return output
+    if splits == 1:
+        return partials[0]
+    return partials.sum(dim=0)
 
 
 def _validate_inputs(x, scales, quants):

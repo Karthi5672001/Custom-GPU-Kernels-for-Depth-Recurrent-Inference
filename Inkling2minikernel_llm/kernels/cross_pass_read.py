@@ -381,4 +381,301 @@ def _validate_inputs(
         raise ValueError("epsilon must be finite and greater than zero")
 
 
-__all__ = ["cross_pass_read"]
+@triton.jit
+def _cross_stats_kernel(
+    b2_ptr,
+    b3_ptr,
+    query_ptr,
+    ss_partial_ptr,
+    dot_partial_ptr,
+    stride_b2_token,
+    stride_b3_token,
+    stride_query_stream,
+    NUM_CHUNKS: tl.constexpr,
+    HIDDEN_SIZE: tl.constexpr,
+    BLOCK_CHUNK: tl.constexpr,
+    BLOCK_STREAMS: tl.constexpr,
+):
+    token = tl.program_id(axis=0)
+    chunk_idx = tl.program_id(axis=1)
+    stream_offsets = tl.arange(0, BLOCK_STREAMS)
+
+    chunk_offsets = chunk_idx * BLOCK_CHUNK + tl.arange(0, BLOCK_CHUNK)
+    chunk_mask = chunk_offsets < HIDDEN_SIZE
+
+    b2_values = tl.load(
+        b2_ptr + token * stride_b2_token + chunk_offsets,
+        mask=chunk_mask,
+        other=0.0,
+    ).to(tl.float32)
+    b3_values = tl.load(
+        b3_ptr + token * stride_b3_token + chunk_offsets,
+        mask=chunk_mask,
+        other=0.0,
+    ).to(tl.float32)
+    query_values = tl.load(
+        query_ptr
+        + stream_offsets[:, None] * stride_query_stream
+        + chunk_offsets[None, :],
+        mask=chunk_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+
+    ss_base = token * (NUM_CHUNKS * 2) + chunk_idx * 2
+    tl.store(ss_partial_ptr + ss_base, tl.sum(b2_values * b2_values, axis=0))
+    tl.store(ss_partial_ptr + ss_base + 1, tl.sum(b3_values * b3_values, axis=0))
+
+    dot_base = token * (NUM_CHUNKS * 8) + chunk_idx * 8
+    tl.store(
+        dot_partial_ptr + dot_base + stream_offsets * 2,
+        tl.sum(query_values * b2_values[None, :], axis=1),
+    )
+    tl.store(
+        dot_partial_ptr + dot_base + stream_offsets * 2 + 1,
+        tl.sum(query_values * b3_values[None, :], axis=1),
+    )
+
+
+@triton.jit
+def _cross_mix_kernel(
+    b2_ptr,
+    b3_ptr,
+    ss_partial_ptr,
+    dot_partial_ptr,
+    messages_ptr,
+    scores_ptr,
+    weights_ptr,
+    stride_b2_token,
+    stride_b3_token,
+    stride_message_token,
+    stride_message_stream,
+    stride_score_token,
+    stride_score_stream,
+    HIDDEN_SIZE: tl.constexpr,
+    NUM_CHUNKS: tl.constexpr,
+    BLOCK_CHUNK: tl.constexpr,
+    BLOCK_STREAMS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    SCORE_SCALE: tl.constexpr,
+    EPSILON: tl.constexpr,
+    RETURN_DEBUG: tl.constexpr,
+):
+    token = tl.program_id(axis=0)
+    chunk_idx = tl.program_id(axis=1)
+    stream_offsets = tl.arange(0, BLOCK_STREAMS)
+    chunk_offsets = tl.arange(0, BLOCK_C)
+    chunk_mask_c = chunk_offsets < NUM_CHUNKS
+
+    ss_tile = tl.load(
+        ss_partial_ptr
+        + token * (NUM_CHUNKS * 2)
+        + chunk_offsets[:, None] * 2
+        + tl.arange(0, 2)[None, :],
+        mask=chunk_mask_c[:, None],
+        other=0.0,
+    )
+    inverse_rms = tl.rsqrt(
+        tl.sum(ss_tile, axis=0) / HIDDEN_SIZE + EPSILON
+    )  # [2]
+
+    dot_tile = tl.load(
+        dot_partial_ptr
+        + token * (NUM_CHUNKS * 8)
+        + chunk_offsets[:, None, None] * 8
+        + stream_offsets[None, :, None] * 2
+        + tl.arange(0, 2)[None, None, :],
+        mask=chunk_mask_c[:, None, None],
+        other=0.0,
+    )  # [BLOCK_C, BLOCK_STREAMS, 2]
+    scores = (
+        tl.sum(dot_tile, axis=0) * inverse_rms[None, :] * SCORE_SCALE
+    )  # [BLOCK_STREAMS, 2]
+
+    max_score = tl.max(scores, axis=1)
+    exp_scores = tl.exp(scores - max_score[:, None])
+    weights = exp_scores / tl.sum(exp_scores, axis=1)[:, None]
+
+    if RETURN_DEBUG and chunk_idx == 0:
+        tl.store(
+            scores_ptr
+            + token * stride_score_token
+            + stream_offsets * stride_score_stream,
+            tl.sum(
+                tl.where(
+                    tl.arange(0, 2)[None, :] == 0, scores, 0.0
+                ),
+                axis=1,
+            ),
+        )
+        tl.store(
+            scores_ptr
+            + token * stride_score_token
+            + stream_offsets * stride_score_stream
+            + 1,
+            tl.sum(
+                tl.where(
+                    tl.arange(0, 2)[None, :] == 1, scores, 0.0
+                ),
+                axis=1,
+            ),
+        )
+        tl.store(
+            weights_ptr
+            + token * stride_score_token
+            + stream_offsets * stride_score_stream,
+            tl.sum(
+                tl.where(
+                    tl.arange(0, 2)[None, :] == 0, weights, 0.0
+                ),
+                axis=1,
+            ),
+        )
+        tl.store(
+            weights_ptr
+            + token * stride_score_token
+            + stream_offsets * stride_score_stream
+            + 1,
+            tl.sum(
+                tl.where(
+                    tl.arange(0, 2)[None, :] == 1, weights, 0.0
+                ),
+                axis=1,
+            ),
+        )
+
+    hidden_offsets = chunk_idx * BLOCK_CHUNK + tl.arange(0, BLOCK_CHUNK)
+    hidden_mask = hidden_offsets < HIDDEN_SIZE
+    b2_values = tl.load(
+        b2_ptr + token * stride_b2_token + hidden_offsets,
+        mask=hidden_mask,
+        other=0.0,
+    ).to(tl.float32)
+    b3_values = tl.load(
+        b3_ptr + token * stride_b3_token + hidden_offsets,
+        mask=hidden_mask,
+        other=0.0,
+    ).to(tl.float32)
+
+    src_offsets = tl.arange(0, 2)
+    w_b2 = tl.sum(
+        tl.where(src_offsets[None, :] == 0, weights, 0.0), axis=1
+    )
+    w_b3 = tl.sum(
+        tl.where(src_offsets[None, :] == 1, weights, 0.0), axis=1
+    )
+    inv_b2 = tl.sum(
+        tl.where(src_offsets == 0, inverse_rms, 0.0), axis=0
+    )
+    inv_b3 = tl.sum(
+        tl.where(src_offsets == 1, inverse_rms, 0.0), axis=0
+    )
+
+    message_tile = (
+        (w_b2 * inv_b2)[:, None] * b2_values[None, :]
+        + (w_b3 * inv_b3)[:, None] * b3_values[None, :]
+    )
+    tl.store(
+        messages_ptr
+        + token * stride_message_token
+        + stream_offsets[:, None] * stride_message_stream
+        + hidden_offsets[None, :],
+        message_tile,
+        mask=hidden_mask[None, :],
+    )
+
+
+def cross_pass_read_chunked(
+    previous_b2: torch.Tensor,
+    previous_b3: torch.Tensor,
+    queries: torch.Tensor,
+    epsilon: float = 1e-6,
+    *,
+    return_debug: bool = False,
+    chunk_size: int = 512,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Chunk-parallel cross-pass read (stats kernel + mix kernel).
+
+    Parallelism is ``T * ceil(D/chunk_size)`` programs per pass instead
+    of ``T``.  Numerics match `cross_pass_read` up to reduction order.
+    """
+    _validate_inputs(previous_b2, previous_b3, queries, epsilon)
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+
+    num_tokens, hidden_size = previous_b2.shape
+    num_chunks = triton.cdiv(hidden_size, chunk_size)
+
+    messages = torch.empty(
+        (num_tokens, NUM_CROSS_PASS_STREAMS, hidden_size),
+        device=previous_b2.device,
+        dtype=previous_b2.dtype,
+    )
+    if return_debug:
+        scores = torch.empty(
+            (num_tokens, NUM_CROSS_PASS_STREAMS, 2),
+            device=previous_b2.device,
+            dtype=torch.float32,
+        )
+        weights = torch.empty_like(scores)
+    else:
+        scores = messages
+        weights = messages
+
+    ss_partial = torch.empty(
+        (num_tokens, num_chunks * 2),
+        device=previous_b2.device,
+        dtype=torch.float32,
+    )
+    dot_partial = torch.empty(
+        (num_tokens, num_chunks * 8),
+        device=previous_b2.device,
+        dtype=torch.float32,
+    )
+
+    grid = (num_tokens, num_chunks)
+    _cross_stats_kernel[grid](
+        previous_b2,
+        previous_b3,
+        queries,
+        ss_partial,
+        dot_partial,
+        previous_b2.stride(0),
+        previous_b3.stride(0),
+        queries.stride(0),
+        NUM_CHUNKS=num_chunks,
+        HIDDEN_SIZE=hidden_size,
+        BLOCK_CHUNK=chunk_size,
+        BLOCK_STREAMS=triton.next_power_of_2(NUM_CROSS_PASS_STREAMS),
+        num_warps=4,
+    )
+    _cross_mix_kernel[grid](
+        previous_b2,
+        previous_b3,
+        ss_partial,
+        dot_partial,
+        messages,
+        scores,
+        weights,
+        previous_b2.stride(0),
+        previous_b3.stride(0),
+        messages.stride(0),
+        messages.stride(1),
+        scores.stride(0) if return_debug else 1,
+        scores.stride(1) if return_debug else 1,
+        HIDDEN_SIZE=hidden_size,
+        NUM_CHUNKS=num_chunks,
+        BLOCK_CHUNK=chunk_size,
+        BLOCK_STREAMS=triton.next_power_of_2(NUM_CROSS_PASS_STREAMS),
+        BLOCK_C=triton.next_power_of_2(num_chunks),
+        SCORE_SCALE=1.0 / math.sqrt(hidden_size),
+        EPSILON=float(epsilon),
+        RETURN_DEBUG=return_debug,
+        num_warps=4,
+    )
+
+    if return_debug:
+        return messages, scores, weights
+    return messages
+
+
+__all__ = ["cross_pass_read", "cross_pass_read_chunked"]

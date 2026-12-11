@@ -336,21 +336,34 @@ def test_kernel_mode_matches_reference_mode_all_48_visits():
     assert len(kernel_records) == len(reference_records) == 48
     for ref_record, kern_record in zip(reference_records, kernel_records):
         assert kern_record.visit == ref_record.visit
-        torch.testing.assert_close(
-            kern_record.attention.packed_qkv,
-            ref_record.attention.packed_qkv,
-            rtol=2e-2,
-            atol=2e-2,
-        )
+        # Kernel mode at T=1 uses the fused QKV+postprocess path, whose
+        # packed_qkv holds post-processed values; compare processed
+        # Q/K/V directly and packed only self-consistently.
         torch.testing.assert_close(
             kern_record.moe.moe_input,
             ref_record.moe.moe_input,
             rtol=2e-2,
             atol=2e-2,
         )
+        for kern_tensor, ref_tensor in (
+            (kern_record.attention.q, ref_record.attention.q),
+            (kern_record.attention.k, ref_record.attention.k),
+            (kern_record.attention.v, ref_record.attention.v),
+        ):
+            torch.testing.assert_close(
+                kern_tensor, ref_tensor, rtol=2e-2, atol=2e-2
+            )
+        rebuilt_packed = torch.cat(
+            [
+                kern_record.attention.q.reshape(1, -1),
+                kern_record.attention.k.reshape(1, -1),
+                kern_record.attention.v.reshape(1, -1),
+            ],
+            dim=1,
+        )
         torch.testing.assert_close(
-            kern_record.attention.q,
-            ref_record.attention.q,
-            rtol=2e-2,
-            atol=2e-2,
+            kern_record.attention.packed_qkv,
+            rebuilt_packed,
+            rtol=0.0,
+            atol=0.0,
         )
