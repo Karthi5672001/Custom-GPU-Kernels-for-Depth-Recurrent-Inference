@@ -184,6 +184,41 @@ def test_moe_batched_cuda_grouped_matches_cpu():
 
 
 @pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA-capable GPU is required",
+)
+@pytest.mark.skipif(
+    not os.environ.get("INKLING_GGUF_PATH"),
+    reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
+)
+def test_moe_cuda_grouped_matches_cpu_and_caches_blocks():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    torch.manual_seed(0)
+    x_cpu = torch.randn(D)
+
+    cpu_model = InklingModelReference(loader, device="cpu")
+    expected = cpu_model._moe(6, x_cpu)
+
+    cuda_model = InklingModelReference(loader, device="cuda")
+    actual = cuda_model._moe(6, x_cpu.cuda())
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=2e-2, atol=5e-2
+    )
+
+    # Second identical call must hit the Q8 block cache (no new loads).
+    original = loader.q8_expert_blocks
+    calls = []
+
+    def counting(name, expert):
+        calls.append((name, expert))
+        return original(name, expert)
+
+    loader.q8_expert_blocks = counting
+    cuda_model._moe(6, x_cpu.cuda())
+    assert calls == []
+
+
+@pytest.mark.skipif(
     not os.environ.get("INKLING_GGUF_PATH"),
     reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
 )

@@ -119,6 +119,7 @@ class InklingModelReference:
         device="cpu",
         rounding="fp32",
         expert_cache_size: int = 64,
+        q8_cache_bytes: int = 4 * 1024**3,
     ):
         if rounding not in ("fp32", "bf16"):
             raise ValueError(
@@ -130,6 +131,12 @@ class InklingModelReference:
         self._expert_cache_size = expert_cache_size
         self._expert_cache: OrderedDict[
             tuple[int, str, int], torch.Tensor
+        ] = OrderedDict()
+        # Resident Q8 expert blocks (scales+quants on device), byte-budgeted.
+        self._q8_cache_bytes = q8_cache_bytes
+        self._q8_cache_current = 0
+        self._q8_block_cache: OrderedDict[
+            tuple[int, int], tuple[torch.Tensor, ...]
         ] = OrderedDict()
         # Full-layer Q8 blocks for the grouped expert GEMM (prefill path):
         # layer -> (gate_up scales/quants, down scales/quants) on device.
@@ -277,7 +284,86 @@ class InklingModelReference:
             gain @ gate
         ) * message
 
+    def _get_expert_blocks(self, layer: int, expert: int):
+        """Cached on-device Q8 blocks for one expert (both matrices)."""
+        key = (layer, expert)
+        cached = self._q8_block_cache.get(key)
+        if cached is not None:
+            self._q8_block_cache.move_to_end(key)
+            return cached
+        gu_scales, gu_quants = self._loader.q8_expert_blocks(
+            f"blk.{layer}.ffn_gate_up_exps.weight", expert
+        )
+        dn_scales, dn_quants = self._loader.q8_expert_blocks(
+            f"blk.{layer}.ffn_down_exps.weight", expert
+        )
+        blocks = tuple(
+            t.to(device=self._device)
+            for t in (gu_scales, gu_quants, dn_scales, dn_quants)
+        )
+        entry_bytes = sum(
+            t.numel() * t.element_size() for t in blocks
+        )
+        self._q8_block_cache[key] = blocks
+        self._q8_cache_current += entry_bytes
+        while self._q8_cache_current > self._q8_cache_bytes and (
+            len(self._q8_block_cache) > 1
+        ):
+            _, evicted = self._q8_block_cache.popitem(last=False)
+            self._q8_cache_current -= sum(
+                t.numel() * t.element_size() for t in evicted
+            )
+        return blocks
+
+    def _moe_cuda_single(self, layer: int, x: torch.Tensor) -> torch.Tensor:
+        """Single-token MoE via resident Q8 blocks + grouped GEMM."""
+        layout = self.layout
+        router = self._layer_weight(layer, "ffn_gate_inp")
+        bias = self._weight(f"blk.{layer}.exp_probs_b.bias")
+        scores = torch.sigmoid(router @ x)
+        chosen = torch.topk(scores + bias, layout.experts_per_token).indices
+        chosen_scores = scores[chosen]
+        weights = chosen_scores / (
+            chosen_scores.sum() + ROUTING_EPSILON
+        ) * layout.route_scale
+
+        # Compact the chosen experts (sorted unique) and remap ids to
+        # compact positions; the grouped kernel indexes blocks by id.
+        present = torch.unique(chosen, sorted=True)
+        compact_ids = torch.searchsorted(present, chosen)
+        blocks_by_expert = {
+            int(e): self._get_expert_blocks(layer, int(e))
+            for e in present.tolist()
+        }
+        ordered_blocks = [blocks_by_expert[int(e)] for e in present.tolist()]
+        gu_scales = torch.stack([b[0] for b in ordered_blocks])
+        gu_quants = torch.stack([b[1] for b in ordered_blocks])
+        gate_up = q8_grouped_expert_gemm(
+            x.unsqueeze(0), compact_ids.unsqueeze(0), gu_scales, gu_quants
+        )[0]
+        gate_up = self._round(gate_up)
+        gate, up = torch.split(gate_up, layout.expert_intermediate, dim=-1)
+        activation = (
+            torch.tanh(gate / layout.gate_softcap) * layout.gate_softcap
+            * torch.sigmoid(gate)
+            * torch.tanh(up / layout.up_softcap) * layout.up_softcap
+        )
+        activation = self._round(activation)
+
+        dn_scales = torch.stack([b[2] for b in ordered_blocks])
+        dn_quants = torch.stack([b[3] for b in ordered_blocks])
+        down_out = q8_grouped_expert_gemm(
+            activation,
+            compact_ids.reshape(-1, 1),
+            dn_scales,
+            dn_quants,
+        ).reshape(-1, layout.hidden)
+        down_out = self._round(down_out)
+        return self._round((weights.unsqueeze(-1) * down_out).sum(dim=0))
+
     def _moe(self, layer: int, x: torch.Tensor) -> torch.Tensor:
+        if x.is_cuda:
+            return self._moe_cuda_single(layer, x)
         layout = self.layout
         router = self._layer_weight(layer, "ffn_gate_inp")
         bias = self._weight(f"blk.{layer}.exp_probs_b.bias")

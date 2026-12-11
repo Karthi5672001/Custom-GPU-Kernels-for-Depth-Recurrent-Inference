@@ -452,6 +452,12 @@ With the Q8_0 GGUF present and authoritative sources fetched
   plus small intermediate traffic at T=1 — not justified against the
   implementation risk now that graphs exist. Revisit only if a
   profile shows gaps dominating.
+* Per-token expert IO killed on the decode path: Q8 expert blocks are
+  memmap-sliced and cached on-device (byte-budgeted LRU, 4 GiB default
+  ≈ 507 experts) and fed to the grouped GEMM; port decode went
+  7.7 s/token (per-token disk slice loads) -> 3.8 s (FP32 slice cache)
+  -> **1.9 s/token** (Q8 block cache). Remaining decode cost is cache
+  misses (new experts per token) + torch-op overhead in the port.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
@@ -470,10 +476,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **431 passed, 10 skipped** (real-file smoke/wiring/
+Result (GPU venv): **432 passed, 11 skipped** (real-file smoke/wiring/
 prefill/residency tests skip unless `INKLING_GGUF_PATH` is set; all
 pass against the downloaded Q8_0 file). Under the CPU-only system
-Python the same run gives 216 passed / 225 skipped (CUDA kernel tests
+Python the same run gives 217 passed / 226 skipped (CUDA kernel tests
 skip).
 
 The tests also pass when launched from the repository root with:
