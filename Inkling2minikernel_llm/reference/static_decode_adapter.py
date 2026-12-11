@@ -124,6 +124,18 @@ class StaticDecodeAdapter:
             self._conv_buf[slot, kind, :, :channels].copy_(hist.float())
         self.set_position(port._position)
 
+    def _proj_r(self, x, weight):
+        """``_round(_proj(x, W))`` with the redundant cast pair elided.
+
+        In bf16 mode the listed weights are BF16: ``_proj`` already
+        returns BF16-valued FP32 (matmul in BF16, cast out), so the
+        following ``_round`` (to(bf16).float()) is value-identity and
+        only launches cast kernels.  Composition is bit-identical.
+        """
+        if weight.dtype == torch.bfloat16:
+            return (x.to(torch.bfloat16) @ weight.T).float()
+        return self._port._round(self._port._proj(x, weight))
+
     # -- static short convolution (mirrors port._short_conv) ----------
     def _short_conv_static(self, slot, name, x, taps, dynamic=None):
         port = self._port
@@ -175,7 +187,7 @@ class StaticDecodeAdapter:
                 )
             )
         else:
-            q = port._round(port._proj(q_in, port._layer_weight(layer, "attn_q"))).view(
+            q = self._proj_r(q_in, port._layer_weight(layer, "attn_q")).view(
                 heads, dim
             )
             q = port._round(
@@ -183,8 +195,8 @@ class StaticDecodeAdapter:
             )
         q = port._round(q * tau)
 
-        rel = port._round(
-            port._proj(q_in, port._layer_weight(layer, "attn_rel"))
+        rel = self._proj_r(
+            q_in, port._layer_weight(layer, "attn_rel")
         ).view(heads, layout.relative_length)
         rel = port._round(
             _l2_clip(
@@ -195,12 +207,12 @@ class StaticDecodeAdapter:
         rel = port._round(rel * tau)
 
         sink = port._round(port._layer_weight(layer, "attn_sink_proj") @ q_in)
-        gate = port._round(port._proj(q_in, port._layer_weight(layer, "attn_gate")))
+        gate = self._proj_r(q_in, port._layer_weight(layer, "attn_gate"))
 
         convolved = []
         for x_in, kind in ((k_in, "k"), (v_in, "v")):
-            projected = port._round(
-                port._proj(x_in, port._layer_weight(layer, f"attn_{kind}"))
+            projected = self._proj_r(
+                x_in, port._layer_weight(layer, f"attn_{kind}")
             )
             dynamic = None
             if not sliding:
@@ -239,8 +251,8 @@ class StaticDecodeAdapter:
         gated = port._round(
             context.reshape(heads * dim) * torch.sigmoid(gate)
         )
-        attn_projected = port._round(
-            port._proj(gated, port._layer_weight(layer, "attn_output"))
+        attn_projected = self._proj_r(
+            gated, port._layer_weight(layer, "attn_output")
         )
         return self._short_conv_static(
             slot,
@@ -371,3 +383,4 @@ class GraphedAssembledDecoder:
 
 
 __all__ = ["StaticDecodeAdapter", "GraphedAssembledDecoder"]
+

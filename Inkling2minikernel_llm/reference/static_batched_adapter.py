@@ -110,7 +110,7 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
                 )
             )
         else:
-            q = port._round(port._proj(q_in, port._layer_weight(layer, "attn_q"))).view(
+            q = self._proj_r(q_in, port._layer_weight(layer, "attn_q")).view(
                 count, heads, dim
             )
             q = port._round(
@@ -118,8 +118,8 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
             )
         q = port._round(q * tau.view(count, 1, 1))
 
-        rel = port._round(
-            port._proj(q_in, port._layer_weight(layer, "attn_rel"))
+        rel = self._proj_r(
+            q_in, port._layer_weight(layer, "attn_rel")
         ).view(count, heads, layout.relative_length)
         rel = port._round(
             _l2_clip(
@@ -130,12 +130,12 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         rel = port._round(rel * tau.view(count, 1, 1))
 
         sink = port._round(q_in @ port._layer_weight(layer, "attn_sink_proj").T)
-        gate = port._round(port._proj(q_in, port._layer_weight(layer, "attn_gate")))
+        gate = self._proj_r(q_in, port._layer_weight(layer, "attn_gate"))
 
         convolved = []
         for x_in, kind in ((k_in, "k"), (v_in, "v")):
-            projected = port._round(
-                port._proj(x_in, port._layer_weight(layer, f"attn_{kind}"))
+            projected = self._proj_r(
+                x_in, port._layer_weight(layer, f"attn_{kind}")
             )
             dynamic = None
             if not sliding:
@@ -181,8 +181,8 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         gated = port._round(
             context.reshape(count, heads * dim) * torch.sigmoid(gate)
         )
-        attn_projected = port._round(
-            port._proj(gated, port._layer_weight(layer, "attn_output"))
+        attn_projected = self._proj_r(
+            gated, port._layer_weight(layer, "attn_output")
         )
         return self._short_conv_batched_static(
             slot,
@@ -362,3 +362,4 @@ class GraphedBatchedPrefill:
 
 
 __all__ = ["StaticBatchedAdapter", "GraphedBatchedPrefill"]
+
