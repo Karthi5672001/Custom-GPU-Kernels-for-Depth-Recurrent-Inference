@@ -634,6 +634,25 @@ With the Q8_0 GGUF present and authoritative sources fetched
   not the dominant cost there -- absolute time also rose vs the
   short-context bench, likely sustained-load clocks). Default is a
   single bucket; bucket-crossing correctness covered by test.
+* Performance batch (measured): wide-tile static Q8 GEMV (256-elem
+  iterations) 80->31.7 us gate_up / 30->21 us down under rotating
+  experts, and now beats the grouped wrapper at T=128 too (1083 vs
+  1592 us event-loop); adapter reuses executor fused-QKV q (attn_q_clip
+  applied adapter-side; exact when clips inactive, verified 3e-5
+  pre-scale); graphed batched prefill (static batched adapter +
+  capturable GEMM) 96 tok/s vs 14 eager in-session (both
+  throttle-affected; argmax agreement 96.7%); grouped-GEMM dispatch
+  BLOCK_TOKENS=64 for T>=256 (sweep 1.7-1.8x @T=512); round-elision at
+  adapter projection sites (bit-identical); final logits computed
+  inside the decode graph; attention window-skip (in-kernel for
+  decode, host SEQ_START for prefill; 3.52x at S=8192 sliding).
+  Graphed decode at tokens 260-300: 23.3 ms/token single-4096.
+  N-gram speculative decoding (verified batched chunks, snapshot
+  rollback): exact vs same-path sequential greedy (test), bench after
+  130-token warm history: 42.2s vs 84.8s sequential for 64 tokens
+  (2.0x, acceptance 45/48 drafts, 1 rounding flip vs size-1 path);
+  absolute rates depressed by sustained-load clocks in-session.
+  KV-cache quantization deferred (accuracy/long-context only).
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess

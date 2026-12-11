@@ -1,0 +1,2 @@
+warm_tokens,measure_tokens,sequential_s,sequential_tok_per_s,speculative_s,speculative_tok_per_s,speedup,rounds,draft_proposed,draft_accepted,token_agree
+128,64,84.801,0.8,42.215,1.5,2.009,22,48,45,63

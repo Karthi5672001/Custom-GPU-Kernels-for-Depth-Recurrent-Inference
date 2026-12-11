@@ -316,9 +316,47 @@ class GraphedBatchedPrefill:
         graph = FullScheduleGraph(self._executor, v0)
         self._graphs[count] = (graph, adapter.last_ffn_out)
 
+    def ensure_graphs(self, sizes) -> None:
+        """Build graphs for chunk sizes (call before any forward runs;
+        capture warmups pollute adapter state)."""
+        for size in sizes:
+            if size not in self._graphs:
+                self._build_graph(int(size))
+
+    def _forward_chunk(self, toks, start: int) -> torch.Tensor:
+        """Forward one chunk at absolute position ``start``.
+
+        Returns logits [len(toks), vocab]; adapter state advances to
+        ``start + len(toks)``.  Graph for len(toks) must pre-exist.
+        """
+        port = self._port
+        adapter = self._adapter
+        count = len(toks)
+        if count not in self._graphs:
+            raise ValueError(
+                f"no graph for chunk size {count}; call ensure_graphs first"
+            )
+        v0 = torch.stack(
+            [port.embedding_row_normed(t) for t in toks], dim=0
+        ).to(torch.bfloat16)
+        adapter.set_chunk_position(start, count)
+        graph, ffn_ref = self._graphs[count]
+        adapter.last_ffn_out = ffn_ref
+        records, bank = graph.replay(v0)
+        final_hidden = (
+            records[-1].moe.current_sources[:, -1].float() + ffn_ref
+        )
+        stack = [bank.v0, *[b for b in bank.completed_blocks[:3]]]
+        final_mix = port._block_mix_batched(
+            stack,
+            final_hidden,
+            port._weight("output_res_query.weight").reshape(1, -1),
+            port.layout.norm_eps,
+        )[:, 0]
+        return port._logits_from_final_batched(final_mix)
+
     def prefill(self, token_ids) -> torch.Tensor:
         """Prefill a fresh sequence; returns logits [len, vocab]."""
-        port = self._port
         adapter = self._adapter
         token_ids = [int(t) for t in token_ids]
         if not token_ids:
@@ -332,32 +370,12 @@ class GraphedBatchedPrefill:
         ]
         # Build any missing chunk graphs BEFORE running chunks (their
         # warmups pollute adapter state; reset afterwards).
-        for _, toks in chunks:
-            if len(toks) not in self._graphs:
-                self._build_graph(len(toks))
+        self.ensure_graphs({len(toks) for _, toks in chunks})
         adapter.reset_sequence()
 
-        outputs = []
-        for start, toks in chunks:
-            count = len(toks)
-            v0 = torch.stack(
-                [port.embedding_row_normed(t) for t in toks], dim=0
-            ).to(torch.bfloat16)
-            adapter.set_chunk_position(start, count)
-            graph, ffn_ref = self._graphs[count]
-            adapter.last_ffn_out = ffn_ref
-            records, bank = graph.replay(v0)
-            final_hidden = (
-                records[-1].moe.current_sources[:, -1].float() + ffn_ref
-            )
-            stack = [bank.v0, *[b for b in bank.completed_blocks[:3]]]
-            final_mix = port._block_mix_batched(
-                stack,
-                final_hidden,
-                port._weight("output_res_query.weight").reshape(1, -1),
-                port.layout.norm_eps,
-            )[:, 0]
-            outputs.append(port._logits_from_final_batched(final_mix))
+        outputs = [
+            self._forward_chunk(toks, start) for start, toks in chunks
+        ]
         return torch.cat(outputs, dim=0)
 
 
