@@ -40,9 +40,10 @@ From this directory, with the GPU venv (`C:\Users\Karthi\triton-venv`):
 python -m pytest -q
 ```
 
-Current status: **365 passed** on GPU (RTX 5090, torch 2.15.0+cu134),
-plus a validated FP32 model port matching the splash NumPy oracle on
-the real Q8_0 GGUF (max logit diff 3e-5).
+Current status: **366 passed** on GPU (RTX 5090, torch 2.15.0+cu134),
+plus a validated FP32 model port (decode + batched prefill, executor
+adapter) matching the splash NumPy oracle on the real Q8_0 GGUF
+(max logit diff 3e-5).
 The reference/state tests also run on CPU (CUDA kernel tests skip).
 
 This project uses flat top-level packages rooted here (`loop/`,

@@ -400,9 +400,16 @@ With the Q8_0 GGUF present and authoritative sources fetched
   shows gradual few-ULP divergence growth over 48 applications
   (accumulation-order rounding flips), not a single-point error;
   treat BF16 mode as approximate. FP32 mode remains the exact oracle.
-* Remaining gaps: prefill is decode-loop (exact, slow); llama.cpp
-  binary oracle not located on this machine (splash NumPy oracle
-  used instead).
+* Batched prefill (`prefill()` + batched application halves) now
+  shares caches/positions with decode; env-gated test proves prefill
+  logits == decode-loop logits, and executor batched adapter traces/
+  logits == prefill. FP32 oracle re-verified after refactor
+  (max diff 3.1e-5, unchanged). LM Studio's bundled llama-server is
+  an engine-plugin binary (not standalone-runnable; oldest avx2
+  build also lacks inkling2_loop), so splash remains the oracle.
+* Remaining gaps: llama.cpp binary oracle would require building
+  llama.cpp from source; BF16 rounding residuals are accumulation
+  order (documented above).
 
 ## Tests
 
@@ -413,10 +420,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **365 passed, 3 skipped** (real-file smoke/wiring
-tests skip unless `INKLING_GGUF_PATH` is set; all pass against the
-downloaded Q8_0 file). Under the CPU-only system Python the same run
-gives 210 passed / 158 skipped (CUDA kernel tests skip).
+Result (GPU venv): **366 passed, 5 skipped** (real-file smoke/wiring/
+prefill tests skip unless `INKLING_GGUF_PATH` is set; all pass against
+the downloaded Q8_0 file). Under the CPU-only system Python the same
+run gives 211 passed / 160 skipped (CUDA kernel tests skip).
 
 The tests also pass when launched from the repository root with:
 

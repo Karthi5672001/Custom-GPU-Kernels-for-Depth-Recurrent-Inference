@@ -390,8 +390,7 @@ class InklingModelReference:
             attn_projected,
             self._layer_weight(layer, "attn_post_conv"),
         )
-        if self.record_trace:
-            self.trace.append((slot, attn_out.clone(), None))
+        self._trace_attn(slot, attn_out)
         return attn_out
 
     def _ffn_core(self, slot, layer, moe_input):
@@ -402,14 +401,422 @@ class InklingModelReference:
             moe_out,
             self._layer_weight(layer, "ffn_post_conv"),
         )
-        if self.record_trace:
-            for idx in range(len(self.trace) - 1, -1, -1):
-                if self.trace[idx][0] == slot and self.trace[idx][2] is None:
-                    self.trace[idx] = (slot, self.trace[idx][1], ffn_out.clone())
-                    break
-            else:
-                self.trace.append((slot, None, ffn_out.clone()))
+        self._trace_ffn(slot, ffn_out)
         return ffn_out
+
+    def _trace_attn(self, slot, attn_out):
+        if self.record_trace:
+            self.trace.append((slot, attn_out.clone(), None))
+
+    def _trace_ffn(self, slot, ffn_out):
+        if not self.record_trace:
+            return
+        for idx in range(len(self.trace) - 1, -1, -1):
+            if self.trace[idx][0] == slot and self.trace[idx][2] is None:
+                self.trace[idx] = (slot, self.trace[idx][1], ffn_out.clone())
+                return
+        self.trace.append((slot, None, ffn_out.clone()))
+
+    # -- batched (prefill) primitives --------------------------------------
+    def _block_mix_batched(self, states, current, queries, eps=_MIX_EPSILON):
+        normed = _unweighted_norm(
+            torch.stack([*states, current], dim=1), eps
+        )
+        scores = torch.einsum(
+            "bsd,qd->bsq", normed, queries
+        ) / math.sqrt(current.shape[-1])
+        weights = torch.softmax(scores, dim=1)
+        return torch.einsum("bsq,bsd->bqd", weights, normed)
+
+    def _gate_batched(self, x, message, down, forget, gain, eps):
+        joined = self._round(
+            torch.cat(
+                (_unweighted_norm(x, eps), _unweighted_norm(message, eps)),
+                dim=-1,
+            )
+        )
+        gate = self._round(joined @ down.T)
+        return (1.0 - torch.tanh(gate @ forget.T)) * x + torch.tanh(
+            gate @ gain.T
+        ) * message
+
+    def _short_conv_batched(self, slot, name, x, taps, dynamic=None):
+        width = taps.shape[-1]
+        key = (slot, name)
+        history = self._conv_hist.get(key)
+        if history is None:
+            history = torch.zeros(
+                (width - 1, x.shape[-1]),
+                device=x.device,
+                dtype=torch.float32,
+            )
+        window = torch.cat((history, x), dim=0)
+        count, channels = x.shape
+        out = torch.zeros_like(x)
+        for lag in range(width):
+            rows = window[width - 1 - lag : width - 1 - lag + count]
+            if dynamic is not None:
+                group = channels // dynamic.shape[1]
+                tap = taps[:, width - 1 - lag].unsqueeze(0) + dynamic[
+                    :, :, lag
+                ].repeat_interleave(group, dim=1)
+                out = out + tap * rows
+            else:
+                out = out + taps[:, width - 1 - lag] * rows
+        terms = 2 * width + 1 if dynamic is not None else width + 1
+        self._conv_hist[key] = window[-3:]
+        return self._round((out + x) / math.sqrt(terms))
+
+    def _moe_batched(self, layer: int, x: torch.Tensor) -> torch.Tensor:
+        layout = self.layout
+        router = self._layer_weight(layer, "ffn_gate_inp")
+        bias = self._weight(f"blk.{layer}.exp_probs_b.bias")
+        scores = torch.sigmoid(x @ router.T)
+        chosen = torch.topk(
+            scores + bias, layout.experts_per_token, dim=-1
+        ).indices
+        chosen_scores = torch.gather(scores, 1, chosen)
+        weights = chosen_scores / (
+            chosen_scores.sum(dim=-1, keepdim=True) + ROUTING_EPSILON
+        ) * layout.route_scale
+
+        out = torch.zeros_like(x)
+        for expert_idx in torch.unique(chosen).tolist():
+            rows_mask = chosen == expert_idx
+            row_idx, slot_idx = torch.nonzero(rows_mask, as_tuple=True)
+            gate_up = self._expert_weight(layer, "ffn_gate_up_exps", expert_idx)
+            down = self._expert_weight(layer, "ffn_down_exps", expert_idx)
+            gate, up = torch.split(
+                self._round(x[row_idx] @ gate_up.T),
+                layout.expert_intermediate,
+                dim=-1,
+            )
+            activation = (
+                torch.tanh(gate / layout.gate_softcap) * layout.gate_softcap
+                * torch.sigmoid(gate)
+                * torch.tanh(up / layout.up_softcap) * layout.up_softcap
+            )
+            expert_out = self._round(down @ self._round(activation).T).T
+            out[row_idx] += weights[row_idx, slot_idx].unsqueeze(-1) * expert_out
+        return self._round(out)
+
+    def _attention_core_batched(self, slot, layer, inputs, position_start):
+        layout = self.layout
+        eps = layout.norm_eps
+        sliding = layout.sliding[layer]
+        heads, kv_heads, dim = (
+            layout.heads,
+            layout.kv_heads,
+            layout.head_dim,
+        )
+        q_in, k_in, v_in = inputs
+        count = q_in.shape[0]
+        positions_row = torch.arange(
+            position_start, position_start + count, device=q_in.device
+        )
+
+        if sliding:
+            tau = torch.ones(count, device=q_in.device)
+        else:
+            ratios = (positions_row.float() + 1) / layout.log_scale_floor
+            tau = 1.0 + layout.log_scale_alpha * torch.log(
+                torch.clamp(ratios, min=1.0)
+            )
+
+        q = self._round(q_in @ self._layer_weight(layer, "attn_q").T).view(
+            count, heads, dim
+        )
+        q = self._round(
+            _l2_clip(q * self._layer_weight(layer, "attn_q_clip"), layout.qk_clip)
+        )
+        q = self._round(q * tau.view(count, 1, 1))
+
+        rel = self._round(
+            q_in @ self._layer_weight(layer, "attn_rel").T
+        ).view(count, heads, layout.relative_length)
+        rel = self._round(
+            _l2_clip(
+                rel * self._layer_weight(layer, "attn_rel_clip"),
+                layout.relative_clip,
+            )
+        )
+        rel = self._round(rel * tau.view(count, 1, 1))
+
+        sink = self._round(q_in @ self._layer_weight(layer, "attn_sink_proj").T)
+        gate = self._round(q_in @ self._layer_weight(layer, "attn_gate").T)
+
+        convolved = []
+        for x_in, kind in ((k_in, "k"), (v_in, "v")):
+            projected = self._round(
+                x_in @ self._layer_weight(layer, f"attn_{kind}").T
+            )
+            dynamic = None
+            if not sliding:
+                dynamic = self._round(
+                    x_in
+                    @ self._layer_weight(layer, f"attn_{kind}_conv_proj").T
+                ).view(count, kv_heads, layout.conv_taps)
+            conv_out = self._short_conv_batched(
+                slot,
+                kind,
+                projected,
+                self._layer_weight(layer, f"attn_{kind}_conv"),
+                dynamic,
+            )
+            convolved.append(conv_out.view(count, kv_heads, dim))
+        k = self._round(_l2_clip(convolved[0], layout.qk_clip))
+        v = self._round(_unweighted_norm(convolved[1], eps))
+
+        # Append cache (attend over full concat; store trimmed for SWA).
+        if slot in self._kv:
+            old_pos, old_keys, old_values = self._kv[slot]
+            attend_pos = torch.cat((old_pos, positions_row))
+            attend_keys = torch.cat(
+                (old_keys, k.transpose(0, 1)), dim=1
+            )
+            attend_values = torch.cat(
+                (old_values, v.transpose(0, 1)), dim=1
+            )
+        else:
+            attend_pos = positions_row
+            attend_keys = k.transpose(0, 1)
+            attend_values = v.transpose(0, 1)
+        if sliding:
+            keep = slice(-(layout.window - 1), None)
+            self._kv[slot] = (
+                attend_pos[keep],
+                attend_keys[:, keep, :],
+                attend_values[:, keep, :],
+            )
+        else:
+            self._kv[slot] = (attend_pos, attend_keys, attend_values)
+
+        group = heads // kv_heads
+        keys_expanded = attend_keys.repeat_interleave(group, dim=0)
+        values_expanded = attend_values.repeat_interleave(group, dim=0)
+        scores = self._round(
+            torch.einsum("bhd,hsd->bhs", q, keys_expanded)
+        )
+        scores = self._round(scores / math.sqrt(dim))
+
+        table = self._layer_weight(layer, "attn_rel_bias")
+        distances = positions_row.unsqueeze(1) - attend_pos.unsqueeze(0)
+        extent = table.shape[0]
+        bias_index = distances.clamp(0, extent - 1)
+        bias = self._round(
+            torch.einsum("bhd,bsd->bhs", rel, table[bias_index])
+        )
+        bias = torch.where(
+            (distances < extent).unsqueeze(1), bias, torch.zeros_like(bias)
+        )
+        scores = self._round(scores + bias)
+
+        visible = distances >= 0
+        if sliding:
+            visible = visible & (distances < layout.window)
+        scores = torch.where(
+            visible.unsqueeze(1), scores, torch.full_like(scores, -float("inf"))
+        )
+        peak = torch.maximum(scores.amax(dim=-1), sink)
+        exp_scores = torch.exp(scores - peak.unsqueeze(-1))
+        exp_scores = torch.where(
+            visible.unsqueeze(1), exp_scores, torch.zeros_like(exp_scores)
+        )
+        denom = exp_scores.sum(dim=-1) + torch.exp(sink - peak)
+        probs = self._round(exp_scores / denom.unsqueeze(-1))
+        context = self._round(
+            torch.einsum("bhs,hsd->bhd", probs, values_expanded)
+        )
+
+        gated = self._round(
+            context.reshape(count, heads * dim) * torch.sigmoid(gate)
+        )
+        attn_projected = self._round(
+            gated @ self._layer_weight(layer, "attn_output").T
+        )
+        attn_out = self._short_conv_batched(
+            slot,
+            "attn",
+            attn_projected,
+            self._layer_weight(layer, "attn_post_conv"),
+        )
+        self._trace_attn(slot, attn_out)
+        return attn_out
+
+    def _ffn_core_batched(self, slot, layer, moe_input):
+        moe_out = self._moe_batched(layer, moe_input)
+        ffn_out = self._short_conv_batched(
+            slot,
+            "ffn",
+            moe_out,
+            self._layer_weight(layer, "ffn_post_conv"),
+        )
+        self._trace_ffn(slot, ffn_out)
+        return ffn_out
+
+    def _application_batched(
+        self, slot, layer, hidden, stack, messages, position_start
+    ):
+        layout = self.layout
+        eps = layout.norm_eps
+        sliding = layout.sliding[layer]
+
+        if layer == 0 or not self._has(layer, "attn_res_query"):
+            inputs = [hidden, hidden, hidden]
+        else:
+            queries = self._layer_weight(layer, "attn_res_query").reshape(
+                -1, layout.hidden
+            )
+            mixed = self._block_mix_batched(stack, hidden, queries, eps)
+            if sliding:
+                inputs = [mixed[:, 0], mixed[:, 0], mixed[:, 0]]
+            else:
+                inputs = [mixed[:, 0], mixed[:, 1], mixed[:, 2]]
+
+        if messages is not None:
+            for j, kind in enumerate(("q", "k", "v")):
+                inputs[j] = self._gate_batched(
+                    inputs[j],
+                    messages[:, j],
+                    self._layer_weight(layer, f"loop_{kind}_ctrl_down"),
+                    self._layer_weight(layer, f"loop_{kind}_ctrl_forget"),
+                    self._layer_weight(layer, f"loop_{kind}_ctrl_gain"),
+                    eps,
+                )
+
+        if sliding:
+            norm_w = self._layer_weight(layer, "attn_norm")
+            inputs = [self._round(_rms_norm(x, norm_w, eps)) for x in inputs]
+        else:
+            inputs = [
+                self._round(
+                    _rms_norm(
+                        x,
+                        self._layer_weight(layer, f"attn_{kind}_inp_norm"),
+                        eps,
+                    )
+                )
+                for x, kind in zip(inputs, ("q", "k", "v"))
+            ]
+
+        attn_out = self._attention_core_batched(
+            slot, layer, tuple(inputs), position_start
+        )
+
+        if layer % layout.block_size == 0:
+            stack = [*stack, hidden]
+            residual = attn_out
+        else:
+            residual = hidden + attn_out
+
+        ffn_mix = self._block_mix_batched(
+            stack,
+            residual,
+            self._layer_weight(layer, "ffn_res_query").reshape(1, -1),
+            eps,
+        )[:, 0]
+        if messages is not None:
+            ffn_mix = self._gate_batched(
+                ffn_mix,
+                messages[:, 3],
+                self._layer_weight(layer, "loop_ffn_ctrl_down"),
+                self._layer_weight(layer, "loop_ffn_ctrl_forget"),
+                self._layer_weight(layer, "loop_ffn_ctrl_gain"),
+                eps,
+            )
+        normed = self._round(
+            _rms_norm(ffn_mix, self._layer_weight(layer, "ffn_norm"), eps)
+        )
+        ffn_out = self._ffn_core_batched(slot, layer, normed)
+        output = self._round(residual + ffn_out)
+        return output, stack
+
+    def _logits_from_final_batched(self, final):
+        layout = self.layout
+        normed = self._round(
+            _rms_norm(
+                final, self._weight("output_norm.weight"), layout.norm_eps
+            )
+        )
+        logits = torch.empty(
+            (final.shape[0], layout.vocabulary),
+            device=self._device,
+            dtype=torch.float32,
+        )
+        chunk = 16384
+        for start in range(0, layout.vocabulary, chunk):
+            stop = min(start + chunk, layout.vocabulary)
+            rows = self._loader.tensor_outer_slice(
+                "output.weight", start, stop
+            ).to(device=self._device, dtype=torch.float32)
+            logits[:, start:stop] = self._round(rows @ normed.T).T
+        return torch.tanh(logits / layout.logit_softcap) * layout.logit_softcap
+
+    def prefill(self, token_ids) -> torch.Tensor:
+        """Batched prefill over a token chunk; returns logits [count, vocab].
+
+        Shares KV/conv caches and position counter with `decode_token`,
+        so prefill followed by decode steps is one continuous sequence.
+        """
+        token_ids = [int(t) for t in token_ids]
+        if not token_ids:
+            raise ValueError("prefill requires at least one token")
+        layout = self.layout
+        eps = layout.norm_eps
+        position_start = self._position
+
+        hidden = torch.stack(
+            [self.embedding_row_normed(t) for t in token_ids], dim=0
+        )
+        stack: list[torch.Tensor] = []
+        slot = 0
+
+        for layer in range(layout.loop_start):
+            hidden, stack = self._application_batched(
+                slot, layer, hidden, stack, None, position_start
+            )
+            slot += 1
+
+        prelude_hidden, prelude_stack = hidden, list(stack)
+        for pass_idx in range(layout.passes):
+            if pass_idx > 0:
+                bank_states = stack[len(prelude_stack) + 1 :]
+                bank_out = hidden
+                hidden, stack = prelude_hidden, list(prelude_stack)
+            for layer in range(layout.loop_start, layout.loop_end):
+                messages = None
+                if pass_idx > 0:
+                    msg_query = self._layer_weight(
+                        layer, "loop_msg_query"
+                    ).reshape(4, layout.hidden)
+                    messages = self._block_mix_batched(
+                        bank_states, bank_out, msg_query, eps
+                    )
+                hidden, stack = self._application_batched(
+                    slot,
+                    layer,
+                    hidden,
+                    stack,
+                    messages,
+                    position_start,
+                )
+                slot += 1
+
+        for layer in range(layout.loop_end, layout.layers):
+            hidden, stack = self._application_batched(
+                slot, layer, hidden, stack, None, position_start
+            )
+            slot += 1
+
+        final = self._block_mix_batched(
+            stack,
+            hidden,
+            self._weight("output_res_query.weight").reshape(1, -1),
+            eps,
+        )[:, 0]
+        logits = self._logits_from_final_batched(final)
+        self._position += len(token_ids)
+        return logits
 
     # -- one application ---------------------------------------------------
     def _application(self, slot, layer, hidden, stack, messages):
@@ -592,36 +999,52 @@ class ExecutorPortAdapter:
     def attention_fn(self, visit, inputs):
         if inputs.input_qkv is None:
             raise ValueError("adapter requires AttentionInputs.input_qkv")
-        if inputs.input_qkv.shape[0] != 1:
-            raise ValueError("adapter supports T=1 executor runs only")
+        if inputs.input_qkv.shape[0] == 1:
+            stream_inputs = tuple(
+                inputs.input_qkv[0, s].float() for s in range(3)
+            )
+            out = self._model._attention_core(
+                visit.visit_index,
+                visit.layer_idx,
+                stream_inputs,
+                self._position,
+            )
+            return out.unsqueeze(0).to(inputs.current_mix.dtype)
         stream_inputs = tuple(
-            inputs.input_qkv[0, s].float() for s in range(3)
+            inputs.input_qkv[:, s].float() for s in range(3)
         )
-        out = self._model._attention_core(
+        out = self._model._attention_core_batched(
             visit.visit_index,
             visit.layer_idx,
             stream_inputs,
             self._position,
         )
-        return out.unsqueeze(0).to(inputs.current_mix.dtype)
+        return out.to(inputs.current_mix.dtype)
 
     def moe_fn(self, visit, inputs):
-        if inputs.moe_input.shape[0] != 1:
-            raise ValueError("adapter supports T=1 executor runs only")
-        ffn_out = self._model._ffn_core(
-            visit.visit_index,
-            visit.layer_idx,
-            inputs.moe_input[0].float(),
-        )
+        count = inputs.moe_input.shape[0]
+        if count == 1:
+            ffn_out = self._model._ffn_core(
+                visit.visit_index,
+                visit.layer_idx,
+                inputs.moe_input[0].float(),
+            )
+            ffn_out = ffn_out.unsqueeze(0)
+        else:
+            ffn_out = self._model._ffn_core_batched(
+                visit.visit_index,
+                visit.layer_idx,
+                inputs.moe_input.float(),
+            )
         if self._model._rounding_mode == "bf16":
-            residual = inputs.current_sources[0, -1].float()
+            residual = inputs.current_sources[:, -1].float()
             delta = self._model._round(residual + ffn_out) - residual
         else:
             delta = ffn_out
         if visit.visit_index == 47:
-            self._position += 1
-            self._model._position += 1
-        return delta.unsqueeze(0).to(inputs.moe_input.dtype)
+            self._position += count
+            self._model._position += count
+        return delta.to(inputs.moe_input.dtype)
 
 
 __all__ = [

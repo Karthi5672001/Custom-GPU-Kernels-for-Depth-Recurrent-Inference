@@ -149,3 +149,55 @@ def test_executor_adapter_matches_monolithic_port():
     torch.testing.assert_close(
         exec_logits, mono_logits, rtol=1e-3, atol=1e-3
     )
+
+
+def test_executor_adapter_batched_matches_prefill():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    tokens = [9707, 1879, 11]
+
+    prefill_model = InklingModelReference(loader, device="cpu")
+    prefill_model.record_trace = True
+    prefill_logits = prefill_model.prefill(tokens)
+
+    exec_model = InklingModelReference(loader, device="cpu")
+    exec_model.record_trace = True
+    adapter = ExecutorPortAdapter(exec_model)
+    msg_queries = load_core_msg_queries(loader)
+    params_by_layer = {
+        layer: _layer_params(loader, layer, msg_queries)
+        for layer in range(24)
+    }
+    executor = LoopExecutor(
+        params_by_layer,
+        adapter.attention_fn,
+        adapter.moe_fn,
+        LoopFeatureFlags(),
+    )
+    v0 = torch.stack(
+        [exec_model.embedding_row_normed(t) for t in tokens], dim=0
+    )
+    records, bank = executor.run_full_schedule(v0)
+
+    assert len(records) == 48
+    assert len(exec_model.trace) == len(prefill_model.trace) == 48
+    for (_, attn_a, ffn_a), (_, attn_b, ffn_b) in zip(
+        prefill_model.trace, exec_model.trace
+    ):
+        torch.testing.assert_close(attn_a, attn_b, rtol=1e-3, atol=1e-4)
+        torch.testing.assert_close(ffn_a, ffn_b, rtol=1e-3, atol=1e-4)
+
+    final_hidden = (
+        records[-1].moe.current_sources[:, -1]
+        + exec_model.trace[-1][2]
+    )
+    stack = [bank.v0, *bank.completed_blocks[:3]]
+    final_mix = exec_model._block_mix_batched(
+        stack,
+        final_hidden,
+        exec_model._weight("output_res_query.weight").reshape(1, -1),
+        exec_model.layout.norm_eps,
+    )[:, 0]
+    exec_logits = exec_model._logits_from_final_batched(final_mix)
+    torch.testing.assert_close(
+        exec_logits, prefill_logits, rtol=1e-3, atol=1e-3
+    )

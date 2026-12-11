@@ -88,9 +88,54 @@ def test_short_convolution_matches_manual():
     torch.testing.assert_close(outputs[1], manual2)
 
 
+def test_short_convolution_batched_matches_sequential():
+    model = object.__new__(InklingModelReference)
+    model._conv_hist = {}
+    model._device = torch.device("cpu")
+    model._rounding_mode = "fp32"
+    model.record_trace = False
+    model.trace = []
+
+    taps = torch.tensor([[1.0, 2.0, 3.0, 4.0], [0.5, -1.0, 0.0, 2.0]])
+    rows = torch.tensor([[1.0, 2.0], [3.0, 4.0], [-1.0, 0.5]])
+
+    batched = model._short_conv_batched(0, "k", rows, taps)
+
+    seq_model = object.__new__(InklingModelReference)
+    seq_model._conv_hist = {}
+    seq_model._device = torch.device("cpu")
+    seq_model._rounding_mode = "fp32"
+    seq_model.record_trace = False
+    seq_model.trace = []
+    sequential = torch.stack(
+        [seq_model._short_conv(0, "k", row, taps) for row in rows]
+    )
+    torch.testing.assert_close(batched, sequential, rtol=0.0, atol=0.0)
+
+
 def test_unweighted_norm_zero_is_zero():
     result = _unweighted_norm(torch.zeros(5), 1e-6)
     assert torch.equal(result, torch.zeros(5))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("INKLING_GGUF_PATH"),
+    reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
+)
+def test_real_checkpoint_prefill_matches_decode_loop():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    tokens = [9707, 1879, 11]
+
+    decode_model = InklingModelReference(loader, device="cpu")
+    decode_logits = decode_model.forward_tokens(tokens)
+
+    prefill_model = InklingModelReference(loader, device="cpu")
+    prefill_logits = prefill_model.prefill(tokens)
+
+    assert prefill_logits.shape == decode_logits.shape
+    torch.testing.assert_close(
+        prefill_logits, decode_logits, rtol=1e-4, atol=1e-4
+    )
 
 
 @pytest.mark.skipif(
