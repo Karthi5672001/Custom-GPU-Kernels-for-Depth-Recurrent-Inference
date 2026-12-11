@@ -1,0 +1,218 @@
+"""Tests for the GGUF loader (synthetic files + optional real-file smoke).
+
+Synthetic GGUFs are written byte-for-byte here (header, alignment
+padding, tensor data) so the parser and Q8_0 dequantizer are tested
+without any real checkpoint.  A smoke test against the real Q8_0 file
+runs only when INKLING_GGUF_PATH is set.
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+
+import pytest
+import torch
+
+from reference.gguf_loader import (
+    GGUFLoader,
+    load_core_msg_queries,
+    load_gate_weights,
+)
+
+D = 2304
+R = 64
+
+
+def _string(text):
+    encoded = text.encode("utf-8")
+    return struct.pack("<Q", len(encoded)) + encoded
+
+
+def _write_gguf(path, tensors, alignment=32):
+    """tensors: list of (name, raw_dims_tuple, type_id, data_bytes)."""
+    header = b"GGUF" + struct.pack("<I", 3)
+    header += struct.pack("<Q", len(tensors))
+    header += struct.pack("<Q", 1)  # one metadata KV
+    header += _string("general.alignment")
+    header += struct.pack("<I", 4)  # UINT32
+    header += struct.pack("<I", alignment)
+
+    offsets = []
+    offset = 0
+    for _, _, _, data in tensors:
+        offsets.append(offset)
+        offset += len(data)
+
+    for (name, dims, type_id, _), tensor_offset in zip(tensors, offsets):
+        header += _string(name)
+        header += struct.pack("<I", len(dims))
+        for dim in dims:
+            header += struct.pack("<Q", dim)
+        header += struct.pack("<I", type_id)
+        header += struct.pack("<Q", tensor_offset)
+
+    padding = (-len(header)) % alignment
+    path.write_bytes(
+        header + b"\x00" * padding + b"".join(t[3] for t in tensors)
+    )
+    return path
+
+
+def _f32_bytes(values):
+    return struct.pack(f"<{len(values)}f", *values)
+
+
+def _small_synthetic(path):
+    tensors = [
+        ("a_f32", (3, 2), 0, _f32_bytes([0, 1, 2, 3, 4, 5])),
+        ("c_bf16", (2,), 30, struct.pack("<HH", 0x3F80, 0x4000)),
+    ]
+    # Q8_0: one block, scale 0.5, quants -16..15
+    quants = bytes((q & 0xFF) for q in range(-16, 16))
+    q8_data = struct.pack("<e", 0.5) + quants
+    tensors.append(("b_q8", (32,), 8, q8_data))
+    return _write_gguf(path, tensors)
+
+
+def test_loader_reads_f32_bf16_q8(tmp_path):
+    loader = GGUFLoader(_small_synthetic(tmp_path / "small.gguf"))
+
+    a = loader.tensor("a_f32")
+    assert a.shape == (2, 3)  # reversed GGUF dims
+    assert a.tolist() == [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]]
+
+    c = loader.tensor("c_bf16")
+    assert c.dtype == torch.bfloat16
+    assert c.tolist() == [1.0, 2.0]
+
+    b = loader.tensor("b_q8")
+    assert b.dtype == torch.float32
+    expected = [q * 0.5 for q in range(-16, 16)]
+    assert b.tolist() == expected
+
+    with pytest.raises(KeyError):
+        loader.tensor("missing")
+
+
+def test_q8_matrix_slice_synthetic(tmp_path):
+    # One row, 64 inputs = 2 Q8 blocks: scales 0.5 / -0.25, quants ramp.
+    quants_row0 = bytes((q & 0xFF) for q in range(-16, 16))
+    quants_row1 = bytes((q & 0xFF) for q in range(16, -16, -1))
+    data = (
+        struct.pack("<e", 0.5) + quants_row0
+        + struct.pack("<e", 0.5) + quants_row1
+        + struct.pack("<e", -0.25) + quants_row1
+        + struct.pack("<e", -0.25) + quants_row0
+    )
+    path = _write_gguf(
+        tmp_path / "q8.gguf",
+        [("w", (64, 2), 8, data)],
+    )
+    loader = GGUFLoader(path)
+
+    scales, quants = loader.q8_matrix("w", 1, 2)
+    assert scales.shape == (1, 2)
+    assert quants.shape == (1, 2, 32)
+    assert scales.dtype == torch.float16
+    assert quants.dtype == torch.int8
+    assert scales.tolist() == [[-0.25, -0.25]]
+    assert quants[0, 0].tolist() == list(range(16, -16, -1))
+
+    # Dequantized full tensor agrees with the split blocks.
+    full = loader.tensor("w")
+    manual = quants.float() * scales.float().unsqueeze(-1)
+    torch.testing.assert_close(
+        full[1], manual.reshape(-1), rtol=0.0, atol=0.0
+    )
+
+
+def test_loader_shapes_and_names(tmp_path):
+    loader = GGUFLoader(_small_synthetic(tmp_path / "small.gguf"))
+    assert set(loader.tensor_names) == {"a_f32", "b_q8", "c_bf16"}
+    assert loader.tensor_shape("a_f32") == (2, 3)
+    assert loader.has("b_q8")
+    assert not loader.has("nope")
+
+
+def _msg_query_file(path):
+    tensors = []
+    for layer in range(6, 18):
+        data = struct.pack("<f", float(layer)) * (4 * D)
+        tensors.append(
+            (f"blk.{layer}.loop_msg_query.weight", (D, 4), 0, data)
+        )
+    return _write_gguf(path, tensors)
+
+
+def test_load_core_msg_queries_synthetic(tmp_path):
+    loader = GGUFLoader(_msg_query_file(tmp_path / "queries.gguf"))
+    stacked = load_core_msg_queries(loader)
+
+    assert stacked.shape == (12, 4, D)
+    for local_idx, layer in enumerate(range(6, 18)):
+        assert torch.equal(
+            stacked[local_idx],
+            torch.full((4, D), float(layer)),
+        )
+
+
+def test_load_gate_weights_synthetic(tmp_path):
+    tensors = []
+    for prefix in ("q", "k", "v", "ffn"):
+        tensors.append(
+            (
+                f"blk.6.loop_{prefix}_ctrl_down.weight",
+                (2 * D, R),
+                0,
+                b"\x00" * (R * 2 * D * 4),
+            )
+        )
+        tensors.append(
+            (
+                f"blk.6.loop_{prefix}_ctrl_forget.weight",
+                (R, D),
+                0,
+                b"\x00" * (D * R * 4),
+            )
+        )
+        tensors.append(
+            (
+                f"blk.6.loop_{prefix}_ctrl_gain.weight",
+                (R, D),
+                0,
+                b"\x00" * (D * R * 4),
+            )
+        )
+    loader = GGUFLoader(_write_gguf(tmp_path / "gates.gguf", tensors))
+
+    gates = load_gate_weights(loader, 6)
+
+    assert set(gates) == {"Q", "K", "V", "MOE"}
+    for down, forget, gain in gates.values():
+        assert down.shape == (R, 2 * D)
+        assert forget.shape == (D, R)
+        assert gain.shape == (D, R)
+
+    with pytest.raises(ValueError):
+        load_gate_weights(loader, 5)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("INKLING_GGUF_PATH"),
+    reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
+)
+def test_real_gguf_smoke():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+
+    queries = load_core_msg_queries(loader)
+    assert queries.shape == (12, 4, D)
+    assert torch.isfinite(queries).all()
+
+    gates = load_gate_weights(loader, 6)
+    assert set(gates) == {"Q", "K", "V", "MOE"}
+    for stream_name, (down, forget, gain) in gates.items():
+        assert down.shape == (R, 2 * D), stream_name
+        assert forget.shape == (D, R), stream_name
+        assert gain.shape == (D, R), stream_name
+        assert torch.isfinite(down).all(), stream_name

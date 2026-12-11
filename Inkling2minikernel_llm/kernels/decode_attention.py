@@ -1,0 +1,303 @@
+"""Decode attention kernel with relative bias, sink and SWA mask.
+
+One program per (query row, head) streams the KV cache in blocks with
+online softmax.  The sink logit initializes the running max/denominator
+(``m = sink``, ``l = 1``), relative bias is gathered by distance
+(zero past the table extent), and sliding layers mask distances
+``>= window``.  Queries are expected already scaled/clipped by the
+caller (matching the model port's attention core inputs).
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import triton
+import triton.language as tl
+
+_ALLOWED_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+)
+
+_BLOCK_S = 128
+_NUM_WARPS = 4
+
+
+@triton.jit
+def _decode_attention_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    rel_ptr,
+    table_ptr,
+    sink_ptr,
+    query_pos_ptr,
+    key_pos_ptr,
+    out_ptr,
+    stride_q_token,
+    stride_q_head,
+    stride_k_kv,
+    stride_k_seq,
+    stride_v_kv,
+    stride_v_seq,
+    stride_rel_token,
+    stride_rel_head,
+    stride_sink_token,
+    stride_out_token,
+    stride_out_head,
+    HEAD_DIM: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    GROUP: tl.constexpr,
+    REL_LEN: tl.constexpr,
+    EXTENT: tl.constexpr,
+    SEQ_LEN: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    IS_SLIDING: tl.constexpr,
+    WINDOW: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
+):
+    token = tl.program_id(axis=0)
+    head = tl.program_id(axis=1)
+    kv_head = head // GROUP
+
+    dim_offsets = tl.arange(0, BLOCK_D)
+    dim_mask = dim_offsets < HEAD_DIM
+    q_pos = tl.load(query_pos_ptr + token)
+    sink = tl.load(sink_ptr + token * stride_sink_token + head).to(tl.float32)
+
+    q_values = tl.load(
+        q_ptr
+        + token * stride_q_token
+        + head * stride_q_head
+        + dim_offsets,
+        mask=dim_mask,
+        other=0.0,
+    ).to(tl.float32)
+
+    rel_offsets = tl.arange(0, BLOCK_R)
+    rel_values = tl.load(
+        rel_ptr
+        + token * stride_rel_token
+        + head * stride_rel_head
+        + rel_offsets,
+        mask=rel_offsets < REL_LEN,
+        other=0.0,
+    ).to(tl.float32)
+
+    running_max = sink
+    running_denom = 1.0
+    acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+    score_scale = 1.0 / tl.sqrt(float(HEAD_DIM))
+
+    for seq_start in range(0, SEQ_LEN, BLOCK_S):
+        seq_offsets = seq_start + tl.arange(0, BLOCK_S)
+        seq_mask = seq_offsets < SEQ_LEN
+        key_pos = tl.load(
+            key_pos_ptr + seq_offsets, mask=seq_mask, other=0
+        )
+        distances = q_pos - key_pos
+        valid = seq_mask & (distances >= 0)
+        if IS_SLIDING:
+            valid = valid & (distances < WINDOW)
+
+        k_tile = tl.load(
+            k_ptr
+            + kv_head * stride_k_kv
+            + seq_offsets[:, None] * stride_k_seq
+            + dim_offsets[None, :],
+            mask=seq_mask[:, None] & dim_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+        scores = tl.sum(k_tile * q_values[None, :], axis=1)
+        if ROUND_BF16:
+            scores = scores.to(tl.bfloat16).to(tl.float32)
+        scores = scores * score_scale
+        if ROUND_BF16:
+            scores = scores.to(tl.bfloat16).to(tl.float32)
+
+        bias_idx = tl.clamp(distances, 0, EXTENT - 1)
+        table_tile = tl.load(
+            table_ptr
+            + bias_idx[:, None] * REL_LEN
+            + rel_offsets[None, :],
+            mask=(distances >= 0)[:, None]
+            & (distances < EXTENT)[:, None]
+            & seq_mask[:, None]
+            & (rel_offsets < REL_LEN)[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        bias = tl.sum(table_tile * rel_values[None, :], axis=1)
+        if ROUND_BF16:
+            bias = bias.to(tl.bfloat16).to(tl.float32)
+        scores = scores + bias
+        if ROUND_BF16:
+            scores = scores.to(tl.bfloat16).to(tl.float32)
+        scores = tl.where(valid, scores, -float("inf"))
+
+        block_max = tl.max(scores, axis=0)
+        new_max = tl.maximum(running_max, block_max)
+        alpha = tl.exp(running_max - new_max)
+        exp_scores = tl.where(
+            valid, tl.exp(scores - new_max), 0.0
+        )
+        v_tile = tl.load(
+            v_ptr
+            + kv_head * stride_v_kv
+            + seq_offsets[:, None] * stride_v_seq
+            + dim_offsets[None, :],
+            mask=seq_mask[:, None] & dim_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        if ROUND_BF16:
+            exp_scores = exp_scores.to(tl.bfloat16).to(tl.float32)
+        acc = acc * alpha + tl.sum(
+            exp_scores[:, None] * v_tile, axis=0
+        )
+        running_denom = running_denom * alpha + tl.sum(exp_scores, axis=0)
+        running_max = new_max
+
+    context = acc / running_denom
+    if ROUND_BF16:
+        context = context.to(tl.bfloat16).to(tl.float32)
+    tl.store(
+        out_ptr
+        + token * stride_out_token
+        + head * stride_out_head
+        + dim_offsets,
+        context,
+        mask=dim_mask,
+    )
+
+
+def decode_attention(
+    q: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    rel: torch.Tensor,
+    rel_table: torch.Tensor,
+    sink: torch.Tensor,
+    query_positions: torch.Tensor,
+    key_positions: torch.Tensor,
+    *,
+    sliding: bool = True,
+    window: int = 1024,
+    rounding: str = "fp32",
+) -> torch.Tensor:
+    """Attention for query rows against a KV cache (one slot).
+
+    ``q: [T, heads, dim]``, ``keys/values: [kv_heads, S, dim]``,
+    ``rel: [T, heads, rel_len]``, ``rel_table: [extent, rel_len]``,
+    ``sink: [T, heads]``, integer position tensors ``[T]``/``[S]``.
+    Returns context ``[T, heads, dim]`` in ``q``'s dtype.
+    """
+    if rounding not in ("fp32", "bf16"):
+        raise ValueError(
+            f"rounding must be 'fp32' or 'bf16', received {rounding!r}"
+        )
+    _validate_inputs(
+        q, keys, values, rel, rel_table, sink,
+        query_positions, key_positions, window,
+    )
+
+    num_tokens, num_heads, head_dim = q.shape
+    seq_len = keys.shape[1]
+
+    output = torch.empty_like(q)
+    grid = (num_tokens, num_heads)
+    _decode_attention_kernel[grid](
+        q,
+        keys,
+        values,
+        rel,
+        rel_table,
+        sink,
+        query_positions,
+        key_positions,
+        output,
+        q.stride(0),
+        q.stride(1),
+        keys.stride(0),
+        keys.stride(1),
+        values.stride(0),
+        values.stride(1),
+        rel.stride(0),
+        rel.stride(1),
+        sink.stride(0),
+        output.stride(0),
+        output.stride(1),
+        HEAD_DIM=head_dim,
+        NUM_HEADS=num_heads,
+        GROUP=num_heads // keys.shape[0],
+        REL_LEN=rel.shape[2],
+        EXTENT=rel_table.shape[0],
+        SEQ_LEN=seq_len,
+        BLOCK_S=_BLOCK_S,
+        BLOCK_D=triton.next_power_of_2(head_dim),
+        BLOCK_R=triton.next_power_of_2(rel.shape[2]),
+        IS_SLIDING=sliding,
+        WINDOW=int(window),
+        ROUND_BF16=rounding == "bf16",
+        num_warps=_NUM_WARPS,
+    )
+    return output
+
+
+def _validate_inputs(q, keys, values, rel, rel_table, sink, qpos, kpos, window):
+    tensors = {
+        "q": q,
+        "keys": keys,
+        "values": values,
+        "rel": rel,
+        "rel_table": rel_table,
+        "sink": sink,
+        "query_positions": qpos,
+        "key_positions": kpos,
+    }
+    for name, tensor in tensors.items():
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor")
+        if not tensor.is_cuda:
+            raise ValueError(f"{name} must be a CUDA tensor")
+        if tensor.device != q.device if isinstance(q, torch.Tensor) else False:
+            raise ValueError("all tensors must be on the same device")
+
+    if q.ndim != 3:
+        raise ValueError("q must have shape [T, heads, dim]")
+    if q.dtype not in _ALLOWED_DTYPES:
+        raise TypeError(f"q must use FP16/BF16/FP32, received {q.dtype}")
+    num_tokens, num_heads, head_dim = q.shape
+    if num_heads % 2 != 0:
+        raise ValueError("num heads must be even for GQA grouping check")
+    if keys.ndim != 3 or values.shape != keys.shape:
+        raise ValueError("keys/values must have shape [kv_heads, S, dim]")
+    if keys.shape[1] <= 0:
+        raise ValueError("cache sequence length must be positive")
+    if keys.shape[2] != head_dim:
+        raise ValueError("keys dim must match q dim")
+    if num_heads % keys.shape[0] != 0:
+        raise ValueError("heads must be divisible by kv heads")
+    if rel.ndim != 3 or rel.shape[:2] != (num_tokens, num_heads):
+        raise ValueError("rel must have shape [T, heads, rel_len]")
+    if rel_table.ndim != 2 or rel_table.shape[1] != rel.shape[2]:
+        raise ValueError("rel_table must have shape [extent, rel_len]")
+    if tuple(sink.shape) != (num_tokens, num_heads):
+        raise ValueError("sink must have shape [T, heads]")
+    if tuple(qpos.shape) != (num_tokens,):
+        raise ValueError("query_positions must have shape [T]")
+    if tuple(kpos.shape) != (keys.shape[1],):
+        raise ValueError("key_positions must have shape [S]")
+    if window <= 0:
+        raise ValueError("window must be positive")
+    for name in ("keys", "values", "rel", "rel_table", "sink"):
+        tensor = tensors[name]
+        if tensor.dtype != q.dtype:
+            raise TypeError(f"{name} must use the same dtype as q")
+
+
+__all__ = ["decode_attention"]
