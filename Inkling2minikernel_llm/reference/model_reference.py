@@ -933,6 +933,11 @@ class InklingModelReference:
             attn_kernel = (
                 prefill_attention if count >= 64 else decode_attention
             )
+            extra_kwargs = (
+                {"skip_window_blocks": True}
+                if attn_kernel is prefill_attention
+                else {}
+            )
             context = attn_kernel(
                 q,
                 attend_keys,
@@ -945,6 +950,7 @@ class InklingModelReference:
                 sliding=sliding,
                 window=layout.window,
                 rounding=self._rounding_mode,
+                **extra_kwargs,
             )
         else:
             group = heads // kv_heads

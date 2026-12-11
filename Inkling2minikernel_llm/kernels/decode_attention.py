@@ -94,7 +94,14 @@ def _decode_attention_kernel(
     acc = tl.zeros([BLOCK_D], dtype=tl.float32)
     score_scale = 1.0 / tl.sqrt(float(HEAD_DIM))
 
-    for seq_start in range(0, SEQ_LEN, BLOCK_S):
+    # Sliding layers: skip KV blocks entirely before the window
+    # (computed in-kernel from the query position; graph-safe).
+    first_seq = 0
+    if IS_SLIDING:
+        first_seq = tl.maximum(q_pos - WINDOW + 1, 0)
+        first_seq = (first_seq // BLOCK_S) * BLOCK_S
+
+    for seq_start in range(first_seq, SEQ_LEN, BLOCK_S):
         seq_offsets = seq_start + tl.arange(0, BLOCK_S)
         seq_mask = seq_offsets < SEQ_LEN
         key_pos = tl.load(
