@@ -102,6 +102,44 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
                 torch.clamp(ratios, min=1.0)
             )
 
+        # Fused projections (see StaticDecodeAdapter._attention_static).
+        def _split(fused, names):
+            segments = {}
+            offset = 0
+            for name in names:
+                width = port._layer_weight(layer, name).shape[0]
+                segments[name] = fused[..., offset : offset + width]
+                offset += width
+            return segments
+
+        if sliding:
+            names = (["attn_q"] if exec_q is None else []) + [
+                "attn_rel",
+                "attn_gate",
+                "attn_k",
+                "attn_v",
+            ]
+            fused = self._proj_r(q_in, self._stacked_weights(layer, names))
+            segments = _split(fused, names)
+            projected_by_kind = {
+                "k": segments["attn_k"],
+                "v": segments["attn_v"],
+            }
+        else:
+            q_names = (["attn_q"] if exec_q is None else []) + [
+                "attn_rel",
+                "attn_gate",
+            ]
+            fused_q = self._proj_r(
+                q_in, self._stacked_weights(layer, q_names)
+            )
+            segments = _split(fused_q, q_names)
+            kv_out = self._bmm_r(
+                torch.stack([k_in, v_in]),
+                self._kv_stacked_weights(layer),
+            )  # [2, count, kv_width]
+            projected_by_kind = {"k": kv_out[0], "v": kv_out[1]}
+
         if exec_q is not None:
             q = port._round(
                 _l2_clip(
@@ -110,33 +148,32 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
                 )
             )
         else:
-            q = self._proj_r(q_in, port._layer_weight(layer, "attn_q")).view(
-                count, heads, dim
-            )
             q = port._round(
-                _l2_clip(q * port._layer_weight(layer, "attn_q_clip"), layout.qk_clip)
+                _l2_clip(
+                    segments["attn_q"].view(count, heads, dim)
+                    * port._layer_weight(layer, "attn_q_clip"),
+                    layout.qk_clip,
+                )
             )
         q = port._round(q * tau.view(count, 1, 1))
 
-        rel = self._proj_r(
-            q_in, port._layer_weight(layer, "attn_rel")
-        ).view(count, heads, layout.relative_length)
         rel = port._round(
             _l2_clip(
-                rel * port._layer_weight(layer, "attn_rel_clip"),
+                segments["attn_rel"].view(
+                    count, heads, layout.relative_length
+                )
+                * port._layer_weight(layer, "attn_rel_clip"),
                 layout.relative_clip,
             )
         )
         rel = port._round(rel * tau.view(count, 1, 1))
 
         sink = port._round(q_in @ port._layer_weight(layer, "attn_sink_proj").T)
-        gate = self._proj_r(q_in, port._layer_weight(layer, "attn_gate"))
+        gate = segments["attn_gate"]
 
         convolved = []
         for x_in, kind in ((k_in, "k"), (v_in, "v")):
-            projected = self._proj_r(
-                x_in, port._layer_weight(layer, f"attn_{kind}")
-            )
+            projected = projected_by_kind[kind]
             dynamic = None
             if not sliding:
                 dynamic = port._round(

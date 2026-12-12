@@ -674,6 +674,13 @@ With the Q8_0 GGUF present and authoritative sources fetched
   tie to flip).  Bit-exact BF16 agreement would require replicating
   the port's exact op order everywhere -- rejected as not worth the
   performance cost; FP32 mode remains the exact oracle (3.1e-5).
+* Fused adapter projections: sliding layers compute rel+gate+k+v
+  (+q when not reused) in one stacked GEMM; full layers use a
+  q-stack GEMM plus batched k/v GEMM (dynamic conv projections stay
+  separate FP32).  Single-visit outputs match the port to rounding
+  level (identical diffs to pre-fusion); graphed decode 23.3 -> 22.1
+  ms/token at tokens 260-300 (thermal variance across runs is large;
+  bucketed measured 17.9 ms in the same run).
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess

@@ -73,6 +73,7 @@ class StaticDecodeAdapter:
             dtype=torch.float32,
         )
         self._position_counter = 0
+        self._proj_stack_cache: dict = {}
         self.last_ffn_out: torch.Tensor | None = None
         # Visible KV length for decode_attention (<= max_len).  Set by
         # GraphedAssembledDecoder per length bucket at capture time;
@@ -125,6 +126,42 @@ class StaticDecodeAdapter:
             self._conv_buf[slot, kind, :, :channels].copy_(hist.float())
         self.set_position(port._position)
 
+    def _stacked_weights(self, layer, names):
+        """Cached row-stacked projection weights for ``names``."""
+        key = (layer, tuple(names))
+        stacked = self._proj_stack_cache.get(key)
+        if stacked is None:
+            stacked = torch.cat(
+                [
+                    self._port._layer_weight(layer, name)
+                    for name in names
+                ],
+                dim=0,
+            ).contiguous()
+            self._proj_stack_cache[key] = stacked
+        return stacked
+
+    def _kv_stacked_weights(self, layer):
+        """Cached [2, kv_width, D] stack of attn_k / attn_v weights."""
+        stacked = self._proj_stack_cache.get((layer, "kv"))
+        if stacked is None:
+            stacked = torch.stack(
+                [
+                    self._port._layer_weight(layer, "attn_k"),
+                    self._port._layer_weight(layer, "attn_v"),
+                ]
+            ).contiguous()
+            self._proj_stack_cache[(layer, "kv")] = stacked
+        return stacked
+
+    def _bmm_r(self, x2, wstack):
+        """Batched ``_proj_r`` for stacked k/v weights: x2 [2, ..., D]."""
+        if wstack.dtype == torch.bfloat16:
+            return torch.bmm(
+                x2.to(torch.bfloat16), wstack.transpose(1, 2)
+            ).float()
+        return torch.bmm(x2, wstack.transpose(1, 2))
+
     def _proj_r(self, x, weight):
         """``_round(_proj(x, W))`` with the redundant cast pair elided.
 
@@ -174,6 +211,47 @@ class StaticDecodeAdapter:
                 )
             )
 
+        # Fused projections: sliding layers share one input stream, so
+        # rel/gate/k/v (and q when not reused) come from one GEMM;
+        # full layers use a q-stack GEMM plus a batched k/v GEMM.
+        # Sink (FP32 weights) and dynamic conv projections stay separate.
+        def _split(fused, names):
+            segments = {}
+            offset = 0
+            for name in names:
+                width = port._layer_weight(layer, name).shape[0]
+                segments[name] = fused[..., offset : offset + width]
+                offset += width
+            return segments
+
+        if sliding:
+            names = (["attn_q"] if exec_q is None else []) + [
+                "attn_rel",
+                "attn_gate",
+                "attn_k",
+                "attn_v",
+            ]
+            fused = self._proj_r(q_in, self._stacked_weights(layer, names))
+            segments = _split(fused, names)
+            projected_by_kind = {
+                "k": segments["attn_k"],
+                "v": segments["attn_v"],
+            }
+        else:
+            q_names = (["attn_q"] if exec_q is None else []) + [
+                "attn_rel",
+                "attn_gate",
+            ]
+            fused_q = self._proj_r(
+                q_in, self._stacked_weights(layer, q_names)
+            )
+            segments = _split(fused_q, q_names)
+            kv_out = self._bmm_r(
+                torch.stack([k_in, v_in]).unsqueeze(1),
+                self._kv_stacked_weights(layer),
+            ).squeeze(1)
+            projected_by_kind = {"k": kv_out[0], "v": kv_out[1]}
+
         if exec_q is not None:
             # Reuse the executor's fused-QKV q projection (identical to
             # the port's _proj output pre-attn_q_clip; verified maxdiff
@@ -188,33 +266,30 @@ class StaticDecodeAdapter:
                 )
             )
         else:
-            q = self._proj_r(q_in, port._layer_weight(layer, "attn_q")).view(
-                heads, dim
-            )
             q = port._round(
-                _l2_clip(q * port._layer_weight(layer, "attn_q_clip"), layout.qk_clip)
+                _l2_clip(
+                    segments["attn_q"].view(heads, dim)
+                    * port._layer_weight(layer, "attn_q_clip"),
+                    layout.qk_clip,
+                )
             )
         q = port._round(q * tau)
 
-        rel = self._proj_r(
-            q_in, port._layer_weight(layer, "attn_rel")
-        ).view(heads, layout.relative_length)
         rel = port._round(
             _l2_clip(
-                rel * port._layer_weight(layer, "attn_rel_clip"),
+                segments["attn_rel"].view(heads, layout.relative_length)
+                * port._layer_weight(layer, "attn_rel_clip"),
                 layout.relative_clip,
             )
         )
         rel = port._round(rel * tau)
 
         sink = port._round(port._layer_weight(layer, "attn_sink_proj") @ q_in)
-        gate = self._proj_r(q_in, port._layer_weight(layer, "attn_gate"))
+        gate = segments["attn_gate"]
 
         convolved = []
         for x_in, kind in ((k_in, "k"), (v_in, "v")):
-            projected = self._proj_r(
-                x_in, port._layer_weight(layer, f"attn_{kind}")
-            )
+            projected = projected_by_kind[kind]
             dynamic = None
             if not sliding:
                 dynamic = port._round(
