@@ -21,6 +21,15 @@ from reference.static_batched_adapter import (
     StaticBatchedAdapter,
 )
 
+@pytest.fixture(autouse=True)
+def _free_gpu_between_tests():
+    gc.collect()
+    torch.cuda.empty_cache()
+    yield
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA-capable GPU is required"
 )
@@ -79,4 +88,26 @@ def test_speculative_matches_sequential_greedy():
     print("seq seq:", expected)
 
     assert generated_spec == expected
+    assert spec.stats["rounds"] >= 1
+
+
+@requires_cuda
+@requires_gguf
+def test_speculative_sampling_reproducible():
+    from reference.sampling import SamplerConfig
+
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    prompt = [9707, 1879]
+    config = SamplerConfig(temperature=0.8, top_p=0.95)
+
+    port = InklingModelReference(
+        loader, device="cuda", rounding="bf16", preload_all_experts=True
+    )
+    graphed, adapter = _make_graphed(loader, port)
+    spec = NGramSpeculativeDecoder(graphed, adapter, max_draft=4)
+
+    first = spec.generate(prompt, 16, config, seed=0)
+    second = spec.generate(prompt, 16, config, seed=0)
+    assert len(first) == 16
+    assert first == second
     assert spec.stats["rounds"] >= 1

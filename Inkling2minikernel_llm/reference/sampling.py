@@ -42,18 +42,7 @@ class SamplerConfig:
         )
 
 
-def sample_token(
-    logits: torch.Tensor,
-    history_ids,
-    config: SamplerConfig,
-    generator: torch.Generator | None = None,
-) -> int:
-    """Sample one token id from ``logits`` under ``config``.
-
-    ``history_ids`` (prompt + already generated) feeds the repetition
-    penalty.  Greedy (temperature 0) applies the penalty then argmax.
-    """
-    config.validate()
+def _penalized_scores(logits, history_ids, config: SamplerConfig):
     scores = logits.float().clone()
     if config.repetition_penalty != 1.0 and len(history_ids) > 0:
         seen = torch.unique(
@@ -67,10 +56,22 @@ def sample_token(
             seen_scores / config.repetition_penalty,
             seen_scores * config.repetition_penalty,
         )
-    if config.temperature == 0.0 and config.top_k == 0 \
-            and config.top_p == 1.0 and config.min_p == 0.0:
-        return int(scores.argmax())
+    return scores
 
+
+def token_probs(logits, history_ids, config: SamplerConfig) -> torch.Tensor:
+    """Sampling distribution for one position (temperature > 0 path).
+
+    Applies repetition penalty, temperature, top-k, top-p, min-p in
+    that order and renormalizes.  For temperature == 0 returns a
+    one-hot distribution at the penalized argmax.
+    """
+    config.validate()
+    scores = _penalized_scores(logits, history_ids, config)
+    if config.temperature == 0.0:
+        probs = torch.zeros_like(scores)
+        probs[int(scores.argmax())] = 1.0
+        return probs
     probs = torch.softmax(scores / config.temperature, dim=-1)
     vocab = probs.shape[-1]
     if config.top_k > 0:
@@ -94,9 +95,32 @@ def sample_token(
         probs = torch.where(
             probs >= threshold, probs, torch.zeros_like(probs)
         )
-    if float(probs.sum()) <= 0.0:
+    total = float(probs.sum())
+    if total <= 0.0:
+        probs = torch.zeros_like(scores)
+        probs[int(scores.argmax())] = 1.0
+        return probs
+    return probs / total
+
+
+def sample_token(
+    logits: torch.Tensor,
+    history_ids,
+    config: SamplerConfig,
+    generator: torch.Generator | None = None,
+) -> int:
+    """Sample one token id from ``logits`` under ``config``.
+
+    ``history_ids`` (prompt + already generated) feeds the repetition
+    penalty.  Greedy (temperature 0) applies the penalty then argmax.
+    """
+    config.validate()
+    if config.temperature == 0.0 and config.top_k == 0 \
+            and config.top_p == 1.0 and config.min_p == 0.0:
+        scores = _penalized_scores(logits, history_ids, config)
         return int(scores.argmax())
+    probs = token_probs(logits, history_ids, config)
     return int(torch.multinomial(probs, 1, generator=generator))
 
 
-__all__ = ["SamplerConfig", "sample_token"]
+__all__ = ["SamplerConfig", "sample_token", "token_probs"]

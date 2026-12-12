@@ -661,6 +661,19 @@ With the Q8_0 GGUF present and authoritative sources fetched
   in-session (both throttle-affected; argmax agreement 95.5%).
   Text demo (scripts/demo_generate.py) runs prompt -> graphed
   prefill -> graphed decode with greedy/sampling/speculative modes.
+* BF16 rounding residuals (analysis, no code change): divergence vs
+  the monolithic port comes from three rounding-point differences,
+  all at bf16-ulp scale: (1) decode_attention kernel rounds exp
+  weights (then divides by denom) vs port rounding probs=exp/denom;
+  (2) fused gate keeps the mixture in FP32 vs materialized BF16
+  messages in the grouped path; (3) GEMM accumulation order (tensor-
+  core tiles / split reductions vs cublas GEMV).  Measured effect:
+  per-visit diffs <=0.25 (1 ulp at magnitude), logits maxdiff ~0.2
+  after 1 token growing to ~1.0 after 4 greedy steps, greedy argmax
+  agreement holds on all tested sequences (divergence needs a near-
+  tie to flip).  Bit-exact BF16 agreement would require replicating
+  the port's exact op order everywhere -- rejected as not worth the
+  performance cost; FP32 mode remains the exact oracle (3.1e-5).
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
@@ -679,10 +692,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **516 passed, 19 skipped** (real-file smoke/wiring/
+Result (GPU venv): **524 passed, 22 skipped** (real-file smoke/wiring/
 prefill/residency tests skip unless `INKLING_GGUF_PATH` is set; all
 pass against the downloaded Q8_0 file). Under the CPU-only system
-Python the same run gives 220 passed / 315 skipped (CUDA kernel tests
+Python the same run gives 228 passed / 318 skipped (CUDA kernel tests
 skip).
 
 The tests also pass when launched from the repository root with:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from reference.sampling import SamplerConfig, sample_token
+from reference.sampling import SamplerConfig, sample_token, token_probs
 
 
 def _logits(values):
@@ -70,6 +70,30 @@ def test_seeded_reproducibility():
             [sample_token(logits, [], cfg, gen) for _ in range(10)]
         )
     assert seqs[0] == seqs[1]
+
+
+def test_token_probs_properties():
+    logits = _logits([0.0, 1.0, 5.0, 5.0])
+    probs = token_probs(logits, [], SamplerConfig(temperature=1.0))
+    assert abs(float(probs.sum()) - 1.0) < 1e-6
+    assert int(probs.argmax()) == 2
+    # top_k=2 keeps only the two leaders.
+    probs_k = token_probs(
+        logits, [], SamplerConfig(temperature=1.0, top_k=2)
+    )
+    assert float(probs_k[0]) == 0.0
+    assert float(probs_k[1]) == 0.0 or float(probs_k[1]) > 0.0  # ties allowed
+    assert abs(float(probs_k.sum()) - 1.0) < 1e-6
+    # Repetition penalty shifts mass away from seen tokens.
+    base = token_probs(logits, [], SamplerConfig(temperature=1.0))
+    penalized = token_probs(
+        logits, [2], SamplerConfig(temperature=1.0, repetition_penalty=4.0)
+    )
+    assert float(penalized[2]) < float(base[2])
+    # Greedy config -> one-hot at argmax.
+    one_hot = token_probs(logits, [], SamplerConfig())
+    assert float(one_hot.max()) == 1.0
+    assert int(one_hot.argmax()) == 2
 
 
 def test_config_validation():

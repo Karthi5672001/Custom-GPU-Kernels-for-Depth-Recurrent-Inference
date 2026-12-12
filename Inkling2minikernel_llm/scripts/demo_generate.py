@@ -69,11 +69,8 @@ def main():
         repetition_penalty=args.repetition_penalty,
     )
     sampler_config.validate()
-    if args.speculative and not sampler_config.is_greedy:
-        parser.error(
-            "--speculative supports greedy decoding only "
-            "(temperature=0, top-k=0, top-p=1, min-p=0, penalty=1)"
-        )
+    # --speculative supports sampling configs via proper speculative
+    # sampling (see NGramSpeculativeDecoder.generate).
 
     loader = GGUFLoader(args.gguf)
     tokenizer = GGUFTokenizer.from_loader(loader)
@@ -107,6 +104,23 @@ def main():
         decoder = GraphedAssembledDecoder(
             executor, adapter, port, v0, buckets=(args.max_len,)
         )
+    if args.speculative:
+        t0 = time.time()
+        generated = spec.generate(
+            prompt_ids, args.max_new_tokens, sampler_config, args.seed
+        )
+        torch.cuda.synchronize()
+        elapsed = time.time() - t0
+        text = tokenizer.decode(generated)
+        print(f"prompt ({len(prompt_ids)} tok): {args.prompt!r}")
+        print(f"completion ({len(generated)} tok): {text!r}")
+        print(
+            f"speculative (incl. prefill) {elapsed:.2f}s "
+            f"({len(generated)/max(elapsed, 1e-9):.1f} tok/s) "
+            f"stats={spec.stats}"
+        )
+        return
+
     t0 = time.time()
     prefill_logits = graphed_prefill.prefill(prompt_ids)
     torch.cuda.synchronize()
@@ -121,20 +135,14 @@ def main():
 
     generated: list[int] = []
     t0 = time.time()
-    if args.speculative:
-        generated = _speculate_from_here(
-            spec, graphed_prefill, adapter, prompt_ids,
-            prefill_logits[-1], args.max_new_tokens,
-        )
-    else:
-        decoder.sync_to_adapter()
-        tok = sample(prefill_logits[-1], prompt_ids)
-        while len(generated) < args.max_new_tokens and tok != tokenizer.eos_token_id:
-            generated.append(tok)
-            if len(generated) >= args.max_new_tokens:
-                break
-            logits = decoder.decode_token(tok)
-            tok = sample(logits, prompt_ids + generated)
+    decoder.sync_to_adapter()
+    tok = sample(prefill_logits[-1], prompt_ids)
+    while len(generated) < args.max_new_tokens and tok != tokenizer.eos_token_id:
+        generated.append(tok)
+        if len(generated) >= args.max_new_tokens:
+            break
+        logits = decoder.decode_token(tok)
+        tok = sample(logits, prompt_ids + generated)
     torch.cuda.synchronize()
     decode_s = time.time() - t0
 
@@ -147,34 +155,7 @@ def main():
     )
 
 
-def _speculate_from_here(spec, graphed, adapter, prompt_ids, last_logits, num_new):
-    """Speculative continuation from an already-prefilled adapter."""
-    history = list(prompt_ids)
-    pending = int(last_logits.argmax())
-    generated = []
-    while len(generated) < num_new:
-        from reference.speculative_decode import _propose
 
-        draft = _propose(history + [pending], spec._max_draft - 1, spec._ngram)
-        chunk = [pending] + draft
-        start = adapter.position
-        snap = spec._snapshot()
-        vlogits = graphed._forward_chunk(chunk, start)
-        cur = vlogits[0]
-        accepted = 0
-        for i, tok in enumerate(draft):
-            if int(cur.argmax()) != tok:
-                break
-            accepted += 1
-            cur = vlogits[i + 1]
-        if accepted < len(draft):
-            spec._restore(snap)
-            graphed._forward_chunk(chunk[: 1 + accepted], start)
-        consumed = chunk[: 1 + accepted]
-        history += consumed
-        generated += consumed
-        pending = int(cur.argmax())
-    return generated[:num_new]
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import torch
 
+from reference.sampling import token_probs
 from reference.static_batched_adapter import GraphedBatchedPrefill
 
 
@@ -42,10 +43,16 @@ def _ngram_next(history: list[int], n: int = 3) -> int | None:
 
 
 def _propose(history: list[int], max_draft: int, n: int = 3) -> list[int]:
+    # Longest-context match first (6-gram down to 2-gram), chained.
     draft = []
     seq = list(history)
     for _ in range(max_draft):
-        tok = _ngram_next(seq, n)
+        tok = None
+        for nn in range(6, 1, -1):
+            if len(seq) >= nn:
+                tok = _ngram_next(seq, nn)
+                if tok is not None:
+                    break
         if tok is None:
             break
         draft.append(tok)
@@ -97,14 +104,86 @@ class NGramSpeculativeDecoder:
         adapter._conv_buf.copy_(conv)
         adapter.set_position(pos)
 
-    def generate(self, prompt_tokens, num_new: int) -> list[int]:
-        """Greedy-decode ``num_new`` tokens after the prompt.
+    def _generate_sampled(self, prompt_tokens, num_new, config, seed) -> list[int]:
+        graphed = self._graphed
+        adapter = self._adapter
+        logits = graphed.prefill(prompt_tokens)
+        history = [int(t) for t in prompt_tokens]
+        device = logits.device
+        gen = torch.Generator(device=device).manual_seed(seed)
+        probs0 = token_probs(logits[-1], history, config)
+        pending = int(torch.multinomial(probs0, 1, generator=gen))
+        generated: list[int] = []
+        self.stats = {"rounds": 0, "draft_proposed": 0, "draft_accepted": 0}
 
+        while len(generated) < num_new:
+            draft = _propose(
+                history + [pending], self._max_draft - 1, self._ngram
+            )
+            chunk = [pending] + draft
+            start = adapter.position
+            snap = self._snapshot()
+            vlogits = graphed._forward_chunk(chunk, start)
+            self.stats["rounds"] += 1
+            self.stats["draft_proposed"] += len(draft)
+
+            probs = token_probs(vlogits[0], history + [pending], config)
+            accepted = 0
+            rejected_at = None
+            for i, tok in enumerate(draft):
+                u = float(torch.rand((), device=device, generator=gen))
+                if u < min(1.0, float(probs[tok])):
+                    accepted += 1
+                    probs = token_probs(
+                        vlogits[i + 1],
+                        history + chunk[: i + 2],
+                        config,
+                    )
+                else:
+                    rejected_at = i
+                    break
+            self.stats["draft_accepted"] += accepted
+
+            if rejected_at is not None:
+                adjusted = probs.clone()
+                adjusted[draft[rejected_at]] = 0.0
+                total = float(adjusted.sum())
+                if total > 0:
+                    new_pending = int(
+                        torch.multinomial(
+                            adjusted / total, 1, generator=gen
+                        )
+                    )
+                else:
+                    new_pending = int(probs.argmax())
+                self._restore(snap)
+                graphed._forward_chunk(chunk[: 1 + accepted], start)
+            else:
+                new_pending = int(
+                    torch.multinomial(probs, 1, generator=gen)
+                )
+
+            consumed = chunk[: 1 + accepted]
+            history += consumed
+            generated += consumed
+            pending = new_pending
+
+        return generated[:num_new]
+
+    def generate(self, prompt_tokens, num_new: int, config=None, seed: int = 0) -> list[int]:
+        """Generate ``num_new`` tokens after the prompt.
+
+        Greedy when ``config`` is None or greedy; otherwise proper
+        speculative sampling (draft accepted w.p. min(1, p/q) with a
+        point-mass draft distribution, resampled on rejection), which
+        preserves the target sampler's distribution exactly.
         Returns the generated token ids (prompt excluded).  Adapter
         state must be fresh (prefill resets it).
         """
         if num_new < 0:
             raise ValueError("num_new must be >= 0")
+        if config is not None and not config.is_greedy:
+            return self._generate_sampled(prompt_tokens, num_new, config, seed)
         adapter = self._adapter
         logits = self._graphed.prefill(prompt_tokens)
         history = [int(t) for t in prompt_tokens]
