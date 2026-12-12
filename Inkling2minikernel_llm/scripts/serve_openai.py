@@ -21,6 +21,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -216,14 +217,30 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._read_body()
             if is_chat:
+                def _content_text(content) -> str:
+                    if isinstance(content, str):
+                        return content
+                    if isinstance(content, list):
+                        return "".join(
+                            str(part.get("text", ""))
+                            for part in content
+                            if isinstance(part, dict)
+                        )
+                    return ""
+
                 prompt_text = "".join(
-                    f"{m.get('role', 'user')}: {m.get('content', '')}\n"
+                    f"{m.get('role', 'user')}: "
+                    f"{_content_text(m.get('content', ''))}\n"
                     for m in body.get("messages", [])
                 )
                 prompt_ids = engine.tokenizer.encode(prompt_text)
             else:
                 prompt_ids = self._prompt_to_ids(body.get("prompt", ""))
             max_tokens = int(body.get("max_tokens", 16))
+            if not prompt_ids:
+                raise ValueError(
+                    "prompt/messages must encode to at least one token"
+                )
             config, stop_strings = self._config_from(body)
             seed = int(body.get("seed", 0))
             if len(prompt_ids) + max_tokens > engine.max_len:
@@ -238,107 +255,131 @@ class Handler(BaseHTTPRequestHandler):
         created = int(time.time())
         stream = bool(body.get("stream", False))
         with engine.lock:
-            if stream:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-                usage_prompt = len(prompt_ids)
-                usage_completion = 0
+            responded = False
+            try:
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    responded = True
+                    finish = "length"
+                    for tok, payload in engine.generate(
+                        prompt_ids, max_tokens, config, seed, stop_strings
+                    ):
+                        if tok is None:
+                            finish = payload
+                            break
+                        if is_chat:
+                            chunk = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created, "model": MODEL_ID,
+                                "choices": [{
+                                    "index": 0, "finish_reason": None,
+                                    "delta": {"content": payload},
+                                }],
+                            }
+                        else:
+                            chunk = {
+                                "id": req_id, "object": "text_completion",
+                                "created": created, "model": MODEL_ID,
+                                "choices": [{
+                                    "index": 0, "text": payload,
+                                    "finish_reason": None,
+                                }],
+                            }
+                        self.wfile.write(
+                            f"data: {json.dumps(chunk)}\n\n".encode()
+                        )
+                        self.wfile.flush()
+                    if is_chat:
+                        final = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created, "model": MODEL_ID,
+                            "choices": [{
+                                "index": 0, "finish_reason": finish,
+                                "delta": {},
+                            }],
+                        }
+                    else:
+                        final = {
+                            "id": req_id, "object": "text_completion",
+                            "created": created, "model": MODEL_ID,
+                            "choices": [{
+                                "index": 0, "text": "",
+                                "finish_reason": finish,
+                            }],
+                        }
+                    self.wfile.write(
+                        f"data: {json.dumps(final)}\n\n".encode()
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                texts = []
+                completion_tokens = 0
+                finish = "length"
                 for tok, payload in engine.generate(
                     prompt_ids, max_tokens, config, seed, stop_strings
                 ):
                     if tok is None:
                         finish = payload
                         break
-                    usage_completion += 1
-                    if is_chat:
-                        chunk = {
-                            "id": req_id, "object": "chat.completion.chunk",
-                            "created": created, "model": MODEL_ID,
-                            "choices": [{
-                                "index": 0, "finish_reason": None,
-                                "delta": {"content": payload},
-                            }],
-                        }
-                    else:
-                        chunk = {
-                            "id": req_id, "object": "text_completion",
-                            "created": created, "model": MODEL_ID,
-                            "choices": [{
-                                "index": 0, "text": payload,
-                                "finish_reason": None,
-                            }],
-                        }
-                    self.wfile.write(
-                        f"data: {json.dumps(chunk)}\n\n".encode()
-                    )
-                    self.wfile.flush()
-                else:
-                    finish = "length"
+                    completion_tokens += 1
+                    texts.append(payload)
+                text = "".join(texts)
+                usage = {
+                    "prompt_tokens": len(prompt_ids),
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": len(prompt_ids) + completion_tokens,
+                }
                 if is_chat:
-                    final = {
-                        "id": req_id, "object": "chat.completion.chunk",
+                    response = {
+                        "id": req_id, "object": "chat.completion",
                         "created": created, "model": MODEL_ID,
                         "choices": [{
-                            "index": 0, "finish_reason": finish,
-                            "delta": {},
+                            "index": 0,
+                            "message": {
+                                "role": "assistant", "content": text,
+                            },
+                            "finish_reason": finish,
                         }],
+                        "usage": usage,
                     }
                 else:
-                    final = {
+                    response = {
                         "id": req_id, "object": "text_completion",
                         "created": created, "model": MODEL_ID,
                         "choices": [{
-                            "index": 0, "text": "",
+                            "index": 0, "text": text,
                             "finish_reason": finish,
                         }],
+                        "usage": usage,
                     }
-                self.wfile.write(
-                    f"data: {json.dumps(final)}\n\n".encode()
-                )
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-                return
+                responded = True
+                self._send_json(response)
+            except Exception as ex:
+                traceback.print_exc()
+                if stream and responded:
+                    try:
+                        err = {
+                            "error": {
+                                "message": str(ex), "type": "server_error",
+                            }
+                        }
+                        self.wfile.write(
+                            f"data: {json.dumps(err)}\n\n".encode()
+                        )
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+                elif not responded:
+                    self._send_error_json(str(ex), status=500)
 
-            texts = []
-            completion_tokens = 0
-            finish = "length"
-            for tok, payload in engine.generate(
-                prompt_ids, max_tokens, config, seed, stop_strings
-            ):
-                if tok is None:
-                    finish = payload
-                    break
-                completion_tokens += 1
-                texts.append(payload)
-            text = "".join(texts)
-            usage = {
-                "prompt_tokens": len(prompt_ids),
-                "completion_tokens": completion_tokens,
-                "total_tokens": len(prompt_ids) + completion_tokens,
-            }
-            if is_chat:
-                self._send_json({
-                    "id": req_id, "object": "chat.completion",
-                    "created": created, "model": MODEL_ID,
-                    "choices": [{
-                        "index": 0,
-                        "message": {"role": "assistant", "content": text},
-                        "finish_reason": finish,
-                    }],
-                    "usage": usage,
-                })
-            else:
-                self._send_json({
-                    "id": req_id, "object": "text_completion",
-                    "created": created, "model": MODEL_ID,
-                    "choices": [{
-                        "index": 0, "text": text,
-                        "finish_reason": finish,
-                    }],
-                    "usage": usage,
-                })
 
 
 def serve(engine: Engine, host: str, port: int) -> ThreadingHTTPServer:
