@@ -933,6 +933,11 @@ class InklingModelReference:
             attn_kernel = (
                 prefill_attention if count >= 64 else decode_attention
             )
+            extra_kwargs = (
+                {"skip_window_blocks": True}
+                if attn_kernel is prefill_attention
+                else {}
+            )
             context = attn_kernel(
                 q,
                 attend_keys,
@@ -945,6 +950,7 @@ class InklingModelReference:
                 sliding=sliding,
                 window=layout.window,
                 rounding=self._rounding_mode,
+                **extra_kwargs,
             )
         else:
             group = heads // kv_heads
@@ -1094,18 +1100,48 @@ class InklingModelReference:
                 final, self._weight("output_norm.weight"), layout.norm_eps
             )
         )
+        # Output head cached on device after first use (was re-sliced
+        # from the file in chunks every call, like the single-token path).
+        # Row-chunked GEMM bounds workspace memory at large T.  In bf16
+        # mode the head is cached in BF16 (half the footprint; the
+        # single-token path keeps the FP32 copy).
         logits = torch.empty(
             (final.shape[0], layout.vocabulary),
             device=self._device,
             dtype=torch.float32,
         )
-        chunk = 16384
-        for start in range(0, layout.vocabulary, chunk):
-            stop = min(start + chunk, layout.vocabulary)
-            rows = self._loader.tensor_outer_slice(
-                "output.weight", start, stop
-            ).to(device=self._device, dtype=torch.float32)
-            logits[:, start:stop] = self._round(rows @ normed.T).T
+        if self._rounding_mode == "bf16":
+            weight = self._device_cache.get("output.weight.bf16")
+            if weight is None:
+                # Chunked load: avoids a full FP32 CPU dequant of the
+                # 1.7 GB head (allocation-fragile under memory pressure).
+                weight = torch.empty(
+                    (layout.vocabulary, normed.shape[-1]),
+                    device=self._device,
+                    dtype=torch.bfloat16,
+                )
+                for start in range(0, layout.vocabulary, 16384):
+                    stop = min(start + 16384, layout.vocabulary)
+                    rows = self._loader.tensor_outer_slice(
+                        "output.weight", start, stop
+                    )
+                    weight[start:stop].copy_(
+                        rows.to(dtype=torch.bfloat16)
+                    )
+                weight = weight.contiguous()
+                self._device_cache["output.weight.bf16"] = weight
+            for row_start in range(0, final.shape[0], 64):
+                rows = normed[row_start : row_start + 64].to(torch.bfloat16)
+                logits[row_start : row_start + 64] = (
+                    rows @ weight.T
+                ).float()
+        else:
+            weight = self._weight("output.weight")[: layout.vocabulary]
+            for row_start in range(0, final.shape[0], 64):
+                rows = normed[row_start : row_start + 64]
+                logits[row_start : row_start + 64] = self._round(
+                    rows @ weight.T
+                )
         return torch.tanh(logits / layout.logit_softcap) * layout.logit_softcap
 
     def _prefill_chunk(self, token_ids, position_start) -> torch.Tensor:

@@ -60,6 +60,7 @@ def _prefill_attention_kernel(
     stride_out_token,
     stride_out_head,
     HEAD_DIM: tl.constexpr,
+    SEQ_START: tl.constexpr,
     NUM_TOKENS: tl.constexpr,
     GROUP: tl.constexpr,
     REL_LEN: tl.constexpr,
@@ -109,7 +110,7 @@ def _prefill_attention_kernel(
     # positions while seq offsets are array indices, so a position
     # threshold cannot be mapped to a loop start without a host-side
     # search (kept simple/correct; masking handles the window).
-    for seq_start in range(0, SEQ_LEN, BLOCK_S):
+    for seq_start in range(SEQ_START, SEQ_LEN, BLOCK_S):
         seq_offsets = seq_start + tl.arange(0, BLOCK_S)
         seq_mask = seq_offsets < SEQ_LEN
         key_pos = tl.load(
@@ -232,6 +233,7 @@ def prefill_attention(
     sliding: bool = True,
     window: int = 1024,
     rounding: str = "fp32",
+    skip_window_blocks: bool = False,
 ) -> torch.Tensor:
     """Flash-style batched attention for prefill chunks (one slot).
 
@@ -249,6 +251,19 @@ def prefill_attention(
 
     num_tokens, num_heads, head_dim = q.shape
     seq_len = keys.shape[1]
+
+    seq_start = 0
+    if skip_window_blocks and sliding:
+        # Host-side search (syncs; eager prefill only, not for graphs):
+        # first KV block that can contain keys >= min_qpos-window+1.
+        kpos_cpu = key_positions.detach().cpu()
+        if bool((kpos_cpu[1:] >= kpos_cpu[:-1]).all()):
+            qpos_min = int(query_positions.detach().cpu().min().item())
+            threshold = qpos_min - int(window) + 1
+            start_idx = int(
+                torch.searchsorted(kpos_cpu, torch.tensor(threshold)).item()
+            )
+            seq_start = (start_idx // _BLOCK_S) * _BLOCK_S
 
     output = torch.empty_like(q)
     grid = (
@@ -278,6 +293,7 @@ def prefill_attention(
         output.stride(0),
         output.stride(1),
         HEAD_DIM=head_dim,
+        SEQ_START=seq_start,
         GROUP=num_heads // keys.shape[0],
         REL_LEN=rel.shape[2],
         EXTENT=rel_table.shape[0],

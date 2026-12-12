@@ -29,6 +29,7 @@ from reference.model_reference import (
     InklingModelReference,
     _block_mix,
     _l2_clip,
+    _rms_norm,
     _unweighted_norm,
 )
 
@@ -72,7 +73,12 @@ class StaticDecodeAdapter:
             dtype=torch.float32,
         )
         self._position_counter = 0
+        self._proj_stack_cache: dict = {}
         self.last_ffn_out: torch.Tensor | None = None
+        # Visible KV length for decode_attention (<= max_len).  Set by
+        # GraphedAssembledDecoder per length bucket at capture time;
+        # replay does not read this Python attribute.
+        self.seq_len = max_len
 
     # -- state management (host-side, outside capture) -------------------
     @property
@@ -120,6 +126,54 @@ class StaticDecodeAdapter:
             self._conv_buf[slot, kind, :, :channels].copy_(hist.float())
         self.set_position(port._position)
 
+    def _stacked_weights(self, layer, names):
+        """Cached row-stacked projection weights for ``names``."""
+        key = (layer, tuple(names))
+        stacked = self._proj_stack_cache.get(key)
+        if stacked is None:
+            stacked = torch.cat(
+                [
+                    self._port._layer_weight(layer, name)
+                    for name in names
+                ],
+                dim=0,
+            ).contiguous()
+            self._proj_stack_cache[key] = stacked
+        return stacked
+
+    def _kv_stacked_weights(self, layer):
+        """Cached [2, kv_width, D] stack of attn_k / attn_v weights."""
+        stacked = self._proj_stack_cache.get((layer, "kv"))
+        if stacked is None:
+            stacked = torch.stack(
+                [
+                    self._port._layer_weight(layer, "attn_k"),
+                    self._port._layer_weight(layer, "attn_v"),
+                ]
+            ).contiguous()
+            self._proj_stack_cache[(layer, "kv")] = stacked
+        return stacked
+
+    def _bmm_r(self, x2, wstack):
+        """Batched ``_proj_r`` for stacked k/v weights: x2 [2, ..., D]."""
+        if wstack.dtype == torch.bfloat16:
+            return torch.bmm(
+                x2.to(torch.bfloat16), wstack.transpose(1, 2)
+            ).float()
+        return torch.bmm(x2, wstack.transpose(1, 2))
+
+    def _proj_r(self, x, weight):
+        """``_round(_proj(x, W))`` with the redundant cast pair elided.
+
+        In bf16 mode the listed weights are BF16: ``_proj`` already
+        returns BF16-valued FP32 (matmul in BF16, cast out), so the
+        following ``_round`` (to(bf16).float()) is value-identity and
+        only launches cast kernels.  Composition is bit-identical.
+        """
+        if weight.dtype == torch.bfloat16:
+            return (x.to(torch.bfloat16) @ weight.T).float()
+        return self._port._round(self._port._proj(x, weight))
+
     # -- static short convolution (mirrors port._short_conv) ----------
     def _short_conv_static(self, slot, name, x, taps, dynamic=None):
         port = self._port
@@ -139,7 +193,7 @@ class StaticDecodeAdapter:
         return port._round((out + x) / math.sqrt(terms))
 
     # -- static attention core (mirrors port._attention_core) ----------
-    def _attention_static(self, slot, layer, inputs):
+    def _attention_static(self, slot, layer, inputs, exec_q=None):
         port = self._port
         layout = self._layout
         eps = layout.norm_eps
@@ -157,33 +211,85 @@ class StaticDecodeAdapter:
                 )
             )
 
-        q = port._round(port._proj(q_in, port._layer_weight(layer, "attn_q"))).view(
-            heads, dim
-        )
-        q = port._round(
-            _l2_clip(q * port._layer_weight(layer, "attn_q_clip"), layout.qk_clip)
-        )
+        # Fused projections: sliding layers share one input stream, so
+        # rel/gate/k/v (and q when not reused) come from one GEMM;
+        # full layers use a q-stack GEMM plus a batched k/v GEMM.
+        # Sink (FP32 weights) and dynamic conv projections stay separate.
+        def _split(fused, names):
+            segments = {}
+            offset = 0
+            for name in names:
+                width = port._layer_weight(layer, name).shape[0]
+                segments[name] = fused[..., offset : offset + width]
+                offset += width
+            return segments
+
+        if sliding:
+            names = (["attn_q"] if exec_q is None else []) + [
+                "attn_rel",
+                "attn_gate",
+                "attn_k",
+                "attn_v",
+            ]
+            fused = self._proj_r(q_in, self._stacked_weights(layer, names))
+            segments = _split(fused, names)
+            projected_by_kind = {
+                "k": segments["attn_k"],
+                "v": segments["attn_v"],
+            }
+        else:
+            q_names = (["attn_q"] if exec_q is None else []) + [
+                "attn_rel",
+                "attn_gate",
+            ]
+            fused_q = self._proj_r(
+                q_in, self._stacked_weights(layer, q_names)
+            )
+            segments = _split(fused_q, q_names)
+            kv_out = self._bmm_r(
+                torch.stack([k_in, v_in]).unsqueeze(1),
+                self._kv_stacked_weights(layer),
+            ).squeeze(1)
+            projected_by_kind = {"k": kv_out[0], "v": kv_out[1]}
+
+        if exec_q is not None:
+            # Reuse the executor's fused-QKV q projection (identical to
+            # the port's _proj output pre-attn_q_clip; verified maxdiff
+            # 3e-5).  Apply the learned per-element scale + clip + tau
+            # here.  Note the fused epilogue already clipped once; when
+            # neither clip is active (head norms typically ~11 < 22.6)
+            # this is exact.
+            q = port._round(
+                _l2_clip(
+                    exec_q * port._layer_weight(layer, "attn_q_clip"),
+                    layout.qk_clip,
+                )
+            )
+        else:
+            q = port._round(
+                _l2_clip(
+                    segments["attn_q"].view(heads, dim)
+                    * port._layer_weight(layer, "attn_q_clip"),
+                    layout.qk_clip,
+                )
+            )
         q = port._round(q * tau)
 
         rel = port._round(
-            port._proj(q_in, port._layer_weight(layer, "attn_rel"))
-        ).view(heads, layout.relative_length)
-        rel = port._round(
             _l2_clip(
-                rel * port._layer_weight(layer, "attn_rel_clip"),
+                segments["attn_rel"].view(heads, layout.relative_length)
+                * port._layer_weight(layer, "attn_rel_clip"),
                 layout.relative_clip,
             )
         )
         rel = port._round(rel * tau)
 
         sink = port._round(port._layer_weight(layer, "attn_sink_proj") @ q_in)
-        gate = port._round(port._proj(q_in, port._layer_weight(layer, "attn_gate")))
+        gate = segments["attn_gate"]
 
         convolved = []
         for x_in, kind in ((k_in, "k"), (v_in, "v")):
-            projected = port._round(
-                port._proj(x_in, port._layer_weight(layer, f"attn_{kind}"))
-            )
+            projected = projected_by_kind[kind]
             dynamic = None
             if not sliding:
                 dynamic = port._round(
@@ -206,13 +312,13 @@ class StaticDecodeAdapter:
 
         context = decode_attention(
             q.unsqueeze(0),
-            self._keys_buf[slot],
-            self._values_buf[slot],
+            self._keys_buf[slot][:, : self.seq_len, :],
+            self._values_buf[slot][:, : self.seq_len, :],
             rel.unsqueeze(0),
             port._layer_weight(layer, "attn_rel_bias"),
             sink.unsqueeze(0),
             self._pos_buf,
-            self._key_pos_buf,
+            self._key_pos_buf[: self.seq_len],
             sliding=sliding,
             window=layout.window,
             rounding=port._rounding_mode,
@@ -221,8 +327,8 @@ class StaticDecodeAdapter:
         gated = port._round(
             context.reshape(heads * dim) * torch.sigmoid(gate)
         )
-        attn_projected = port._round(
-            port._proj(gated, port._layer_weight(layer, "attn_output"))
+        attn_projected = self._proj_r(
+            gated, port._layer_weight(layer, "attn_output")
         )
         return self._short_conv_static(
             slot,
@@ -242,8 +348,13 @@ class StaticDecodeAdapter:
         stream_inputs = tuple(
             inputs.input_qkv[0, s].float() for s in range(3)
         )
+        exec_q = (
+            None
+            if inputs.q is None
+            else inputs.q[0].float()
+        )
         out = self._attention_static(
-            visit.visit_index, visit.layer_idx, stream_inputs
+            visit.visit_index, visit.layer_idx, stream_inputs, exec_q=exec_q
         )
         return out.unsqueeze(0).to(inputs.current_mix.dtype)
 
@@ -270,12 +381,48 @@ class StaticDecodeAdapter:
         return delta.to(inputs.moe_input.dtype)
 
 
+def _load_bf16_head(port: InklingModelReference) -> torch.Tensor:
+    """Shared BF16 output head (chunked load, cached on the port)."""
+    weight = port._device_cache.get("output.weight.bf16")
+    if weight is None:
+        vocab = port.layout.vocabulary
+        weight = torch.empty(
+            (vocab, port.layout.hidden),
+            device=port._device,
+            dtype=torch.bfloat16,
+        )
+        for start in range(0, vocab, 16384):
+            stop = min(start + 16384, vocab)
+            weight[start:stop].copy_(
+                port._loader.tensor_outer_slice(
+                    "output.weight", start, stop
+                ).to(dtype=torch.bfloat16)
+            )
+        weight = weight.contiguous()
+        port._device_cache["output.weight.bf16"] = weight
+    return weight
+
+
+def _logits_bf16(port: InklingModelReference, final: torch.Tensor) -> torch.Tensor:
+    """Softcapped logits via the BF16 head (in-graph path)."""
+    normed = port._round(
+        _rms_norm(
+            final, port._weight("output_norm.weight"), port.layout.norm_eps
+        )
+    )
+    weight = _load_bf16_head(port)
+    logits = (normed.to(torch.bfloat16) @ weight.T).float()
+    return torch.tanh(logits / port.layout.logit_softcap) * port.layout.logit_softcap
+
+
 class GraphedAssembledDecoder:
     """One CUDA Graph of the full executor schedule with real compute.
 
     ``decode_token`` replays the graph for one token (position set from
-    the adapter counter, embedding copied into the static ``v0``) and
-    computes softcapped logits eagerly from the replayed bank state.
+    the adapter counter, embedding copied into the static ``v0``).  With
+    ``include_logits`` (default) the final mix + softcapped logits are
+    computed inside the captured graph into a static buffer; otherwise
+    they are computed eagerly from the replayed bank state.
     """
 
     def __init__(
@@ -285,33 +432,112 @@ class GraphedAssembledDecoder:
         port: InklingModelReference,
         v0: torch.Tensor,
         load_state_from: InklingModelReference | None = None,
+        buckets: tuple[int, ...] = (4096,),
+        include_logits: bool = True,
     ):
-        from loop.graph_capture import FullScheduleGraph
-
         self._adapter = adapter
         self._port = port
-        self._graph = FullScheduleGraph(executor, v0.detach().clone())
-        # Capture warmups pollute adapter buffers/counters; reset (and
-        # optionally transfer a prefilled port's state) after capture.
-        # Keep the captured ffn_out tensor reference: Python moe_fn does
-        # not re-run on replay, so this pool tensor is the replay output.
-        ffn_ref = adapter.last_ffn_out
+        self._executor = executor
+        self._include_logits = include_logits
+        max_len = adapter._max_len
+        chosen = sorted({b for b in buckets if 0 < b <= max_len} | {max_len})
+        self._buckets = tuple(chosen)
+        self._v0_static = v0.detach().clone()
+        self._logits_buf = (
+            torch.empty(
+                port.layout.vocabulary,
+                device=port._device,
+                dtype=torch.float32,
+            )
+            if include_logits
+            else None
+        )
+        # Build one graph per length bucket (all share the adapter's KV
+        # storage; smaller buckets capture shorter decode_attention
+        # scans).  Capture warmups pollute adapter buffers/counters;
+        # reset (and optionally transfer state) after all builds.
+        # Keep each graph's captured ffn_out tensor reference: Python
+        # moe_fn does not re-run on replay, so these pool tensors are
+        # the per-graph replay outputs.
+        self._graphs: dict[int, tuple] = {}
+        for bucket in chosen:
+            self._graphs[bucket] = self._capture_bucket(bucket)
+        adapter.seq_len = max_len
         adapter.reset_sequence()
         if load_state_from is not None:
             adapter.load_state_from_port(load_state_from)
-        adapter.last_ffn_out = ffn_ref
         self._next_position = adapter.position
+
+    def _capture_bucket(self, bucket: int):
+        adapter = self._adapter
+        port = self._port
+        adapter.seq_len = bucket
+        for _ in range(2):
+            self._executor.run_full_schedule(
+                self._v0_static,
+                use_static_bank=True,
+                retain_records=False,
+            )
+        torch.cuda.synchronize()
+        if self._include_logits:
+            # Pre-cache logits weights on device (first-use CPU->GPU
+            # copies are illegal during capture).  The head is the
+            # shared BF16 copy (0.9 GB) loaded in slices.
+            port._weight("output_res_query.weight")
+            port._weight("output_norm.weight")
+            _load_bf16_head(port)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            records, bank = self._executor.run_full_schedule(
+                self._v0_static, use_static_bank=True, retain_records=True
+            )
+            if self._include_logits:
+                final_hidden = (
+                    records[-1].moe.current_sources[0, -1].float()
+                    + adapter.last_ffn_out
+                )
+                stack = [
+                    bank.v0[0],
+                    *[b[0] for b in bank.completed_blocks[:3]],
+                ]
+                final_mix = _block_mix(
+                    stack,
+                    final_hidden,
+                    port._weight("output_res_query.weight").reshape(1, -1),
+                    port.layout.norm_eps,
+                )[0]
+                self._logits_buf.copy_(_logits_bf16(port, final_mix))
+        return graph, adapter.last_ffn_out, records, bank
+
+    def sync_to_adapter(self) -> None:
+        """Adopt the adapter's current position (e.g. after a graphed
+        prefill on the same adapter advanced it past a prompt)."""
+        self._next_position = self._adapter.position
+
+    def _bucket_for(self, position: int) -> int:
+        for bucket in self._buckets:
+            if bucket > position:
+                return bucket
+        raise ValueError(
+            f"position {position} exceeds max_len {self._buckets[-1]}"
+        )
 
     def decode_token(self, token_id: int) -> torch.Tensor:
         port = self._port
+        bucket = self._bucket_for(self._next_position)
         self._adapter.set_position(self._next_position)
+        graph, ffn_ref, records, bank = self._graphs[bucket]
+        self._adapter.last_ffn_out = ffn_ref
         v0 = (
             port.embedding_row_normed(token_id)
             .unsqueeze(0)
             .to(dtype=torch.bfloat16)
         )
-        records, bank = self._graph.replay(v0)
+        self._v0_static.copy_(v0)
+        graph.replay()
         self._next_position += 1
+        if self._include_logits:
+            return self._logits_buf.clone()
         final_hidden = (
             records[-1].moe.current_sources[0, -1].float()
             + self._adapter.last_ffn_out
@@ -327,3 +553,4 @@ class GraphedAssembledDecoder:
 
 
 __all__ = ["StaticDecodeAdapter", "GraphedAssembledDecoder"]
+

@@ -604,6 +604,83 @@ With the Q8_0 GGUF present and authoritative sources fetched
   Executor uses it for shared-mix gated visits at T<=128 (grouped
   above); cross_pass_read still runs for AttentionInputs.messages /
   MoE stream. Graphed decode improved 31.7 -> 25.2 ms/token.
+* Capturable grouped Q8 GEMM (`q8_grouped_expert_gemm_capturable`):
+  same math as the grouped wrapper but static-shape launch metadata
+  (argsort + one-hot counts + cumsum; grid (E, out_blocks, grid_z)
+  with an in-kernel stride loop over token blocks and an early-skip
+  branch). No .item()/unique syncs; graph capture + replay with new
+  inputs verified by test. Measured 1.11-1.86x the grouped wrapper's
+  event time at T=1..2048 (results/q8-grouped-capturable/bench.csv) --
+  the early-skip branch is essential (without it, masked token-block
+  iterations made it 24-75x slower). Not yet wired into the port's
+  batched MoE (still grouped wrapper); prerequisite for graphed
+  prefill.
+* Native CUDA C++ pilot verdict (benchmarks/cuda_pilot/): the static
+  grouped GEMV reimplemented via torch C++ extension (nvcc sm_120a).
+  v1 (warp-per-8-rows, scalar loads): correct but 0.21-0.42x Triton.
+  v2 (warp-per-row, int4 vectorized loads): parity at T=128
+  (gate_up 1.02x, down 0.80x) but 0.26-0.47x at T=1 (decode latency:
+  too few programs, serial row loops). Eager launch overhead is a
+  wash (wall ~ event time for both). Decision: **stay on Triton** --
+  hand CUDA at best matches it on this kernel and loses where it
+  matters (decode); remaining kernels are bandwidth/latency-bound or
+  GEMM-shaped (cuBLAS/Triton-dot territory; CUTLASS BF16 unavailable
+  on sm_120). Revisit only if a future kernel is smem-latency-bound
+  in a way Triton cannot express.
+* Length-bucketed decode graphs (opt-in): GraphedAssembledDecoder can
+  capture one graph per KV-length bucket sharing the same buffers
+  (smaller buckets scan less masked KV). Measured neutral at tokens
+  260-300 (58.7 vs 58.7 ms/token vs single-4096; attention scan is
+  not the dominant cost there -- absolute time also rose vs the
+  short-context bench, likely sustained-load clocks). Default is a
+  single bucket; bucket-crossing correctness covered by test.
+* Performance batch (measured): wide-tile static Q8 GEMV (256-elem
+  iterations) 80->31.7 us gate_up / 30->21 us down under rotating
+  experts, and now beats the grouped wrapper at T=128 too (1083 vs
+  1592 us event-loop); adapter reuses executor fused-QKV q (attn_q_clip
+  applied adapter-side; exact when clips inactive, verified 3e-5
+  pre-scale); graphed batched prefill (static batched adapter +
+  capturable GEMM) 96 tok/s vs 14 eager in-session (both
+  throttle-affected; argmax agreement 96.7%); grouped-GEMM dispatch
+  BLOCK_TOKENS=64 for T>=256 (sweep 1.7-1.8x @T=512); round-elision at
+  adapter projection sites (bit-identical); final logits computed
+  inside the decode graph; attention window-skip (in-kernel for
+  decode, host SEQ_START for prefill; 3.52x at S=8192 sliding).
+  Graphed decode at tokens 260-300: 23.3 ms/token single-4096.
+  N-gram speculative decoding (verified batched chunks, snapshot
+  rollback): exact vs same-path sequential greedy (test), bench after
+  130-token warm history: 42.2s vs 84.8s sequential for 64 tokens
+  (2.0x, acceptance 45/48 drafts, 1 rounding flip vs size-1 path);
+  absolute rates depressed by sustained-load clocks in-session.
+  KV-cache quantization deferred (accuracy/long-context only).
+* Graphed prefill follow-ups: capture streams records (last visit
+  only retained) so the graph pool fits alongside resident experts;
+  batched logits load the output head in BF16 chunks in bf16 mode
+  (FP32 path unchanged). Two-process bench (fresh allocator state per
+  phase): eager port 14.3 tok/s vs graphed 145 tok/s for 512 tokens
+  in-session (both throttle-affected; argmax agreement 95.5%).
+  Text demo (scripts/demo_generate.py) runs prompt -> graphed
+  prefill -> graphed decode with greedy/sampling/speculative modes.
+* BF16 rounding residuals (analysis, no code change): divergence vs
+  the monolithic port comes from three rounding-point differences,
+  all at bf16-ulp scale: (1) decode_attention kernel rounds exp
+  weights (then divides by denom) vs port rounding probs=exp/denom;
+  (2) fused gate keeps the mixture in FP32 vs materialized BF16
+  messages in the grouped path; (3) GEMM accumulation order (tensor-
+  core tiles / split reductions vs cublas GEMV).  Measured effect:
+  per-visit diffs <=0.25 (1 ulp at magnitude), logits maxdiff ~0.2
+  after 1 token growing to ~1.0 after 4 greedy steps, greedy argmax
+  agreement holds on all tested sequences (divergence needs a near-
+  tie to flip).  Bit-exact BF16 agreement would require replicating
+  the port's exact op order everywhere -- rejected as not worth the
+  performance cost; FP32 mode remains the exact oracle (3.1e-5).
+* Fused adapter projections: sliding layers compute rel+gate+k+v
+  (+q when not reused) in one stacked GEMM; full layers use a
+  q-stack GEMM plus batched k/v GEMM (dynamic conv projections stay
+  separate FP32).  Single-visit outputs match the port to rounding
+  level (identical diffs to pre-fusion); graphed decode 23.3 -> 22.1
+  ms/token at tokens 260-300 (thermal variance across runs is large;
+  bucketed measured 17.9 ms in the same run).
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
@@ -622,10 +699,10 @@ cd Inkling2minikernel_llm
 python -m pytest -q            # GPU venv
 ```
 
-Result (GPU venv): **501 passed, 15 skipped** (real-file smoke/wiring/
+Result (GPU venv): **524 passed, 22 skipped** (real-file smoke/wiring/
 prefill/residency tests skip unless `INKLING_GGUF_PATH` is set; all
 pass against the downloaded Q8_0 file). Under the CPU-only system
-Python the same run gives 220 passed / 296 skipped (CUDA kernel tests
+Python the same run gives 228 passed / 318 skipped (CUDA kernel tests
 skip).
 
 The tests also pass when launched from the repository root with:

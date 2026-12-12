@@ -1,0 +1,413 @@
+"""OpenAI-compatible local server over the graphed engine.
+
+Endpoints: GET /health, GET /v1/models, POST /v1/completions,
+POST /v1/chat/completions (both support stream=true SSE).  Single
+engine instance; requests are serialized (one sequence at a time).
+Chat prompts are concatenated raw (``role: content`` lines) because
+the checkpoint ships no chat template -- point LM Studio (or any
+client) at completions if you template client-side.
+
+Usage (from the Inkling2minikernel_llm directory, GPU venv):
+    set INKLING_GGUF_PATH=...gguf   (PowerShell: $env:INKLING_GGUF_PATH="...")
+    python scripts/serve_openai.py --port 1234
+"""
+
+from __future__ import annotations
+
+import argparse
+import codecs
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from loop.loop_executor import (
+    LoopExecutor,
+    LoopFeatureFlags,
+    build_all_layer_params,
+)
+from reference.gguf_loader import GGUFLoader
+from reference.model_reference import InklingModelReference
+from reference.sampling import SamplerConfig, sample_token
+from reference.static_batched_adapter import (
+    GraphedBatchedPrefill,
+    StaticBatchedAdapter,
+)
+from reference.static_decode_adapter import GraphedAssembledDecoder
+from reference.tokenizer import GGUFTokenizer
+
+KERNEL_FLAGS = LoopFeatureFlags(
+    use_custom_attnres_read=True,
+    use_custom_cross_pass_read=True,
+    use_custom_message_gate=True,
+    use_custom_loop_qkv=True,
+    use_packed_qkv_postprocess=True,
+)
+MODEL_ID = "inkling-2-mini"
+
+
+class Engine:
+    """Single-sequence graphed prefill+decode engine."""
+
+    def __init__(self, gguf_path: str, max_len: int = 2048):
+        loader = GGUFLoader(gguf_path)
+        self.tokenizer = GGUFTokenizer.from_loader(loader)
+        self.port = InklingModelReference(
+            loader, device="cuda", rounding="bf16",
+            preload_all_experts=True,
+        )
+        params = build_all_layer_params(
+            loader, dtype=torch.bfloat16, device="cuda"
+        )
+        self.adapter = StaticBatchedAdapter(
+            port=self.port, max_len=max_len, max_chunk=512
+        )
+        executor = LoopExecutor(
+            params,
+            self.adapter.attention_fn,
+            self.adapter.moe_fn,
+            KERNEL_FLAGS,
+        )
+        self.graphed_prefill = GraphedBatchedPrefill(
+            executor, self.adapter, self.port, chunk_size=512
+        )
+        v0 = torch.zeros(
+            (1, self.port.layout.hidden),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        self.decoder = GraphedAssembledDecoder(
+            executor, self.adapter, self.port, v0, buckets=(max_len,)
+        )
+        self.max_len = max_len
+        self.lock = threading.Lock()
+
+    def generate(self, prompt_ids, max_tokens, config: SamplerConfig,
+                 seed: int = 0, stop_strings=()):
+        """Yield (token_id, text_delta) per generated token.
+
+        Caller must hold self.lock.  Ends with finish_reason via
+        StopIteration value substitute: yields (None, finish_reason)
+        as a final sentinel tuple.
+        """
+        if len(prompt_ids) + max_tokens > self.max_len:
+            raise ValueError(
+                f"prompt+max_tokens exceeds max_len {self.max_len} (reduce max_tokens or restart server with larger --max-len)"
+            )
+        logits = self.graphed_prefill.prefill(prompt_ids)
+        self.decoder.sync_to_adapter()
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        history = list(prompt_ids)
+        last = logits[-1]
+        decoder_utf8 = codecs.getincrementaldecoder("utf-8")(
+            errors="replace"
+        )
+        finish = "length"
+        generated = 0
+        text_so_far = ""
+        emitted = 0
+        while generated < max_tokens:
+            tok = sample_token(last, history, config, generator)
+            if tok == self.tokenizer.eos_token_id:
+                finish = "stop"
+                break
+            generated += 1
+            history.append(tok)
+            text_so_far += decoder_utf8.decode(
+                self.tokenizer.token_bytes(tok)
+            )
+            stop_at = None
+            for s in stop_strings:
+                if s and s in text_so_far:
+                    idx = text_so_far.index(s)
+                    stop_at = idx if stop_at is None else min(stop_at, idx)
+            if stop_at is not None:
+                yield tok, text_so_far[emitted:stop_at]
+                finish = "stop"
+                break
+            yield tok, text_so_far[emitted:]
+            emitted = len(text_so_far)
+            last = self.decoder.decode_token(tok)
+        yield None, finish
+
+
+class Handler(BaseHTTPRequestHandler):
+    engine: Engine = None  # set by serve()
+
+    def log_message(self, *args):  # quiet
+        pass
+
+    def _send_json(self, obj, status=200):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(self, message, status=400):
+        self._send_json(
+            {"error": {"message": message, "type": "invalid_request_error"}},
+            status=status,
+        )
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._send_json({"status": "ok", "model": MODEL_ID})
+        elif self.path == "/v1/models":
+            self._send_json(
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": MODEL_ID,
+                            "object": "model",
+                            "owned_by": "local",
+                        }
+                    ],
+                }
+            )
+        else:
+            self._send_error_json("not found", status=404)
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(length) or b"{}")
+
+    def _prompt_to_ids(self, prompt) -> list[int]:
+        if isinstance(prompt, str):
+            return self.engine.tokenizer.encode(prompt)
+        if isinstance(prompt, list):
+            if prompt and isinstance(prompt[0], list):
+                # Batched prompts unsupported (single sequence engine).
+                raise ValueError("batched prompts are not supported")
+            return [int(t) for t in prompt]
+        raise ValueError("prompt must be a string or token id list")
+
+    def _config_from(self, body) -> SamplerConfig:
+        stop = body.get("stop") or []
+        if isinstance(stop, str):
+            stop = [stop]
+        cfg = SamplerConfig(
+            temperature=float(body.get("temperature", 0.0)),
+            top_k=int(body.get("top_k", 0)),
+            top_p=float(body.get("top_p", 1.0)),
+            min_p=float(body.get("min_p", 0.0)),
+            repetition_penalty=float(
+                body.get("repetition_penalty", 1.0)
+            ),
+        )
+        cfg.validate()
+        return cfg, [str(s) for s in stop]
+
+    def do_POST(self):
+        engine = self.engine
+        is_chat = self.path == "/v1/chat/completions"
+        if self.path not in ("/v1/completions", "/v1/chat/completions"):
+            self._send_error_json("not found", status=404)
+            return
+        try:
+            body = self._read_body()
+            if is_chat:
+                def _content_text(content) -> str:
+                    if isinstance(content, str):
+                        return content
+                    if isinstance(content, list):
+                        return "".join(
+                            str(part.get("text", ""))
+                            for part in content
+                            if isinstance(part, dict)
+                        )
+                    return ""
+
+                prompt_text = "".join(
+                    f"{m.get('role', 'user')}: "
+                    f"{_content_text(m.get('content', ''))}\n"
+                    for m in body.get("messages", [])
+                )
+                prompt_ids = engine.tokenizer.encode(prompt_text)
+            else:
+                prompt_ids = self._prompt_to_ids(body.get("prompt", ""))
+            max_tokens = int(body.get("max_tokens", 16))
+            if not prompt_ids:
+                raise ValueError(
+                    "prompt/messages must encode to at least one token"
+                )
+            config, stop_strings = self._config_from(body)
+            seed = int(body.get("seed", 0))
+            if len(prompt_ids) + max_tokens > engine.max_len:
+                raise ValueError(
+                    f"prompt+max_tokens exceeds max_len {engine.max_len} (reduce max_tokens or restart server with larger --max-len)"
+                )
+        except Exception as ex:
+            self._send_error_json(str(ex))
+            return
+
+        req_id = "chatcmpl-" + uuid.uuid4().hex[:12]
+        created = int(time.time())
+        stream = bool(body.get("stream", False))
+        with engine.lock:
+            responded = False
+            try:
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    responded = True
+                    finish = "length"
+                    for tok, payload in engine.generate(
+                        prompt_ids, max_tokens, config, seed, stop_strings
+                    ):
+                        if tok is None:
+                            finish = payload
+                            break
+                        if is_chat:
+                            chunk = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created, "model": MODEL_ID,
+                                "choices": [{
+                                    "index": 0, "finish_reason": None,
+                                    "delta": {"content": payload},
+                                }],
+                            }
+                        else:
+                            chunk = {
+                                "id": req_id, "object": "text_completion",
+                                "created": created, "model": MODEL_ID,
+                                "choices": [{
+                                    "index": 0, "text": payload,
+                                    "finish_reason": None,
+                                }],
+                            }
+                        self.wfile.write(
+                            f"data: {json.dumps(chunk)}\n\n".encode()
+                        )
+                        self.wfile.flush()
+                    if is_chat:
+                        final = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created, "model": MODEL_ID,
+                            "choices": [{
+                                "index": 0, "finish_reason": finish,
+                                "delta": {},
+                            }],
+                        }
+                    else:
+                        final = {
+                            "id": req_id, "object": "text_completion",
+                            "created": created, "model": MODEL_ID,
+                            "choices": [{
+                                "index": 0, "text": "",
+                                "finish_reason": finish,
+                            }],
+                        }
+                    self.wfile.write(
+                        f"data: {json.dumps(final)}\n\n".encode()
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                texts = []
+                completion_tokens = 0
+                finish = "length"
+                for tok, payload in engine.generate(
+                    prompt_ids, max_tokens, config, seed, stop_strings
+                ):
+                    if tok is None:
+                        finish = payload
+                        break
+                    completion_tokens += 1
+                    texts.append(payload)
+                text = "".join(texts)
+                usage = {
+                    "prompt_tokens": len(prompt_ids),
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": len(prompt_ids) + completion_tokens,
+                }
+                if is_chat:
+                    response = {
+                        "id": req_id, "object": "chat.completion",
+                        "created": created, "model": MODEL_ID,
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant", "content": text,
+                            },
+                            "finish_reason": finish,
+                        }],
+                        "usage": usage,
+                    }
+                else:
+                    response = {
+                        "id": req_id, "object": "text_completion",
+                        "created": created, "model": MODEL_ID,
+                        "choices": [{
+                            "index": 0, "text": text,
+                            "finish_reason": finish,
+                        }],
+                        "usage": usage,
+                    }
+                responded = True
+                self._send_json(response)
+            except Exception as ex:
+                traceback.print_exc()
+                if stream and responded:
+                    try:
+                        err = {
+                            "error": {
+                                "message": str(ex), "type": "server_error",
+                            }
+                        }
+                        self.wfile.write(
+                            f"data: {json.dumps(err)}\n\n".encode()
+                        )
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+                elif not responded:
+                    self._send_error_json(str(ex), status=500)
+
+
+
+def serve(engine: Engine, host: str, port: int) -> ThreadingHTTPServer:
+    Handler.engine = engine
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"serving {MODEL_ID} on http://{host}:{port} (Ctrl-C to stop)")
+    return server
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=1234)
+    parser.add_argument("--gguf", default=os.environ.get("INKLING_GGUF_PATH"))
+    parser.add_argument("--max-len", type=int, default=2048)
+    args = parser.parse_args()
+    if not args.gguf:
+        parser.error("set INKLING_GGUF_PATH or pass --gguf")
+    print("loading engine (preload_all_experts, ~30s)...", flush=True)
+    engine = Engine(args.gguf, max_len=args.max_len)
+    print("engine ready", flush=True)
+    server = serve(engine, args.host, args.port)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()
+

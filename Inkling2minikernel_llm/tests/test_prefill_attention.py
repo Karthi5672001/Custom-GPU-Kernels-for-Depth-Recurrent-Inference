@@ -101,6 +101,34 @@ def test_prefill_matches_decode_kernel(rounding):
 
 
 @requires_cuda
+def test_prefill_window_skip_matches_no_skip():
+    # Long-context sliding case: queries near position 5000, window 64;
+    # skipping KV blocks before the window must not change results.
+    T, S, H, KV, D, R, extent = 48, 512, 4, 2, 64, 32, 128
+    g = torch.Generator(device="cpu").manual_seed(3)
+    q = torch.randn(T, H, D, generator=g).cuda()
+    keys = torch.randn(KV, S, D, generator=g).cuda() / 4
+    values = torch.randn(KV, S, D, generator=g).cuda()
+    rel = torch.randn(T, H, R, generator=g).cuda() / 4
+    table = torch.randn(extent, R, generator=g).cuda() / 4
+    sink = torch.randn(T, H, generator=g).cuda()
+    qpos = torch.arange(5000, 5000 + T, device="cuda")
+    kpos = torch.arange(5000 + T - S, 5000 + T, device="cuda")
+
+    skipped = prefill_attention(
+        q, keys, values, rel, table, sink, qpos, kpos,
+        sliding=True, window=64, rounding="fp32",
+        skip_window_blocks=True,
+    )
+    full = prefill_attention(
+        q, keys, values, rel, table, sink, qpos, kpos,
+        sliding=True, window=64, rounding="fp32",
+        skip_window_blocks=False,
+    )
+    torch.testing.assert_close(skipped, full, rtol=1e-4, atol=1e-4)
+
+
+@requires_cuda
 def test_prefill_rejects_bad_inputs():
     args = _case(T=8, S=8)
     q, keys, values, rel, table, sink, qpos, kpos = args

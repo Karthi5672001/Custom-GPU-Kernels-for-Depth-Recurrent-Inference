@@ -47,7 +47,11 @@ def main():
         loader, dtype=torch.bfloat16, device="cuda"
     )
     rows = []
-    for max_len in (256, 2048):
+    configs = [
+        ("single4096", 4096, (4096,)),
+        ("bucketed", 4096, (256, 1024, 4096)),
+    ]
+    for label, max_len, buckets in configs:
         port = InklingModelReference(
             loader, device="cuda", rounding="bf16",
             preload_all_experts=True,
@@ -57,12 +61,14 @@ def main():
             params, adapter.attention_fn, adapter.moe_fn, KERNEL_FLAGS
         )
         v0 = port.embedding_row_normed(9707).unsqueeze(0).to(torch.bfloat16)
-        decoder = GraphedAssembledDecoder(executor, adapter, port, v0)
+        decoder = GraphedAssembledDecoder(
+            executor, adapter, port, v0, buckets=buckets
+        )
 
         token = 9707
         seq = [token]
         times = []
-        for _ in range(8):
+        for step in range(300):
             torch.cuda.synchronize()
             t0 = time.time()
             logits = decoder.decode_token(token)
@@ -70,12 +76,16 @@ def main():
             times.append((time.time() - t0) * 1000)
             token = int(logits.argmax())
             seq.append(token)
-        med = sorted(times)[len(times) // 2]
+        # Report tokens 260-300 (long-context regime for every config).
+        tail = sorted(times[260:])
+        med = tail[len(tail) // 2]
         row = {
+            "config": label,
             "max_len": max_len,
-            "median_ms_per_token": round(med, 2),
+            "buckets": "/".join(str(b) for b in buckets),
+            "median_ms_per_token_tok260_300": round(med, 2),
             "tok_per_s": round(1000.0 / med, 2),
-            "greedy_seq": " ".join(str(s) for s in seq),
+            "greedy_seq_head": " ".join(str(s) for s in seq[:10]),
         }
         rows.append(row)
         print(row)

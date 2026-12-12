@@ -1,0 +1,2 @@
+tokens,eager_s,eager_tok_per_s,graphed_s,graphed_tok_per_s,speedup,argmax_agree,last_row_max_logit_diff
+512,35.756,14.3,3.522,145.4,10.152,0.9551,0.45

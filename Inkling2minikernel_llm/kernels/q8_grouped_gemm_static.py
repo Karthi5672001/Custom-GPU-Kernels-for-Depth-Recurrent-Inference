@@ -106,6 +106,79 @@ def _q8_static_kernel(
     )
 
 
+@triton.jit
+def _q8_static_wide_kernel(
+    x_ptr,
+    ids_ptr,
+    scales_ptr,
+    quants_ptr,
+    out_ptr,
+    stride_x_row,
+    stride_id_row,
+    stride_scale_expert,
+    stride_quant_expert,
+    stride_quant_out,
+    stride_out_token,
+    stride_out_slot,
+    OUT_DIM: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    NUM_SLOTS: tl.constexpr,
+    BLOCK_OUT: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    NUM_KBLOCKS: tl.constexpr,
+):
+    # Wide-tile variant: loads NUM_KBLOCKS Q8 blocks per iteration as one
+    # contiguous [BLOCK_OUT, BLOCK_K] tile (better DRAM sector locality
+    # when experts stream cold).  Requires NUM_BLOCKS % NUM_KBLOCKS == 0.
+    pid_slot = tl.program_id(axis=0)
+    pid_o = tl.program_id(axis=1)
+
+    token = pid_slot // NUM_SLOTS
+    slot = pid_slot % NUM_SLOTS
+    expert = tl.load(ids_ptr + token * stride_id_row + slot)
+
+    out_offsets = pid_o * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+    out_mask = out_offsets < OUT_DIM
+    k_offsets = tl.arange(0, BLOCK_K)
+    kb_offsets = tl.arange(0, NUM_KBLOCKS)
+
+    acc = tl.zeros([BLOCK_OUT], dtype=tl.float32)
+    for group in range(0, NUM_BLOCKS, NUM_KBLOCKS):
+        scales = tl.load(
+            scales_ptr
+            + expert * stride_scale_expert
+            + out_offsets[:, None] * NUM_BLOCKS
+            + (group + kb_offsets)[None, :],
+            mask=out_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        quants = tl.load(
+            quants_ptr
+            + expert * stride_quant_expert
+            + out_offsets[:, None] * stride_quant_out
+            + group * 32
+            + k_offsets[None, :],
+            mask=out_mask[:, None],
+            other=0.0,
+        )
+        x_chunk = tl.load(
+            x_ptr + token * stride_x_row + group * 32 + k_offsets
+        ).to(tl.float32)
+        q3 = tl.reshape(quants, (BLOCK_OUT, NUM_KBLOCKS, 32))
+        x3 = tl.reshape(x_chunk, (NUM_KBLOCKS, 32))
+        weights = q3.to(tl.float32) * scales[:, :, None]
+        acc += tl.sum(tl.sum(weights * x3[None, :, :], axis=2), axis=1)
+
+    tl.store(
+        out_ptr
+        + token * stride_out_token
+        + slot * stride_out_slot
+        + out_offsets,
+        acc,
+        mask=out_mask,
+    )
+
+
 def q8_grouped_expert_gemm_static(
     x: torch.Tensor,
     expert_ids: torch.Tensor,
@@ -130,6 +203,40 @@ def q8_grouped_expert_gemm_static(
         dtype=torch.float32,
     )
     if num_tokens == 0 or num_slots == 0:
+        return output
+
+    # Wide-tile dispatch (measured 1.9-2.5x faster than the narrow
+    # kernel under cold-expert streaming at T=1; see
+    # benchmarks/bench_static_gemv_rotating.py).  Falls back to the
+    # original kernel when the block count is not divisible by 4.
+    if num_blocks % 4 == 0:
+        num_kblocks = 8 if num_blocks % 8 == 0 else 4
+        wide_block_out = 32
+        grid = (
+            num_tokens * num_slots,
+            triton.cdiv(out_dim, wide_block_out),
+        )
+        _q8_static_wide_kernel[grid](
+            x,
+            expert_ids,
+            scales,
+            quants,
+            output,
+            x.stride(0),
+            expert_ids.stride(0),
+            scales.stride(0),
+            quants.stride(0),
+            quants.stride(1),
+            output.stride(0),
+            output.stride(1),
+            OUT_DIM=out_dim,
+            NUM_BLOCKS=num_blocks,
+            NUM_SLOTS=num_slots,
+            BLOCK_OUT=wide_block_out,
+            BLOCK_K=32 * num_kblocks,
+            NUM_KBLOCKS=num_kblocks,
+            num_warps=_NUM_WARPS,
+        )
         return output
 
     grid = (
