@@ -100,7 +100,7 @@ class Engine:
         """
         if len(prompt_ids) + max_tokens > self.max_len:
             raise ValueError(
-                f"prompt+max_tokens exceeds max_len {self.max_len}"
+                f"prompt+max_tokens exceeds max_len {self.max_len} (reduce max_tokens or restart server with larger --max-len)"
             )
         logits = self.graphed_prefill.prefill(prompt_ids)
         self.decoder.sync_to_adapter()
@@ -245,7 +245,7 @@ class Handler(BaseHTTPRequestHandler):
             seed = int(body.get("seed", 0))
             if len(prompt_ids) + max_tokens > engine.max_len:
                 raise ValueError(
-                    f"prompt+max_tokens exceeds max_len {engine.max_len}"
+                    f"prompt+max_tokens exceeds max_len {engine.max_len} (reduce max_tokens or restart server with larger --max-len)"
                 )
         except Exception as ex:
             self._send_error_json(str(ex))
@@ -410,3 +410,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
