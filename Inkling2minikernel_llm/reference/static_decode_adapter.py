@@ -398,6 +398,11 @@ class GraphedAssembledDecoder:
                 self._logits_buf.copy_(port._logits_from_final(final_mix))
         return graph, adapter.last_ffn_out, records, bank
 
+    def sync_to_adapter(self) -> None:
+        """Adopt the adapter's current position (e.g. after a graphed
+        prefill on the same adapter advanced it past a prompt)."""
+        self._next_position = self._adapter.position
+
     def _bucket_for(self, position: int) -> int:
         for bucket in self._buckets:
             if bucket > position:

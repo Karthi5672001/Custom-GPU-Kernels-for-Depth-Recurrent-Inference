@@ -98,6 +98,58 @@ class GGUFLoader:
         self.metadata: dict[str, object] = {}
         self._parse_header()
 
+    _tokenizer_metadata_cache: dict | None = None
+
+    def tokenizer_metadata(self) -> dict:
+        """Tokenizer KV pairs (``tokenizer.ggml.*``, ``chat_template``).
+
+        Parsed lazily in a separate header pass so the main metadata
+        capture (model dims) is unchanged.  Results are cached.
+        """
+        if self._tokenizer_metadata_cache is not None:
+            return self._tokenizer_metadata_cache
+        result: dict[str, object] = {}
+        with self._path.open("rb") as handle:
+            reader = _Reader(handle)
+            if reader.read(4) != b"GGUF":
+                raise ValueError("missing GGUF magic")
+            reader.u32()  # version
+            reader.u64()  # tensor count
+            kv_count = reader.u64()
+            for _ in range(kv_count):
+                key = reader.string()
+                value_type = reader.u32()
+                capture = key.startswith(
+                    "tokenizer.ggml."
+                ) or key == "chat_template"
+                if capture and value_type in _KV_SCALAR_FORMATS:
+                    fmt, size = _KV_SCALAR_FORMATS[value_type]
+                    (result[key],) = struct.unpack(fmt, reader.read(size))
+                elif capture and value_type == 8:
+                    result[key] = reader.string()
+                elif capture and value_type == 9:
+                    elem_type = reader.u32()
+                    count = reader.u64()
+                    if elem_type == 8:
+                        result[key] = [
+                            reader.string() for _ in range(count)
+                        ]
+                    elif elem_type in _KV_SCALAR_FORMATS:
+                        fmt, size = _KV_SCALAR_FORMATS[elem_type]
+                        result[key] = [
+                            struct.unpack(fmt, reader.read(size))[0]
+                            for _ in range(count)
+                        ]
+                    else:
+                        raise ValueError(
+                            f"unsupported tokenizer array element type "
+                            f"{elem_type} for {key!r}"
+                        )
+                else:
+                    reader.skip_value(value_type)
+        self._tokenizer_metadata_cache = result
+        return result
+
     def _get_memmap(self):
         if self._memmap is None:
             self._memmap = np.memmap(
