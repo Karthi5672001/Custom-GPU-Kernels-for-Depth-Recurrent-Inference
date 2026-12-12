@@ -15,13 +15,23 @@ $body = @{
 } | ConvertTo-Json
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-$resp = Invoke-RestMethod `
-    -Uri "$BaseUrl/v1/completions" `
-    -Method Post `
-    -ContentType application/json `
-    -Body $body `
-    -TimeoutSec 600
+try {
+    $resp = Invoke-RestMethod `
+        -Uri "$BaseUrl/v1/completions" `
+        -Method Post `
+        -ContentType application/json `
+        -Body $body `
+        -TimeoutSec 600
+} catch {
+    $sw.Stop()
+    Write-Error "Could not connect to $BaseUrl - is the server running and listening on that port? Details: $($_.Exception.Message)"
+    exit 1
+}
 $sw.Stop()
+
+if ($null -eq $resp -or $null -eq $resp.usage) {
+    throw "Response from $BaseUrl has no usage object (streaming response?): $($resp | ConvertTo-Json -Depth 4 -Compress)"
+}
 
 $seconds = $sw.Elapsed.TotalSeconds
 $tokens = [int]$resp.usage.completion_tokens
