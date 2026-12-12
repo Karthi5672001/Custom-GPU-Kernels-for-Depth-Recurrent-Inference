@@ -10,9 +10,9 @@ Canonical development record: `Inkling2minikernel_llm/docs/loop_development_stat
 Session resume plan: [`NEXT_SESSION_PLAN.md`](NEXT_SESSION_PLAN.md).
 
 Headline numbers (RTX 5090, BF16, real weights): graphed decode
-**22.1 ms/token** (~45 tok/s; original port was 7.7 s/token), graphed
-prefill **145 tok/s** in-session, vs llama.cpp CPU at 111 ms/token
-decode / 45 tok/s prefill. Tests: 524 passed (GPU) / 228 passed (CPU).
+**22.1 ms/token** (~45 tok/s; original GPU port was 7.7 s/token), graphed
+prefill **145 tok/s** in-session (historical cold-start eager port:
+61 tok/s). Tests: 524 passed (GPU) / 228 passed (CPU).
 
 The repo-root `fused_kernel/` package holds the preserved, validated
 baseline kernels (inverse-RMS, QKV projection/postprocess,

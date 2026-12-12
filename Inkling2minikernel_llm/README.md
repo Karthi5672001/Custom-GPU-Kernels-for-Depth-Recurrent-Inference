@@ -18,7 +18,7 @@ OpenAI-compatible local server.
 |---|---:|---:|
 | Decode, original port (per-token disk reads) | 7,700 ms/token | — |
 | Decode, eager port (resident experts) | ~202 ms/token | 38× |
-| **Decode, graphed assembled** | **22.1 ms/token** (45 tok/s; bucketed 17.9 ms in same run) | **~350×**; 5× vs llama.cpp CPU (111 ms/token) |
+| **Decode, graphed assembled** | **22.1 ms/token** (45 tok/s; bucketed 17.9 ms in same run) | **~350× vs original GPU port** |
 | Prefill, eager port (512 tok, same-session) | 14.3 tok/s (thermally depressed; 61 tok/s cold historically) | — |
 | **Prefill, graphed** | **145 tok/s** (same-session bench, 95.5% argmax agreement) | ~10× same-session |
 | Speculative decode (warm history) | 2.0× vs sequential same-path | acceptance-dependent |
