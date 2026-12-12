@@ -653,6 +653,14 @@ With the Q8_0 GGUF present and authoritative sources fetched
   (2.0x, acceptance 45/48 drafts, 1 rounding flip vs size-1 path);
   absolute rates depressed by sustained-load clocks in-session.
   KV-cache quantization deferred (accuracy/long-context only).
+* Graphed prefill follow-ups: capture streams records (last visit
+  only retained) so the graph pool fits alongside resident experts;
+  batched logits load the output head in BF16 chunks in bf16 mode
+  (FP32 path unchanged). Two-process bench (fresh allocator state per
+  phase): eager port 14.3 tok/s vs graphed 145 tok/s for 512 tokens
+  in-session (both throttle-affected; argmax agreement 95.5%).
+  Text demo (scripts/demo_generate.py) runs prompt -> graphed
+  prefill -> graphed decode with greedy/sampling/speculative modes.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
