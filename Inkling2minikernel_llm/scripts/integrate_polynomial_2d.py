@@ -71,12 +71,10 @@ def integrate_callable_2d(f, x0, x1, y0, y1, nx=200, ny=200):
 def _demo():
     # f(x, y) = 3x^2 y + 2x y^2 - x + 4
     coeffs = [
-        [4, 0, 2],   # x^0: 4 + 0*y + 2*y^2
-        [-1, 0, 0],  # x^1: -x  (plus 2*x*y^2 below via row/col swap check)
+        [4, 0, 0],   # x^0: 4
+        [-1, 0, 2],  # x^1: -x + 2*x*y^2
         [0, 3, 0],   # x^2: 3*x^2*y
     ]
-    # Fix the xy^2 term placement: coefficient of x^1 y^2 is coeffs[1][2].
-    coeffs[1][2] = 2
     x0, x1, y0, y1 = 0, 1, 0, 2
     exact = integrate_polynomial_2d(coeffs, x0, x1, y0, y1)
     numeric = integrate_callable_2d(
