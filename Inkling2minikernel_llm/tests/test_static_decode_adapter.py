@@ -124,6 +124,55 @@ def test_graphed_decode_bucketed_matches_monolithic():
 
 @requires_cuda
 @requires_gguf
+def test_graphed_decode_long_context_after_transfer():
+    # Positions >1024 (sliding window) with transferred prefill state:
+    # exercises window-skip + long KV scans end-to-end.
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    torch.manual_seed(0)
+    prompt = torch.randint(0, 100000, (2100,)).tolist()
+
+    mono = InklingModelReference(loader, device="cuda", rounding="bf16")
+    mono.prefill(prompt)
+    # Two greedy continuations, then snapshot state at 2102 tokens.
+    l1 = mono.decode_token(9707)
+    tok_b = int(l1.argmax())
+    l2 = mono.decode_token(tok_b)
+    tok_c = int(l2.argmax())
+
+    # Snapshot state (at 2102 tokens) to CPU before the compared decode.
+    kv_cpu = {
+        s: (p.cpu(), k.cpu(), v.cpu()) for s, (p, k, v) in mono._kv.items()
+    }
+    conv_cpu = {k: v.cpu() for k, v in mono._conv_hist.items()}
+    position = mono._position
+    expected_next = mono.decode_token(tok_c)
+    del mono
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    import types
+
+    shim = types.SimpleNamespace(
+        _kv={
+            s: (p.cuda(), k.cuda(), v.cuda()) for s, (p, k, v) in kv_cpu.items()
+        },
+        _conv_hist={k: v.cuda() for k, v in conv_cpu.items()},
+        _position=position,
+    )
+
+    port = InklingModelReference(
+        loader, device="cuda", rounding="bf16", preload_all_experts=True
+    )
+    decoder = _make_decoder(
+        loader, port, load_state_from=shim, max_len=2304, buckets=(2304,)
+    )
+    logits = decoder.decode_token(tok_c)
+    assert int(logits.argmax()) == int(expected_next.argmax())
+    torch.testing.assert_close(logits, expected_next, rtol=0.3, atol=3.0)
+
+
+@requires_cuda
+@requires_gguf
 def test_graphed_decode_after_prefill_transfer():
     loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
 
