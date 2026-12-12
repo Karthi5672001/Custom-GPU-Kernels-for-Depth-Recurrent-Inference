@@ -29,6 +29,7 @@ from reference.model_reference import (
     InklingModelReference,
     _block_mix,
     _l2_clip,
+    _rms_norm,
     _unweighted_norm,
 )
 
@@ -305,6 +306,40 @@ class StaticDecodeAdapter:
         return delta.to(inputs.moe_input.dtype)
 
 
+def _load_bf16_head(port: InklingModelReference) -> torch.Tensor:
+    """Shared BF16 output head (chunked load, cached on the port)."""
+    weight = port._device_cache.get("output.weight.bf16")
+    if weight is None:
+        vocab = port.layout.vocabulary
+        weight = torch.empty(
+            (vocab, port.layout.hidden),
+            device=port._device,
+            dtype=torch.bfloat16,
+        )
+        for start in range(0, vocab, 16384):
+            stop = min(start + 16384, vocab)
+            weight[start:stop].copy_(
+                port._loader.tensor_outer_slice(
+                    "output.weight", start, stop
+                ).to(dtype=torch.bfloat16)
+            )
+        weight = weight.contiguous()
+        port._device_cache["output.weight.bf16"] = weight
+    return weight
+
+
+def _logits_bf16(port: InklingModelReference, final: torch.Tensor) -> torch.Tensor:
+    """Softcapped logits via the BF16 head (in-graph path)."""
+    normed = port._round(
+        _rms_norm(
+            final, port._weight("output_norm.weight"), port.layout.norm_eps
+        )
+    )
+    weight = _load_bf16_head(port)
+    logits = (normed.to(torch.bfloat16) @ weight.T).float()
+    return torch.tanh(logits / port.layout.logit_softcap) * port.layout.logit_softcap
+
+
 class GraphedAssembledDecoder:
     """One CUDA Graph of the full executor schedule with real compute.
 
@@ -371,10 +406,11 @@ class GraphedAssembledDecoder:
         torch.cuda.synchronize()
         if self._include_logits:
             # Pre-cache logits weights on device (first-use CPU->GPU
-            # copies are illegal during capture).
+            # copies are illegal during capture).  The head is the
+            # shared BF16 copy (0.9 GB) loaded in slices.
             port._weight("output_res_query.weight")
             port._weight("output_norm.weight")
-            port._weight("output.weight")
+            _load_bf16_head(port)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             records, bank = self._executor.run_full_schedule(
@@ -395,7 +431,7 @@ class GraphedAssembledDecoder:
                     port._weight("output_res_query.weight").reshape(1, -1),
                     port.layout.norm_eps,
                 )[0]
-                self._logits_buf.copy_(port._logits_from_final(final_mix))
+                self._logits_buf.copy_(_logits_bf16(port, final_mix))
         return graph, adapter.last_ffn_out, records, bank
 
     def sync_to_adapter(self) -> None:

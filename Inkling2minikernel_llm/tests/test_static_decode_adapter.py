@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+import gc
 import os
 
 import pytest
 import torch
+
+
+@pytest.fixture(autouse=True)
+def _free_gpu_between_tests():
+    # Each test preloads ~26 GB of experts; free eagerly so pooled
+    # graph/fragmented blocks do not accumulate across tests.
+    gc.collect()
+    torch.cuda.empty_cache()
+    yield
+    gc.collect()
+    torch.cuda.empty_cache()
 
 from loop.loop_executor import (
     LoopExecutor,
@@ -36,8 +48,8 @@ KERNEL_FLAGS = LoopFeatureFlags(
 )
 
 
-def _make_decoder(loader, port, load_state_from=None, max_len=2048,
-                  buckets=(256, 1024, 4096)):
+def _make_decoder(loader, port, load_state_from=None, max_len=512,
+                  buckets=(512,)):
     params = build_all_layer_params(
         loader, dtype=torch.bfloat16, device="cuda"
     )

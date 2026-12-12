@@ -28,6 +28,15 @@ requires_gguf = pytest.mark.skipif(
     reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
 )
 
+@pytest.fixture(autouse=True)
+def _free_gpu_between_tests():
+    gc.collect()
+    torch.cuda.empty_cache()
+    yield
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
 KERNEL_FLAGS = LoopFeatureFlags(
     use_custom_attnres_read=True,
     use_custom_cross_pass_read=True,

@@ -26,6 +26,7 @@ from loop.loop_executor import (
 )
 from reference.gguf_loader import GGUFLoader
 from reference.model_reference import InklingModelReference
+from reference.sampling import SamplerConfig, sample_token
 from reference.speculative_decode import NGramSpeculativeDecoder
 from reference.static_batched_adapter import (
     GraphedBatchedPrefill,
@@ -49,16 +50,30 @@ def main():
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-k", type=int, default=0)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--min-p", type=float, default=0.0)
+    parser.add_argument("--repetition-penalty", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--speculative", action="store_true",
                         help="use n-gram speculative decoding (greedy only)")
     parser.add_argument("--gguf", default=os.environ.get("INKLING_GGUF_PATH"))
-    parser.add_argument("--max-len", type=int, default=2048)
+    parser.add_argument("--max-len", type=int, default=1024)
     args = parser.parse_args()
     if not args.gguf:
         parser.error("set INKLING_GGUF_PATH or pass --gguf")
-    if args.speculative and args.temperature != 0.0:
-        parser.error("--speculative supports greedy decoding only")
+    sampler_config = SamplerConfig(
+        temperature=args.temperature,
+        top_k=args.top_k,
+        top_p=args.top_p,
+        min_p=args.min_p,
+        repetition_penalty=args.repetition_penalty,
+    )
+    sampler_config.validate()
+    if args.speculative and not sampler_config.is_greedy:
+        parser.error(
+            "--speculative supports greedy decoding only "
+            "(temperature=0, top-k=0, top-p=1, min-p=0, penalty=1)"
+        )
 
     loader = GGUFLoader(args.gguf)
     tokenizer = GGUFTokenizer.from_loader(loader)
@@ -97,19 +112,12 @@ def main():
     torch.cuda.synchronize()
     prefill_s = time.time() - t0
 
-    generator = torch.Generator(device="cpu").manual_seed(args.seed)
+    generator = torch.Generator(
+        device=port._device
+    ).manual_seed(args.seed)
 
-    def sample(logits: torch.Tensor) -> int:
-        if args.temperature == 0.0:
-            return int(logits.argmax())
-        probs = torch.softmax(logits.float() / args.temperature, dim=-1)
-        if args.top_k > 0:
-            top = torch.topk(probs, args.top_k)
-            pick = int(
-                torch.multinomial(top.values, 1, generator=generator)
-            )
-            return int(top.indices[pick])
-        return int(torch.multinomial(probs, 1, generator=generator))
+    def sample(logits: torch.Tensor, history: list[int]) -> int:
+        return sample_token(logits, history, sampler_config, generator)
 
     generated: list[int] = []
     t0 = time.time()
@@ -120,13 +128,13 @@ def main():
         )
     else:
         decoder.sync_to_adapter()
-        tok = sample(prefill_logits[-1])
+        tok = sample(prefill_logits[-1], prompt_ids)
         while len(generated) < args.max_new_tokens and tok != tokenizer.eos_token_id:
             generated.append(tok)
             if len(generated) >= args.max_new_tokens:
                 break
             logits = decoder.decode_token(tok)
-            tok = sample(logits)
+            tok = sample(logits, prompt_ids + generated)
     torch.cuda.synchronize()
     decode_s = time.time() - t0
 
