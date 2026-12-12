@@ -90,8 +90,10 @@ $env:INKLING_GGUF_PATH = "K:\LM Studio\lmstudio-community\Inkling-2-Mini-GGUF\In
    automatically when C: free < 5 GB.
 4. **Small-VRAM fallback**: auto-degrade graphed→eager when <32 GB card
    (currently OOMs instead).
-5. **Long-context**: graphed decode ≫4096 positions untested end-to-end;
-   KV quantization deferred (accuracy/graph constraints, documented).
+5. **Long-context**: sliding-ring KV + bf16 storage implemented and
+   tested to 2100 positions (window-skip must be disabled for ring
+   reads — fixed). 32768 needs ~31 GB peak (borderline on this desktop);
+   8192/16384 are the practical server settings today.
 6. **Optional/deferred:** BF16 bit-exactness (analysis done, rejected),
    persistent monolithic kernel (decided against), CUTLASS revisit if
    upstream ships sm_120 BF16, learned drafter for speculation.

@@ -90,17 +90,23 @@ class NGramSpeculativeDecoder:
         adapter = self._adapter
         pos = adapter.position
         return (
-            adapter._keys_buf[:, :, :pos, :].clone(),
-            adapter._values_buf[:, :, :pos, :].clone(),
+            adapter._keys_full[:, :, :pos, :].clone(),
+            adapter._values_full[:, :, :pos, :].clone(),
+            adapter._keys_slide.clone(),
+            adapter._values_slide.clone(),
+            adapter._key_pos_slide.clone(),
             adapter._conv_buf.clone(),
             pos,
         )
 
     def _restore(self, snap) -> None:
-        keys, values, conv, pos = snap
+        keys_f, values_f, keys_s, values_s, key_pos_s, conv, pos = snap
         adapter = self._adapter
-        adapter._keys_buf[:, :, :pos, :].copy_(keys)
-        adapter._values_buf[:, :, :pos, :].copy_(values)
+        adapter._keys_full[:, :, :pos, :].copy_(keys_f)
+        adapter._values_full[:, :, :pos, :].copy_(values_f)
+        adapter._keys_slide.copy_(keys_s)
+        adapter._values_slide.copy_(values_s)
+        adapter._key_pos_slide.copy_(key_pos_s)
         adapter._conv_buf.copy_(conv)
         adapter.set_position(pos)
 

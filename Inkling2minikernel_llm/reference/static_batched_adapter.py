@@ -191,28 +191,34 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         k = port._round(_l2_clip(convolved[0], layout.qk_clip))
         v = port._round(_unweighted_norm(convolved[1], eps))
 
-        self._keys_buf[slot].index_copy_(
-            1, positions_row, k.transpose(0, 1)
+        self._kv_write(
+            slot, k.transpose(0, 1), v.transpose(0, 1), positions_row
         )
-        self._values_buf[slot].index_copy_(
-            1, positions_row, v.transpose(0, 1)
-        )
+        kv_keys, kv_values, kv_positions = self._kv_views(slot)
 
         attn_kernel = (
             prefill_attention if count >= 64 else decode_attention
         )
+        # Ring readers must not use the in-kernel window skip (seq
+        # indices are modulo window, not absolute positions).
+        extra_kwargs = (
+            {"window_skip": not sliding}
+            if attn_kernel is decode_attention
+            else {}
+        )
         context = attn_kernel(
-            q,
-            self._keys_buf[slot][:, : self.seq_len, :],
-            self._values_buf[slot][:, : self.seq_len, :],
-            rel,
-            port._layer_weight(layer, "attn_rel_bias"),
-            sink,
+            q.to(self._kv_dtype),
+            kv_keys,
+            kv_values,
+            rel.to(self._kv_dtype),
+            self._rel_table(layer),
+            sink.to(self._kv_dtype),
             positions_row,
-            self._key_pos_buf[: self.seq_len],
+            kv_positions,
             sliding=sliding,
             window=layout.window,
             rounding=port._rounding_mode,
+            **extra_kwargs,
         )
 
         gated = port._round(

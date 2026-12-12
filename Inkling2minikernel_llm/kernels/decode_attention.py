@@ -59,6 +59,7 @@ def _decode_attention_kernel(
     BLOCK_R: tl.constexpr,
     IS_SLIDING: tl.constexpr,
     WINDOW: tl.constexpr,
+    WINDOW_SKIP: tl.constexpr,
     ROUND_BF16: tl.constexpr,
 ):
     token = tl.program_id(axis=0)
@@ -97,7 +98,9 @@ def _decode_attention_kernel(
     # Sliding layers: skip KV blocks entirely before the window
     # (computed in-kernel from the query position; graph-safe).
     first_seq = 0
-    if IS_SLIDING:
+    if IS_SLIDING and WINDOW_SKIP:
+        # Only valid when seq index == absolute position (linear KV);
+        # ring-buffer readers must pass WINDOW_SKIP=False.
         first_seq = tl.maximum(q_pos - WINDOW + 1, 0)
         first_seq = (first_seq // BLOCK_S) * BLOCK_S
 
@@ -195,6 +198,7 @@ def decode_attention(
     sliding: bool = True,
     window: int = 1024,
     rounding: str = "fp32",
+    window_skip: bool = True,
 ) -> torch.Tensor:
     """Attention for query rows against a KV cache (one slot).
 
@@ -249,6 +253,7 @@ def decode_attention(
         BLOCK_R=triton.next_power_of_2(rel.shape[2]),
         IS_SLIDING=sliding,
         WINDOW=int(window),
+        WINDOW_SKIP=bool(window_skip),
         ROUND_BF16=rounding == "bf16",
         num_warps=_NUM_WARPS,
     )

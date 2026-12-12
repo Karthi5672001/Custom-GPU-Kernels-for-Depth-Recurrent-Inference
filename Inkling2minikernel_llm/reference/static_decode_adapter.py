@@ -54,13 +54,53 @@ class StaticDecodeAdapter:
             + (layout.layers - layout.loop_end)
         )
         device = port._device
-        self._keys_buf = torch.zeros(
-            (self._num_slots, layout.kv_heads, max_len, layout.head_dim),
-            device=device,
-            dtype=torch.float32,
+        # KV storage: full-attention slots keep max_len entries; sliding
+        # slots keep only the last `window` positions in a ring buffer
+        # (40 of 48 visits) -- this is what makes 32k contexts fit:
+        # ~1.2 GB total in bf16 vs 12.3 GB for naive fp32 full buffers.
+        # BF16 mode stores KV in bf16 (values are bf16-exact there);
+        # FP32 mode keeps fp32 storage.
+        self._kv_dtype = (
+            torch.bfloat16
+            if port._rounding_mode == "bf16"
+            else torch.float32
         )
-        self._values_buf = torch.zeros_like(self._keys_buf)
+        self._slide_len = int(layout.window)
+        from loop.visit_index import visit_coordinate
+
+        self._slot_is_sliding: list[bool] = []
+        self._slot_subidx: list[int] = []
+        n_full = n_slide = 0
+        for slot in range(self._num_slots):
+            layer_of_slot, _pass = visit_coordinate(slot)
+            sliding = bool(layout.sliding[layer_of_slot])
+            self._slot_is_sliding.append(sliding)
+            if sliding:
+                self._slot_subidx.append(n_slide)
+                n_slide += 1
+            else:
+                self._slot_subidx.append(n_full)
+                n_full += 1
+        self._keys_full = torch.zeros(
+            (max(n_full, 1), layout.kv_heads, max_len, layout.head_dim),
+            device=device,
+            dtype=self._kv_dtype,
+        )
+        self._values_full = torch.zeros_like(self._keys_full)
+        self._keys_slide = torch.zeros(
+            (max(n_slide, 1), layout.kv_heads, self._slide_len, layout.head_dim),
+            device=device,
+            dtype=self._kv_dtype,
+        )
+        self._values_slide = torch.zeros_like(self._keys_slide)
+        self._key_pos_slide = torch.full(
+            (max(n_slide, 1), self._slide_len),
+            -1_000_000_000,
+            device=device,
+            dtype=torch.int64,
+        )
         self._key_pos_buf = torch.arange(max_len, device=device)
+        self._rel_table_cache: dict = {}
         self._pos_buf = torch.zeros(1, device=device, dtype=torch.int64)
         self._conv_buf = torch.zeros(
             (
@@ -90,11 +130,64 @@ class StaticDecodeAdapter:
         self._pos_buf.fill_(int(position))
 
     def reset_sequence(self) -> None:
-        self._keys_buf.zero_()
-        self._values_buf.zero_()
+        self._keys_full.zero_()
+        self._values_full.zero_()
+        self._keys_slide.zero_()
+        self._values_slide.zero_()
+        self._key_pos_slide.fill_(-1_000_000_000)
         self._conv_buf.zero_()
         self.last_ffn_out = None
         self.set_position(0)
+
+    def _kv_write(self, slot, keys, values, positions) -> None:
+        """Write KV at absolute ``positions`` ([T] int64 tensor).
+
+        ``keys``/``values``: [kv_heads, T, dim] in compute dtype.
+        Sliding slots ring-wrap at ``pos % slide_len`` and record the
+        absolute position per entry; full slots write linearly.
+        """
+        sub = self._slot_subidx[slot]
+        if self._slot_is_sliding[slot]:
+            idx = positions % self._slide_len
+            self._keys_slide[sub].index_copy_(
+                1, idx, keys.to(self._kv_dtype)
+            )
+            self._values_slide[sub].index_copy_(
+                1, idx, values.to(self._kv_dtype)
+            )
+            self._key_pos_slide[sub].index_copy_(0, idx, positions)
+        else:
+            self._keys_full[sub].index_copy_(
+                1, positions, keys.to(self._kv_dtype)
+            )
+            self._values_full[sub].index_copy_(
+                1, positions, values.to(self._kv_dtype)
+            )
+
+    def _kv_views(self, slot):
+        """(keys, values, key_positions) tensors for attention reads."""
+        sub = self._slot_subidx[slot]
+        if self._slot_is_sliding[slot]:
+            return (
+                self._keys_slide[sub],
+                self._values_slide[sub],
+                self._key_pos_slide[sub],
+            )
+        return (
+            self._keys_full[sub][:, : self.seq_len, :],
+            self._values_full[sub][:, : self.seq_len, :],
+            self._key_pos_buf[: self.seq_len],
+        )
+
+    def _rel_table(self, layer):
+        table = self._port._layer_weight(layer, "attn_rel_bias")
+        if self._kv_dtype == torch.bfloat16:
+            cached = self._rel_table_cache.get(layer)
+            if cached is None:
+                cached = table.to(torch.bfloat16).contiguous()
+                self._rel_table_cache[layer] = cached
+            return cached
+        return table
 
     def load_state_from_port(self, port: InklingModelReference) -> None:
         """Copy a monolithic port's KV/conv state into static buffers.
@@ -114,9 +207,9 @@ class StaticDecodeAdapter:
             slot = slot_map.get(mono_slot)
             if slot is None:
                 continue
-            idx = positions.to(torch.int64)
-            self._keys_buf[slot].index_copy_(1, idx, keys.float())
-            self._values_buf[slot].index_copy_(1, idx, values.float())
+            self._kv_write(
+                slot, keys.float(), values.float(), positions.to(torch.int64)
+            )
         for (mono_slot, name), hist in port._conv_hist.items():
             kind = _CONV_KINDS.get(name)
             slot = slot_map.get(mono_slot)
@@ -307,21 +400,22 @@ class StaticDecodeAdapter:
         v = port._round(_unweighted_norm(convolved[1], eps))
 
         # Static KV write at the current position (tensor-indexed).
-        self._keys_buf[slot].index_copy_(1, self._pos_buf, k.unsqueeze(1))
-        self._values_buf[slot].index_copy_(1, self._pos_buf, v.unsqueeze(1))
+        self._kv_write(slot, k.unsqueeze(1), v.unsqueeze(1), self._pos_buf)
+        kv_keys, kv_values, kv_positions = self._kv_views(slot)
 
         context = decode_attention(
-            q.unsqueeze(0),
-            self._keys_buf[slot][:, : self.seq_len, :],
-            self._values_buf[slot][:, : self.seq_len, :],
-            rel.unsqueeze(0),
-            port._layer_weight(layer, "attn_rel_bias"),
-            sink.unsqueeze(0),
+            q.unsqueeze(0).to(self._kv_dtype),
+            kv_keys,
+            kv_values,
+            rel.unsqueeze(0).to(self._kv_dtype),
+            self._rel_table(layer),
+            sink.unsqueeze(0).to(self._kv_dtype),
             self._pos_buf,
-            self._key_pos_buf[: self.seq_len],
+            kv_positions,
             sliding=sliding,
             window=layout.window,
             rounding=port._rounding_mode,
+            window_skip=not sliding,
         )[0]
 
         gated = port._round(
