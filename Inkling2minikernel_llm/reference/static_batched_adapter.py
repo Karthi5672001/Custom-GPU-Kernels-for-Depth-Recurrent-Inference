@@ -304,17 +304,37 @@ class GraphedBatchedPrefill:
         )
 
     def _build_graph(self, count: int) -> None:
-        from loop.graph_capture import FullScheduleGraph
-
+        # Custom streaming capture: retain_records=False + on_visit
+        # keeping only the last record, so the graph pool holds peak
+        # live intermediates (~one visit) instead of all 48 visits.
         adapter = self._adapter
         adapter.seq_len = adapter._max_len
-        v0 = torch.zeros(
+        v0_static = torch.zeros(
             (count, self._port.layout.hidden),
             device=self._port._device,
             dtype=torch.bfloat16,
         )
-        graph = FullScheduleGraph(self._executor, v0)
-        self._graphs[count] = (graph, adapter.last_ffn_out)
+        for _ in range(2):
+            self._executor.run_full_schedule(
+                v0_static, use_static_bank=True, retain_records=False
+            )
+        torch.cuda.synchronize()
+        last_record: list = []
+
+        def _keep_last(record):
+            last_record[:] = [record]
+
+        prev_callback = self._executor._on_visit
+        self._executor._on_visit = _keep_last
+        try:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                bank = self._executor.run_full_schedule(
+                    v0_static, use_static_bank=True, retain_records=False
+                )[1]
+        finally:
+            self._executor._on_visit = prev_callback
+        self._graphs[count] = (graph, adapter.last_ffn_out, last_record, bank, v0_static)
 
     def ensure_graphs(self, sizes) -> None:
         """Build graphs for chunk sizes (call before any forward runs;
@@ -340,11 +360,12 @@ class GraphedBatchedPrefill:
             [port.embedding_row_normed(t) for t in toks], dim=0
         ).to(torch.bfloat16)
         adapter.set_chunk_position(start, count)
-        graph, ffn_ref = self._graphs[count]
+        graph, ffn_ref, last_record, bank, v0_static = self._graphs[count]
         adapter.last_ffn_out = ffn_ref
-        records, bank = graph.replay(v0)
+        v0_static.copy_(v0)
+        graph.replay()
         final_hidden = (
-            records[-1].moe.current_sources[:, -1].float() + ffn_ref
+            last_record[0].moe.current_sources[:, -1].float() + ffn_ref
         )
         stack = [bank.v0, *[b for b in bank.completed_blocks[:3]]]
         final_mix = port._block_mix_batched(
