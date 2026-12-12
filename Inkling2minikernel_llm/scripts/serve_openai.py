@@ -254,6 +254,9 @@ class Handler(BaseHTTPRequestHandler):
         req_id = "chatcmpl-" + uuid.uuid4().hex[:12]
         created = int(time.time())
         stream = bool(body.get("stream", False))
+        include_usage = bool(
+            (body.get("stream_options") or {}).get("include_usage", False)
+        )
         with engine.lock:
             responded = False
             try:
@@ -264,12 +267,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     responded = True
                     finish = "length"
+                    completion_tokens = 0
                     for tok, payload in engine.generate(
                         prompt_ids, max_tokens, config, seed, stop_strings
                     ):
                         if tok is None:
                             finish = payload
                             break
+                        completion_tokens += 1
                         if is_chat:
                             chunk = {
                                 "id": req_id,
@@ -315,8 +320,35 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(
                         f"data: {json.dumps(final)}\n\n".encode()
                     )
+                    if include_usage:
+                        usage_chunk = {
+                            "id": req_id,
+                            "object": (
+                                "chat.completion.chunk"
+                                if is_chat
+                                else "text_completion"
+                            ),
+                            "created": created, "model": MODEL_ID,
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": len(prompt_ids),
+                                "completion_tokens": completion_tokens,
+                                "total_tokens": (
+                                    len(prompt_ids) + completion_tokens
+                                ),
+                            },
+                        }
+                        self.wfile.write(
+                            f"data: {json.dumps(usage_chunk)}\n\n".encode()
+                        )
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
+                    print(
+                        f"{req_id} prompt_tokens={len(prompt_ids)} "
+                        f"completion_tokens={completion_tokens} "
+                        f"finish={finish}",
+                        flush=True,
+                    )
                     return
 
                 texts = []
@@ -359,6 +391,12 @@ class Handler(BaseHTTPRequestHandler):
                         }],
                         "usage": usage,
                     }
+                print(
+                    f"{req_id} prompt_tokens={len(prompt_ids)} "
+                    f"completion_tokens={completion_tokens} "
+                    f"finish={finish}",
+                    flush=True,
+                )
                 responded = True
                 self._send_json(response)
             except Exception as ex:
