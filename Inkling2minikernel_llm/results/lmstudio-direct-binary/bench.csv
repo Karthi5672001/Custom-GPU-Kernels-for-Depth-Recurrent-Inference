@@ -1,0 +1,2 @@
+protocol,engine,prompt_tokens,completion_tokens,seconds,tok_per_s_wall,server_eval_tok_s,backend,flags
+short_19_to_64,lmstudio-llamacpp-direct,19,64,0.601,106.48,114.67,llama.cpp-win-x86_64-nvidia-cuda12-avx2-2.86.1 version 1.1.0-dev build 1 commit 59b7165,-ngl 999 -c 4096 -fa on

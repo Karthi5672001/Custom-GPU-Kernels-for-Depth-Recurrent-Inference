@@ -425,7 +425,11 @@ class GraphedBatchedPrefill:
         token_ids = [int(t) for t in token_ids]
         if not token_ids:
             raise ValueError("prefill requires at least one token")
-        if adapter.position + len(token_ids) > adapter._max_len:
+        # Fresh sequence: position resets below (reset_sequence), so
+        # only this request's own length must fit.  Checking the
+        # stale position instead rejects valid repeated prefills
+        # once cumulative prefill length passes max_len.
+        if len(token_ids) > adapter._max_len:
             raise ValueError("sequence exceeds adapter max_len")
 
         chunks = [

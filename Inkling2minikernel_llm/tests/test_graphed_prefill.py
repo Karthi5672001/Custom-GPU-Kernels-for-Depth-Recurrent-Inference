@@ -129,3 +129,34 @@ def test_graphed_prefill_then_decode_matches_monolithic():
     )
 
 
+@requires_cuda
+@requires_gguf
+def test_graphed_prefill_repeated_fresh_sequences():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    tokens = [9707, 1879, 11, 220, 9707, 1879]
+
+    port = InklingModelReference(
+        loader, device="cuda", rounding="bf16", preload_all_experts=True
+    )
+    adapter = StaticBatchedAdapter(port, max_len=8, max_chunk=2)
+    executor = LoopExecutor(
+        build_all_layer_params(loader, dtype=torch.bfloat16, device="cuda"),
+        adapter.attention_fn,
+        adapter.moe_fn,
+        KERNEL_FLAGS,
+    )
+    graphed = GraphedBatchedPrefill(executor, adapter, port, chunk_size=2)
+
+    # A single sequence longer than max_len is still rejected.
+    with pytest.raises(ValueError, match="exceeds adapter max_len"):
+        graphed.prefill(tokens * 2)
+
+    first = graphed.prefill(tokens)
+    # Stale position (6) + len (6) > max_len (8): prefill is a fresh
+    # sequence (reset_sequence inside), so this must not raise and
+    # must reproduce the first run.
+    second = graphed.prefill(tokens)
+    assert (second.argmax(dim=-1) == first.argmax(dim=-1)).all()
+    torch.testing.assert_close(second, first, rtol=0.3, atol=6.0)
+
+

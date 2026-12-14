@@ -691,6 +691,26 @@ With the Q8_0 GGUF present and authoritative sources fetched
   (7.7-12.5x end-to-end; results/ab-improved-vs-original/bench.csv).
   At the practical 4096 cap the improved decode bench is ~45 tok/s.
   Original server default cap raised to 100000.
+* Realistic-workload bench + repeated-prefill bug fix: same
+  4773-token document prompt -> 512 greedy tokens, both engines
+  cold (results/realistic-workload/bench.csv).  LM Studio bundled
+  llama.cpp run directly (backend cuda12 2.86.1, -ngl 999 -c 8192
+  -fa on; vendor CUDA DLLs must be on PATH): prefill 3757 tok/s
+  (1.27 s), decode 121.7 tok/s, total 5.52 s.  Improved graphed
+  engine (--max-len 8192): prefill 138.5 tok/s (34.5 s, derived
+  from 8/512 pair), decode 56.5 tok/s (flat vs short context -
+  ring KV), total 43.5 s.  Ratios: total 7.9x, prefill 27x,
+  decode 2.2x - prefill is now the dominant gap.  The earlier
+  LM Studio GUI/API load measured 1.18 tok/s was a pathological
+  partial-offload configuration; the same binary fully offloaded
+  measures 106.5 tok/s wall on the short 19->64 protocol
+  (114.7 tok/s server eval), so that ratio must not be cited
+  (see results/lmstudio-vs-improved/NOTE.md).  Bug found by this
+  bench: GraphedBatchedPrefill.prefill checked stale
+  adapter.position before reset_sequence(), so repeated long
+  prefills failed once cumulative length passed max_len; now
+  checks only the fresh sequence length (+ regression test
+  test_graphed_prefill_repeated_fresh_sequences).
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
