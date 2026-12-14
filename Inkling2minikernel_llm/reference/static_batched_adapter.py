@@ -17,6 +17,7 @@ import math
 import torch
 
 from kernels.decode_attention import decode_attention
+from kernels.moe_activation import moe_activation
 from kernels.prefill_attention import prefill_attention
 from kernels.q8_grouped_gemm import q8_grouped_expert_gemm_capturable
 from reference.model_reference import (
@@ -253,18 +254,12 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         gate_up = port._round(
             q8_grouped_expert_gemm_capturable(x, chosen, gu_s, gu_q)
         )
-        gate, up = torch.split(
-            gate_up, layout.expert_intermediate, dim=-1
-        )
-        activation = (
-            torch.tanh(gate / layout.gate_softcap) * layout.gate_softcap
-            * torch.sigmoid(gate)
-            * torch.tanh(up / layout.up_softcap) * layout.up_softcap
-        )
-        activation = port._round(activation)
         num_tokens, num_slots = chosen.shape
-        flat_activation = activation.reshape(
-            num_tokens * num_slots, layout.expert_intermediate
+        flat_activation = moe_activation(
+            gate_up,
+            layout.gate_softcap,
+            layout.up_softcap,
+            round_bf16=(port._rounding_mode == "bf16"),
         )
         down_out = q8_grouped_expert_gemm_capturable(
             flat_activation,
@@ -409,6 +404,8 @@ class GraphedBatchedPrefill:
         adapter.last_ffn_out = ffn_ref
         v0_static.copy_(v0)
         graph.replay()
+        if not compute_head:
+            return None
         final_hidden = (
             last_record[0].moe.current_sources[:, -1].float() + ffn_ref
         )
@@ -419,8 +416,6 @@ class GraphedBatchedPrefill:
             port._weight("output_res_query.weight").reshape(1, -1),
             port.layout.norm_eps,
         )[:, 0]
-        if not compute_head:
-            return None
         if last_only:
             final_mix = final_mix[-1:]
         return port._logits_from_final_batched(final_mix)

@@ -364,12 +364,74 @@ def _q8_grouped_staticmeta_kernel(
             )
 
 
+@triton.jit
+def _grouped_count_kernel(ids_ptr, counts_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    ids = tl.load(ids_ptr + offs, mask=mask, other=0).to(tl.int32)
+    tl.atomic_add(
+        counts_ptr + ids, tl.full([BLOCK], 1, tl.int32), mask=mask
+    )
+
+
+@triton.jit
+def _grouped_scatter_kernel(
+    ids_ptr, cursors_ptr, order_ptr, n, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(axis=0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    ids = tl.load(ids_ptr + offs, mask=mask, other=0).to(tl.int32)
+    pos = tl.atomic_add(
+        cursors_ptr + ids, tl.full([BLOCK], 1, tl.int32), mask=mask
+    )
+    tl.store(order_ptr + pos, offs, mask=mask)
+
+
+_EXPERT_IDS_CACHE: dict = {}
+
+
+def _grouped_metadata(flat_ids, num_experts, device):
+    """Counting-sort metadata: (expert_ids_all, offsets, order).
+
+    Replaces argsort + one-hot + cumsum with two atomic Triton
+    passes (count, scatter).  Within-group order is unspecified
+    (atomic scheduling); grouped GEMM outputs are per-token rows
+    whose K-accumulation order does not depend on group position,
+    so results are unchanged.  All shapes static (graph-capturable).
+    """
+    n = flat_ids.numel()
+    counts = torch.zeros(num_experts, device=device, dtype=torch.int32)
+    offsets = torch.zeros(
+        num_experts + 1, device=device, dtype=torch.int32
+    )
+    order = torch.empty(n, device=device, dtype=torch.int32)
+    if n:
+        block = 1024
+        grid = (triton.cdiv(n, block),)
+        _grouped_count_kernel[grid](flat_ids, counts, n, BLOCK=block)
+        torch.cumsum(counts, dim=0, out=offsets[1:])
+        cursors = offsets[:-1].clone()
+        _grouped_scatter_kernel[grid](
+            flat_ids, cursors, order, n, BLOCK=block
+        )
+    key = (num_experts, str(device))
+    expert_ids_all = _EXPERT_IDS_CACHE.get(key)
+    if expert_ids_all is None:
+        expert_ids_all = torch.arange(
+            num_experts, device=device, dtype=torch.int32
+        )
+        _EXPERT_IDS_CACHE[key] = expert_ids_all
+    return expert_ids_all, offsets, order
+
+
 def q8_grouped_expert_gemm_capturable(
     x: torch.Tensor,
     expert_ids: torch.Tensor,
     scales: torch.Tensor,
     quants: torch.Tensor,
-    grid_z: int = 8,
+    grid_z: int = 4,
 ) -> torch.Tensor:
     """Grouped Q8 expert GEMM with a static-shape launch (graph-safe).
 
@@ -398,19 +460,25 @@ def q8_grouped_expert_gemm_capturable(
         return output
 
     flat_ids = expert_ids.reshape(-1)
-    order = torch.argsort(flat_ids, stable=True)
-    # NOTE: torch.bincount syncs host-side (output sizing) and cannot be
-    # captured; one-hot sum has static shapes throughout.
-    counts = torch.nn.functional.one_hot(
-        flat_ids, num_classes=num_experts
-    ).sum(dim=0).to(torch.int32)
-    offsets = torch.zeros(
-        num_experts + 1, device=x.device, dtype=torch.int32
-    )
-    torch.cumsum(counts, dim=0, out=offsets[1:])
-    expert_ids_all = torch.arange(
-        num_experts, device=x.device, dtype=torch.int32
-    )
+    if num_experts <= 1024:
+        expert_ids_all, offsets, order = _grouped_metadata(
+            flat_ids, num_experts, x.device
+        )
+    else:
+        order = torch.argsort(flat_ids, stable=True)
+        # NOTE: torch.bincount syncs host-side (output sizing) and cannot be
+        # captured; one-hot sum has static shapes throughout.
+        counts = torch.nn.functional.one_hot(
+            flat_ids, num_classes=num_experts
+        ).sum(dim=0).to(torch.int32)
+        offsets = torch.zeros(
+            num_experts + 1, device=x.device, dtype=torch.int32
+        )
+        torch.cumsum(counts, dim=0, out=offsets[1:])
+        expert_ids_all = torch.arange(
+            num_experts, device=x.device, dtype=torch.int32
+        )
+        order = order.to(torch.int32)
 
     if num_tokens >= 256:
         block_out, block_tokens, num_warps = 64, 64, 4
@@ -454,6 +522,7 @@ def q8_grouped_expert_gemm_capturable(
         BLOCK_K=_BLOCK_K,
         BLOCK_KB=4 if num_blocks % 4 == 0 else 1,
         num_warps=num_warps,
+        num_stages=2,
     )
     return output
 

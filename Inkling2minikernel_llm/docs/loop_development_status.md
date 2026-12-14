@@ -741,6 +741,24 @@ With the Q8_0 GGUF present and authoritative sources fetched
   re-run: improved prefill 2196 tok/s (2.17 s), decode 58.4 tok/s,
   total 10.94 s vs llama.cpp 3679/121.4 tok/s, 5.55 s (gaps:
   prefill 1.68x, decode 2.08x, total 1.97x).
+* Prefill MoE bundle: grouped-GEMM dispatch sweep at real shapes
+  (gate 512x2304->2304, down 4096x1152->2304, E=128) found the
+  existing 64/64/kb4/w4 config already best; num_stages=2 +
+  grid_z 8->4 gains ~4-7%.  Metadata fusion: counting-sort via two
+  atomic Triton passes (count/scatter) replaces argsort+one-hot+
+  cumsum (~80 us/call eager).  Fused softcap activation Triton
+  kernel (kernels/moe_activation.py, algebraic tanh/sigmoid per
+  repo pattern) replaces the ~10-op torch formula; headless
+  chunks also skip block_mix.  Controlled segment timing:
+  steady 512-token chunk graph replay 107 -> 93 ms (-14%).
+  Server bench (now with full-prompt warmup so the 8/512 split
+  excludes graph-build one-offs; split remains variance-prone):
+  improved total 10.68 s (derived prefill ~1.06 s, decode
+  53.2 tok/s) vs llama.cpp 5.49 s (3725/122.7 tok/s).  Decode
+  profile (32 steps): GPU-bound 17.1 ms/token spread across all
+  kernels (wide Q8 GEMM 12.9%, fused QKV 10.3%, many ~1 us cast/
+  elementwise nodes) - no single dominant kernel; further decode
+  gains need cast/epilogue node reduction, not one fix.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
