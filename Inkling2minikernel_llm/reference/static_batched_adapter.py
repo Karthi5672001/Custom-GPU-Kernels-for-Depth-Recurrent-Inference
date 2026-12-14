@@ -403,9 +403,7 @@ class GraphedBatchedPrefill:
             raise ValueError(
                 f"no graph for chunk size {count}; call ensure_graphs first"
             )
-        v0 = torch.stack(
-            [port.embedding_row_normed(t) for t in toks], dim=0
-        ).to(torch.bfloat16)
+        v0 = port.embedding_rows_normed(toks).to(torch.bfloat16)
         adapter.set_chunk_position(start, count)
         graph, ffn_ref, last_record, bank, v0_static = self._graphs[count]
         adapter.last_ffn_out = ffn_ref

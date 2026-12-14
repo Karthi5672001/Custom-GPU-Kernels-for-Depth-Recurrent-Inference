@@ -725,6 +725,22 @@ With the Q8_0 GGUF present and authoritative sources fetched
   llama.cpp 3729/121.2 tok/s, 5.55 s - ratios now ~2.1-2.3x in
   both phases (was 7.9x total).  Output text unchanged.
   Regression test test_graphed_prefill_last_only_matches_full_last_row.
+* Batched embedding gather (CPU-resident) + greedy sampling shortcut:
+  embedding_row_normed did a GGUF slice + HtoD copy per token
+  (512x per prefill chunk, ~0.10 s/chunk measured host time).
+  embedding_rows_normed gathers from the loader-cached CPU FP32
+  embedding matrix and transfers once per chunk, used by the
+  graphed prefill path (monolithic oracle row loop unchanged;
+  batched RMS reduction differs by ~1 bf16 ulp).  A GPU-resident
+  FP32 copy was tried first and caused WDDM paging thrash
+  (chunks 0.13 s -> 13-19 s) because allocated+graph-pool memory
+  exceeded 32 GB VRAM next to preload-all experts; CPU-resident
+  avoids that entirely (93 GB RAM here).  sample_token greedy
+  path skips the _penalized_scores clone when repetition penalty
+  is disabled (argmax is dtype-order invariant).  Same workload
+  re-run: improved prefill 2196 tok/s (2.17 s), decode 58.4 tok/s,
+  total 10.94 s vs llama.cpp 3679/121.4 tok/s, 5.55 s (gaps:
+  prefill 1.68x, decode 2.08x, total 1.97x).
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
