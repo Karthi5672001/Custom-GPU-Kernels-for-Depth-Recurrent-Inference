@@ -39,12 +39,22 @@ _CONV_KINDS = {"k": 0, "v": 1, "attn": 2, "ffn": 3}
 class StaticDecodeAdapter:
     """Executor attention/MoE callables with static-shape state."""
 
-    def __init__(self, port: InklingModelReference, max_len: int = 2048):
+    def __init__(
+        self,
+        port: InklingModelReference,
+        max_len: int = 2048,
+        layer_params=None,
+    ):
         if port._device.type != "cuda":
             raise ValueError("StaticDecodeAdapter requires a CUDA port")
         if max_len <= 0:
             raise ValueError("max_len must be positive")
         self._port = port
+        # Optional executor params (dict[layer, LayerParams]); when
+        # given, attn_q/k/v stacks source from params' transposed
+        # qkv_weights instead of loading duplicate copies into the
+        # port weight cache (values/dtypes identical in bf16 mode).
+        self._layer_params = layer_params
         self._layout = port.layout
         layout = self._layout
         self._max_len = max_len
@@ -219,16 +229,32 @@ class StaticDecodeAdapter:
             self._conv_buf[slot, kind, :, :channels].copy_(hist.float())
         self.set_position(port._position)
 
+    def _stack_source(self, layer, name):
+        """Weight tensor for stacking: executor params' transposed
+        qkv_weights view when available (bf16 mode), else the port
+        weight cache.  Values are identical either way (elementwise
+        cast from the same dequantized FP32 loader tensor)."""
+        if self._layer_params is not None and name in (
+            "attn_q",
+            "attn_k",
+            "attn_v",
+        ):
+            idx = ("attn_q", "attn_k", "attn_v").index(name)
+            tensor = self._layer_params[layer].qkv_weights[idx].T
+            if tensor.dtype == torch.bfloat16:
+                return tensor
+        return self._port._layer_weight(layer, name)
+
+    def _stack_width(self, layer, name):
+        return self._stack_source(layer, name).shape[0]
+
     def _stacked_weights(self, layer, names):
         """Cached row-stacked projection weights for ``names``."""
         key = (layer, tuple(names))
         stacked = self._proj_stack_cache.get(key)
         if stacked is None:
             stacked = torch.cat(
-                [
-                    self._port._layer_weight(layer, name)
-                    for name in names
-                ],
+                [self._stack_source(layer, name) for name in names],
                 dim=0,
             ).contiguous()
             self._proj_stack_cache[key] = stacked
@@ -240,8 +266,8 @@ class StaticDecodeAdapter:
         if stacked is None:
             stacked = torch.stack(
                 [
-                    self._port._layer_weight(layer, "attn_k"),
-                    self._port._layer_weight(layer, "attn_v"),
+                    self._stack_source(layer, "attn_k"),
+                    self._stack_source(layer, "attn_v"),
                 ]
             ).contiguous()
             self._proj_stack_cache[(layer, "kv")] = stacked
@@ -312,7 +338,7 @@ class StaticDecodeAdapter:
             segments = {}
             offset = 0
             for name in names:
-                width = port._layer_weight(layer, name).shape[0]
+                width = self._stack_width(layer, name)
                 segments[name] = fused[..., offset : offset + width]
                 offset += width
             return segments

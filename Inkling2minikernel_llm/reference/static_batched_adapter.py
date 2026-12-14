@@ -37,8 +37,9 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         port: InklingModelReference,
         max_len: int = 2048,
         max_chunk: int = 512,
+        layer_params=None,
     ):
-        super().__init__(port, max_len=max_len)
+        super().__init__(port, max_len=max_len, layer_params=layer_params)
         if max_chunk <= 0:
             raise ValueError("max_chunk must be positive")
         self._max_chunk = max_chunk
@@ -108,7 +109,7 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
             segments = {}
             offset = 0
             for name in names:
-                width = port._layer_weight(layer, name).shape[0]
+                width = self._stack_width(layer, name)
                 segments[name] = fused[..., offset : offset + width]
                 offset += width
             return segments

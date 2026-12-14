@@ -64,7 +64,9 @@ def test_graphed_prefill_matches_port_prefill():
     params = build_all_layer_params(
         loader, dtype=torch.bfloat16, device="cuda"
     )
-    adapter = StaticBatchedAdapter(port, max_len=64, max_chunk=2)
+    adapter = StaticBatchedAdapter(
+        port, max_len=64, max_chunk=2, layer_params=params
+    )
     executor = LoopExecutor(
         params, adapter.attention_fn, adapter.moe_fn, KERNEL_FLAGS
     )
@@ -98,7 +100,9 @@ def test_graphed_prefill_then_decode_matches_monolithic():
     params = build_all_layer_params(
         loader, dtype=torch.bfloat16, device="cuda"
     )
-    adapter = StaticBatchedAdapter(port, max_len=64, max_chunk=2)
+    adapter = StaticBatchedAdapter(
+        port, max_len=64, max_chunk=2, layer_params=params
+    )
     executor = LoopExecutor(
         params, adapter.attention_fn, adapter.moe_fn, KERNEL_FLAGS
     )
@@ -138,9 +142,14 @@ def test_graphed_prefill_repeated_fresh_sequences():
     port = InklingModelReference(
         loader, device="cuda", rounding="bf16", preload_all_experts=True
     )
-    adapter = StaticBatchedAdapter(port, max_len=8, max_chunk=2)
+    params = build_all_layer_params(
+        loader, dtype=torch.bfloat16, device="cuda"
+    )
+    adapter = StaticBatchedAdapter(
+        port, max_len=8, max_chunk=2, layer_params=params
+    )
     executor = LoopExecutor(
-        build_all_layer_params(loader, dtype=torch.bfloat16, device="cuda"),
+        params,
         adapter.attention_fn,
         adapter.moe_fn,
         KERNEL_FLAGS,
@@ -169,9 +178,14 @@ def test_graphed_prefill_last_only_matches_full_last_row():
     port = InklingModelReference(
         loader, device="cuda", rounding="bf16", preload_all_experts=True
     )
-    adapter = StaticBatchedAdapter(port, max_len=64, max_chunk=2)
+    params = build_all_layer_params(
+        loader, dtype=torch.bfloat16, device="cuda"
+    )
+    adapter = StaticBatchedAdapter(
+        port, max_len=64, max_chunk=2, layer_params=params
+    )
     executor = LoopExecutor(
-        build_all_layer_params(loader, dtype=torch.bfloat16, device="cuda"),
+        params,
         adapter.attention_fn,
         adapter.moe_fn,
         KERNEL_FLAGS,

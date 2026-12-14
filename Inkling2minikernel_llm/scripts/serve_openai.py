@@ -68,7 +68,7 @@ class Engine:
             loader, dtype=torch.bfloat16, device="cuda"
         )
         self.adapter = StaticBatchedAdapter(
-            port=self.port, max_len=max_len, max_chunk=512
+            port=self.port, max_len=max_len, max_chunk=512, layer_params=params
         )
         executor = LoopExecutor(
             params,
