@@ -102,7 +102,7 @@ class Engine:
             raise ValueError(
                 f"prompt+max_tokens exceeds max_len {self.max_len} (reduce max_tokens or restart server with larger --max-len)"
             )
-        logits = self.graphed_prefill.prefill(prompt_ids)
+        logits = self.graphed_prefill.prefill(prompt_ids, last_only=True)
         self.decoder.sync_to_adapter()
         generator = torch.Generator(device="cuda").manual_seed(seed)
         history = list(prompt_ids)

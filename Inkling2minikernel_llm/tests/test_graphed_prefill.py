@@ -160,3 +160,28 @@ def test_graphed_prefill_repeated_fresh_sequences():
     torch.testing.assert_close(second, first, rtol=0.3, atol=6.0)
 
 
+@requires_cuda
+@requires_gguf
+def test_graphed_prefill_last_only_matches_full_last_row():
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    tokens = [9707, 1879, 11, 220, 9707, 1879]
+
+    port = InklingModelReference(
+        loader, device="cuda", rounding="bf16", preload_all_experts=True
+    )
+    adapter = StaticBatchedAdapter(port, max_len=64, max_chunk=2)
+    executor = LoopExecutor(
+        build_all_layer_params(loader, dtype=torch.bfloat16, device="cuda"),
+        adapter.attention_fn,
+        adapter.moe_fn,
+        KERNEL_FLAGS,
+    )
+    graphed = GraphedBatchedPrefill(executor, adapter, port, chunk_size=2)
+
+    full = graphed.prefill(tokens)
+    last = graphed.prefill(tokens, last_only=True)
+    assert last.shape == (1, full.shape[1])
+    assert int(last[0].argmax()) == int(full[-1].argmax())
+    torch.testing.assert_close(last[0], full[-1], rtol=0.3, atol=6.0)
+
+

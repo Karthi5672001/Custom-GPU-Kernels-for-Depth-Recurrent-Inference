@@ -711,6 +711,20 @@ With the Q8_0 GGUF present and authoritative sources fetched
   prefills failed once cumulative length passed max_len; now
   checks only the fresh sequence length (+ regression test
   test_graphed_prefill_repeated_fresh_sequences).
+* Prefill logits-cat fix (supersedes the 138.5 tok/s prefill figure
+  above): step-profiling the 4773-token prefill showed chunk
+  replays at ~0.32 s/512 tokens but the final torch.cat of
+  all-position FP32 logits taking 30.1 s - retained [T, 200058]
+  logits (3.8 GB) plus the concatenated copy pushed the allocator
+  to 38.9 GB reserved, past physical VRAM into WDDM paging.
+  GraphedBatchedPrefill gains last_only mode (skip LM head except
+  final position; default unchanged for oracle tests/benchmarks);
+  serving callers switched (serve_openai, speculative_decode x2,
+  demo_generate).  Same workload re-run: improved prefill
+  1609 tok/s (2.97 s), decode 57.7 tok/s, total 11.84 s vs
+  llama.cpp 3729/121.2 tok/s, 5.55 s - ratios now ~2.1-2.3x in
+  both phases (was 7.9x total).  Output text unchanged.
+  Regression test test_graphed_prefill_last_only_matches_full_last_row.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess

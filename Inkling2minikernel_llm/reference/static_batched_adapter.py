@@ -386,11 +386,15 @@ class GraphedBatchedPrefill:
             if size not in self._graphs:
                 self._build_graph(int(size))
 
-    def _forward_chunk(self, toks, start: int) -> torch.Tensor:
+    def _forward_chunk(
+        self, toks, start: int, last_only: bool = False, compute_head: bool = True
+    ) -> torch.Tensor | None:
         """Forward one chunk at absolute position ``start``.
 
-        Returns logits [len(toks), vocab]; adapter state advances to
-        ``start + len(toks)``.  Graph for len(toks) must pre-exist.
+        Returns logits [len(toks), vocab] (or [1, vocab] when
+        ``last_only``; ``None`` when ``compute_head`` is False);
+        adapter state advances to ``start + len(toks)``.  Graph for
+        len(toks) must pre-exist.
         """
         port = self._port
         adapter = self._adapter
@@ -417,10 +421,22 @@ class GraphedBatchedPrefill:
             port._weight("output_res_query.weight").reshape(1, -1),
             port.layout.norm_eps,
         )[:, 0]
+        if not compute_head:
+            return None
+        if last_only:
+            final_mix = final_mix[-1:]
         return port._logits_from_final_batched(final_mix)
 
-    def prefill(self, token_ids) -> torch.Tensor:
-        """Prefill a fresh sequence; returns logits [len, vocab]."""
+    def prefill(self, token_ids, last_only: bool = False) -> torch.Tensor:
+        """Prefill a fresh sequence; returns logits [len, vocab].
+
+        With ``last_only``, returns only the final position's logits
+        [1, vocab] and skips the LM head for earlier chunks.  Serving
+        consumes only that row; computing/storing all-position
+        logits costs gigabytes and, with experts resident, pushed
+        the allocator past physical VRAM into WDDM paging (measured
+        30 s for the final cat on a 4773-token prompt).
+        """
         adapter = self._adapter
         token_ids = [int(t) for t in token_ids]
         if not token_ids:
@@ -441,6 +457,11 @@ class GraphedBatchedPrefill:
         self.ensure_graphs({len(toks) for _, toks in chunks})
         adapter.reset_sequence()
 
+        if last_only:
+            for start, toks in chunks[:-1]:
+                self._forward_chunk(toks, start, compute_head=False)
+            start, toks = chunks[-1]
+            return self._forward_chunk(toks, start, last_only=True)
         outputs = [
             self._forward_chunk(toks, start) for start, toks in chunks
         ]

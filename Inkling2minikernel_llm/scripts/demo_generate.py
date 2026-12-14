@@ -122,7 +122,7 @@ def main():
         return
 
     t0 = time.time()
-    prefill_logits = graphed_prefill.prefill(prompt_ids)
+    prefill_logits = graphed_prefill.prefill(prompt_ids, last_only=True)
     torch.cuda.synchronize()
     prefill_s = time.time() - t0
 

@@ -1,3 +1,3 @@
 engine,prompt_tokens,completion_tokens,total_s,prefill_s,prefill_tok_s,decode_tok_s,text_head,text_tail
-lmstudio-llamacpp-direct,4773,512,5.52,1.27,3757.1,121.7,- What has been completed\n- What is in progress\n- What is bl,"ation report with all\n  measured numbers, known limitations,"
-improved,4773,512,43.52,34.45,138.5,56.5,- What has been implemented so far\n- What is still missing\n-,ised normalised\n  sources.\n* Benchmarks: `results/benchmark_
+lmstudio-llamacpp-direct,4773,512,5.55,1.28,3728.8,121.2,- What has been completed\n- What is in progress\n- What is bl,"ation report with all\n  measured numbers, known limitations,"
+improved,4773,512,11.84,2.97,1609.3,57.7,- What has been implemented so far\n- What is still missing\n-,ised normalised\n  sources.\n* Benchmarks: `results/benchmark_

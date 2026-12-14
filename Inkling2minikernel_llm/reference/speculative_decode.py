@@ -113,7 +113,7 @@ class NGramSpeculativeDecoder:
     def _generate_sampled(self, prompt_tokens, num_new, config, seed) -> list[int]:
         graphed = self._graphed
         adapter = self._adapter
-        logits = graphed.prefill(prompt_tokens)
+        logits = graphed.prefill(prompt_tokens, last_only=True)
         history = [int(t) for t in prompt_tokens]
         device = logits.device
         gen = torch.Generator(device=device).manual_seed(seed)
@@ -191,7 +191,7 @@ class NGramSpeculativeDecoder:
         if config is not None and not config.is_greedy:
             return self._generate_sampled(prompt_tokens, num_new, config, seed)
         adapter = self._adapter
-        logits = self._graphed.prefill(prompt_tokens)
+        logits = self._graphed.prefill(prompt_tokens, last_only=True)
         history = [int(t) for t in prompt_tokens]
         last_logits = logits[-1]
         pending = int(last_logits.argmax())
