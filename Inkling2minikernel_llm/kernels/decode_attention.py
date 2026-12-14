@@ -104,7 +104,12 @@ def _decode_attention_kernel(
         first_seq = tl.maximum(q_pos - WINDOW + 1, 0)
         first_seq = (first_seq // BLOCK_S) * BLOCK_S
 
-    for seq_start in range(first_seq, SEQ_LEN, BLOCK_S):
+    # Causal end: blocks past the query position are fully masked
+    # (distance < 0), so stop there.  Safe for linear and ring buffers
+    # (capped at SEQ_LEN).
+    seq_end = tl.minimum(SEQ_LEN, ((q_pos + BLOCK_S) // BLOCK_S) * BLOCK_S)
+
+    for seq_start in range(first_seq, seq_end, BLOCK_S):
         seq_offsets = seq_start + tl.arange(0, BLOCK_S)
         seq_mask = seq_offsets < SEQ_LEN
         key_pos = tl.load(

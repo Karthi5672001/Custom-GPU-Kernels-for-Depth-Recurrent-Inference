@@ -681,6 +681,16 @@ With the Q8_0 GGUF present and authoritative sources fetched
   level (identical diffs to pre-fusion); graphed decode 23.3 -> 22.1
   ms/token at tokens 260-300 (thermal variance across runs is large;
   bucketed measured 17.9 ms in the same run).
+* Causal-end attention skip + 100k-cap A/B: decode/prefill kernels
+  stop scanning past the maximum query position in the block (safe
+  for linear and ring buffers), so large max_len caps no longer
+  penalize short contexts.  Matched-capacity A/B (both servers
+  --max-len 100000, same 19-token prompt, 64 greedy tokens):
+  improved 9.8 tok/s (first run) / 6.1 tok/s (second, thermally
+  soaked) vs original eager port 0.79-0.80 tok/s in both runs
+  (7.7-12.5x end-to-end; results/ab-improved-vs-original/bench.csv).
+  At the practical 4096 cap the improved decode bench is ~45 tok/s.
+  Original server default cap raised to 100000.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess

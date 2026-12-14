@@ -8,7 +8,7 @@ two servers at a time: both preload expert weights and together they
 exceed VRAM.
 
 Usage (from the Inkling2minikernel_llm directory, GPU venv):
-    python scripts/serve_original.py --port 1235 --max-len 8192
+    python scripts/serve_original.py --port 1235 --max-len 100000
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from scripts.serve_openai import serve
 class OriginalEngine:
     """Eager monolithic-port engine with the server's generate protocol."""
 
-    def __init__(self, gguf_path: str, max_len: int = 8192):
+    def __init__(self, gguf_path: str, max_len: int = 100000):
         loader = GGUFLoader(gguf_path)
         self.tokenizer = GGUFTokenizer.from_loader(loader)
         self.port = InklingModelReference(
@@ -85,7 +85,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=1235)
     parser.add_argument("--gguf", default=os.environ.get("INKLING_GGUF_PATH"))
-    parser.add_argument("--max-len", type=int, default=8192)
+    parser.add_argument("--max-len", type=int, default=100000)
     args = parser.parse_args()
     if not args.gguf:
         parser.error("set INKLING_GGUF_PATH or pass --gguf")

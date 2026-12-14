@@ -110,7 +110,15 @@ def _prefill_attention_kernel(
     # positions while seq offsets are array indices, so a position
     # threshold cannot be mapped to a loop start without a host-side
     # search (kept simple/correct; masking handles the window).
-    for seq_start in range(SEQ_START, SEQ_LEN, BLOCK_S):
+    # Causal end IS safe in-kernel: blocks past the block's max query
+    # position are fully masked for linear buffers, and capping at
+    # SEQ_LEN makes it a no-op for ring buffers.  This keeps large
+    # max_len caps (e.g. 100k) from slowing short-context prefills.
+    max_qpos = tl.max(tl.where(token_mask, q_pos, -1), axis=0)
+    seq_end = tl.minimum(
+        SEQ_LEN, ((max_qpos + BLOCK_S) // BLOCK_S) * BLOCK_S
+    )
+    for seq_start in range(SEQ_START, seq_end, BLOCK_S):
         seq_offsets = seq_start + tl.arange(0, BLOCK_S)
         seq_mask = seq_offsets < SEQ_LEN
         key_pos = tl.load(
