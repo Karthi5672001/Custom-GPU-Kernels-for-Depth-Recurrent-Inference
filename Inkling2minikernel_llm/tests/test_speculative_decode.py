@@ -15,7 +15,11 @@ from loop.loop_executor import (
 )
 from reference.gguf_loader import GGUFLoader
 from reference.model_reference import InklingModelReference
-from reference.speculative_decode import NGramSpeculativeDecoder
+from reference.speculative_decode import (
+    NGramSpeculativeDecoder,
+    _ngram_next,
+    _ngram_next_slow,
+)
 from reference.static_batched_adapter import (
     GraphedBatchedPrefill,
     StaticBatchedAdapter,
@@ -37,6 +41,29 @@ requires_gguf = pytest.mark.skipif(
     not os.environ.get("INKLING_GGUF_PATH"),
     reason="set INKLING_GGUF_PATH to the real Q8_0 GGUF to run",
 )
+
+def test_proposer_freq_tiebreak_uses_most_recent_occurrence():
+    # Key [7,8,9] occurs with successor A(1) at 0 and 100, and B(2)
+    # at 50 and 60: frequencies tie (2 each); most-recent wins -> A.
+    # (Ranking by earliest occurrence would wrongly pick B.)
+    hist = [0] * 107
+    for start, tok in ((0, 1), (50, 2), (60, 2), (100, 1)):
+        hist[start:start + 3] = [7, 8, 9]
+        hist[start + 3] = tok
+    hist[104:107] = [7, 8, 9]
+    assert _ngram_next(hist, 3) == 1
+    assert _ngram_next_slow(hist, 3) == 1
+
+
+def test_proposer_fast_matches_slow_on_random_histories():
+    import random
+
+    rng = random.Random(0)
+    for _ in range(30):
+        hist = [rng.randrange(20) for _ in range(200)]
+        for n in (2, 3, 4, 6):
+            assert _ngram_next(hist, n) == _ngram_next_slow(hist, n)
+
 
 KERNEL_FLAGS = LoopFeatureFlags(
     use_custom_attnres_read=True,

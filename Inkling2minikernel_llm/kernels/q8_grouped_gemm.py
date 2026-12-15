@@ -436,8 +436,9 @@ def q8_grouped_expert_gemm_capturable(
     """Grouped Q8 expert GEMM with a static-shape launch (graph-safe).
 
     Same math/output as :func:`q8_grouped_expert_gemm`, but all launch
-    metadata is computed with static-shape torch ops (argsort,
-    bincount, cumsum) and the grid is ``(E, out_blocks, grid_z)`` with
+    metadata is computed with static-shape ops (atomic counting-sort
+    for E<=1024, else argsort/one-hot/cumsum) and the grid is
+    ``(E, out_blocks, grid_z)`` with
     an in-kernel stride loop over token blocks -- no ``.item()``
     syncs, no data-dependent shapes.  Expert-id range is not checked
     on the host (same contract as the static kernel).  Measured

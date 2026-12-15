@@ -64,7 +64,10 @@ def _freq_successor(data: bytes, key: bytes, nn: int) -> int | None:
                 data[(idx + nn) * 4 : (idx + nn) * 4 + 4], "little"
             )
             counts[tok] = counts.get(tok, 0) + 1
-            last[tok] = idx
+            # Traversal is descending: first sighting is the most
+            # recent occurrence - keep it (matches slow path ranking).
+            if tok not in last:
+                last[tok] = idx
         end = pos + klen - 4
         if end <= 0:
             break
@@ -193,7 +196,7 @@ class NGramSpeculativeDecoder:
             )
             chunk = [pending] + draft
             start = adapter.position
-            snap = self._snapshot()
+            snap = self._snapshot() if draft else None
             vlogits = graphed._forward_chunk(chunk, start)
             self.stats["rounds"] += 1
             self.stats["draft_proposed"] += len(draft)
@@ -269,7 +272,7 @@ class NGramSpeculativeDecoder:
             )
             chunk = [pending] + draft
             start = adapter.position
-            snap = self._snapshot()
+            snap = self._snapshot() if draft else None
             vlogits = self._graphed._forward_chunk(chunk, start)
             self.stats["rounds"] += 1
             self.stats["draft_proposed"] += len(draft)

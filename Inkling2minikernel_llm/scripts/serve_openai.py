@@ -101,6 +101,8 @@ class Engine:
         # N-gram speculative decoding (non-streaming requests only;
         # see generate).  max_draft=0 (default) disables it.
         self._speculative = None
+        if not 0 <= speculative_ngram <= 32:
+            raise ValueError("speculative_ngram must be in [0, 32]")
         if speculative_ngram > 0:
             self._speculative = NGramSpeculativeDecoder(
                 self.graphed_prefill,
