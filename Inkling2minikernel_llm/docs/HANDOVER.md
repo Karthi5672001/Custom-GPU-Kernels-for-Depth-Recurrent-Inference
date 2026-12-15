@@ -1,0 +1,234 @@
+# Handover — Inkling 2 Mini custom GPU kernels
+
+State as of 2026-12-15, branch `feature/loop-kernel`, HEAD `279f756` (Q8 KV)
+plus this handover commit. Working tree clean except the user's untracked
+`opencode.jsonc` at repo root (OpenCode provider config — leave it alone).
+
+## Goal
+
+Build and validate custom GPU kernels for Inkling 2 Mini's three-pass looped
+core, culminating in a working, performant, text-in/text-out inference path
+validated against real checkpoint weights — and measure it honestly against
+the stock engine (LM Studio's bundled llama.cpp) on identical workloads.
+
+## The model (key features you must respect)
+
+Thinking Machines Inkling 2 Mini, GGUF `Inkling-2-Mini-Q8_0.gguf` (25.91 GB,
+704 tensors) at
+`K:\LM Studio\lmstudio-community\Inkling-2-Mini-GGUF\Inkling-2-Mini-Q8_0.gguf`
+(plus a vision `mmproj` beside it — vision is **out of scope**).
+
+- **Topology:** 24 physical layers (hidden 2304). Layers **6–17 are looped
+  3 passes** → 48 layer visits/token. Logical layer index ≠ execution order
+  (see `loop/visit_index.py`); KV/conv state is per **visit slot**, never
+  shared across passes.
+- **Attention:** 24 heads, 8 KV heads, head_dim 128. Sliding-window (1024) on
+  all layers except **5, 11, 17, 23 (full attention)** → 40 sliding visits
+  (ring KV) + 8 full visits (linear KV). Relative bias (len 16, extent 1024),
+  attention sink logit seeds softmax, QK clip 22.627, per-stream norms.
+  Boundary attention reads exclude the zero partial; layer 0 has no attention
+  mix; full layers use triple queries + stream norms.
+- **AttnRes streams:** cross-pass stream order is **[Q, K, V, MOE]** (verified
+  via converter packing `stack(q[2i], kv[2i], kv[2i+1], q[2i+1])`). Passes 2–3
+  must **not** use common-input packed QKV (each pass has its own input).
+- **MoE:** 128 experts/layer, top-8 routing, expert intermediate 1152,
+  softcap activation `tanh(g/c)*c * sigmoid(g) * tanh(u/c)*c`, expert weights
+  Q8_0 blocks. ~26.4B params total, ~3.4B active/token (reported).
+- **Short convs** on k/v/attn/ffn streams (per-visit state in conv buffers).
+- **Vocab** 200,058 (embedding file rows 201,024), native context 1,048,576.
+- **Out of scope (deliberate):** vision tower, DSpark/MTP learned drafter,
+  NVFP4/MXFP8, training, persistent monolithic megakernel, chat template
+  (checkpoint ships none; server chat endpoint concatenates raw
+  `role: content`).
+
+## Environment (critical gotchas)
+
+- GPU venv (authoritative): `C:\Users\Karthi\triton-venv\Scripts\python.exe`
+  (RTX 5090 32 GB = 34.2 GB decimal; torch 2.15.0+cu134, Triton 3.9.0).
+- Real-checkpoint tests are env-gated: set `INKLING_GGUF_PATH` to the GGUF
+  above. Always also set `TRITON_CACHE_DIR` and `TORCH_EXTENSIONS_DIR` under
+  `K:\LM Studio\lmstudio-community\Inkling-2-Mini-GGUF\.cache\...`.
+- **Disk is critically full:** C: ~0 GB free, K: ~2.4 GB free (2026-12-12).
+  Do not download anything. Keep temp scripts/logs tiny; outputs go to
+  stdout pipes, not trace files. Repo lives on C: — edits are small.
+- Run **one engine at a time** (each needs ~26–33 GB VRAM). Ports used for
+  tests: 18766–18769. LM Studio's own server uses 1234.
+- Temp working scripts from the previous session live in
+  `C:\Users\Karthi\AppData\Local\Temp\opencode\` (bench/profile/diag scripts,
+  backups in `backups\`). They are **not** in the repo — recreate as needed
+  from the descriptions in `docs/loop_development_status.md`.
+
+## How to run
+
+```powershell
+cd C:\Users\Karthi\recurrent_depth_gpu_kernels\Inkling2minikernel_llm
+# Improved engine (graphed/fused). ~32 GB VRAM at large max-len; Q8 KV
+# flag is required for true 200k contexts (see below).
+& C:\Users\Karthi\triton-venv\Scripts\python.exe scripts/serve_openai.py --port 1234 --max-len 8192
+& C:\Users\Karthi\triton-venv\Scripts\python.exe scripts/serve_openai.py --port 1234 --max-len 200000 --kv-q8-full
+# Naive eager reference port (for A/B only; ~0.8 tok/s):
+& C:\Users\Karthi\triton-venv\Scripts\python.exe scripts/serve_original.py --port 1235 --max-len 100000
+# LM Studio's bundled llama.cpp, standalone (vendor CUDA DLLs must be on PATH):
+cd "$env:USERPROFILE\.lmstudio\extensions\backends\llama.cpp-win-x86_64-nvidia-cuda12-avx2-2.86.1"
+$env:PATH = "$env:USERPROFILE\.lmstudio\extensions\backends\vendor\win-llama-cuda12-vendor-v2;$env:PATH"
+.\llama-server.exe -m "K:\LM Studio\lmstudio-community\Inkling-2-Mini-GGUF\Inkling-2-Mini-Q8_0.gguf" --host 127.0.0.1 --port 1234 -ngl 999 -c 4096 -fa on
+```
+
+Tests: `python -m pytest tests/test_graphed_prefill.py -q` etc. (add env vars
+above). Kernel-only suites (no GGUF): `test_moe_activation.py`,
+`test_q8_grouped_gemm*.py`, `test_kv_q8.py`, `test_sampling.py`.
+
+## What has been done (chronological, this project)
+
+Pre-existing validated baseline (do not regress): contract, 48-visit mapping,
+state bank, AttnRes/cross-pass/message-gate kernels, gate down/up, loop QKV
+projection with **packed QKV postprocess as final Q/K/V stage** (protected),
+stream inverse-RMS, GGUF loader (F32/BF16/Q8_0, memmap experts), FP32 model
+port validated vs splash NumPy oracle (max logit diff 3.1e-5), tokenizer
+(exact vs `llama-tokenize.exe` 13/13), sampling suite, executor, CUDA-Graph
+decode/prefill adapters, OpenAI-compatible server (`scripts/serve_openai.py`),
+n-gram speculative decoding (greedy-exact; sampled rejection sampling),
+sliding-ring + bf16 KV, causal-end attention skip.
+
+This session's commits:
+- `eff5dfa` Causal-end attention skip; original server cap 100000;
+  matched-capacity A/B (improved 6.1–9.8 vs eager port 0.79 tok/s).
+- `b950296` Realistic-workload bench (4,773-token prompt → 512 tokens) +
+  repeated-prefill bug fix (stale `adapter.position` check before
+  `reset_sequence()` rejected valid repeats; regression test added).
+  Also recorded that an LM Studio GUI/API load measuring 1.18 tok/s was a
+  pathological partial-offload configuration — **never cite that ratio**
+  (see `results/lmstudio-vs-improved/NOTE.md`). Properly configured direct
+  binary: 106.5 tok/s wall short protocol, 114.7 tok/s server eval.
+- `a73e12c` Prefill `last_only` mode: skip all-position LM head. The old
+  path retained `[T × 200058]` FP32 logits + a concatenated copy (3.8 GB at
+  4,773 tokens) pushing the allocator to 38.9 GB → WDDM paging (30.1 s cat).
+  Prefill 138 → 1,609 tok/s.
+- `62c886e` Batched **CPU-resident** embedding gather (replaces per-token
+  GGUF slice+HtoD; a GPU-resident FP32 copy caused paging thrash — do not
+  reintroduce) + greedy sampling clone skip. Prefill → 2,196 tok/s.
+- `6e044b7` MoE bundle: grouped-GEMM dispatch `num_stages=2, grid_z=4`
+  (sweep-verified; block sizes were already optimal), counting-sort routing
+  metadata (atomic count/scatter replaces argsort+one-hot), fused softcap
+  activation kernel `kernels/moe_activation.py`, headless chunks skip
+  block-mix. Steady chunk replay 107 → 93 ms.
+- `8bd7a1f` Attention q/k/v stacks sourced from executor params
+  (`qkv_weights` transposed views) instead of duplicating individuals in
+  the port weight cache. Values identical; allocated −0.24 GB. (rel/gate
+  still port-cached — params don't carry them; ~0.34 GB more available.)
+- `279f756` **Q8_0 KV for full-attention slots** (`--kv-q8-full`, default
+  off): `kernels/kv_q8.py` quantize-on-write (int8 + FP32/block scales),
+  KV_Q8 dequant branches in both attention kernels, speculative
+  snapshot/restore branches, server flag. Sliding ring stays bf16.
+
+Published figures online (for context, all GPU): stock llama.cpp on 8 GB
+cards 15–37 tok/s decode (partial offload, smaller quants, with an upstream
+MoE-cache loop bug — llama.cpp issue #32744 — fixed by patches not in
+LM Studio's build); fully-resident optimized engines reach 57 tok/s stock /
+124 tok/s custom on a 3090 with a 17.6 GB quant. Treat scaled estimates
+(e.g. “~151 tok/s on 5090”) as extrapolations, not measurements.
+
+## Current measured performance (RTX 5090, Q8_0 weights, temp 0)
+
+Realistic workload — 4,773-token prompt → 512 tokens, cold (`results/realistic-workload/bench.csv`, bf16 KV):
+
+| Engine | Prefill | Decode | Total |
+|---|---:|---:|---:|
+| LM Studio llama.cpp direct (`-ngl 999 -c 8192 -fa on`) | 3,729 tok/s | 121.7 tok/s | 5.49 s |
+| Ours (graphed/fused) | ~1,609–4,523 tok/s (split derivation is variance-prone) | ~53–58 tok/s | 10.68 s |
+
+With `--kv-q8-full`: total 11.55 s (`results/kv-q8/bench.csv`) — within
+variance at shallow depth. Controlled segment timing is the reliable
+prefill comparison: steady 512-token chunk replay 93 ms after the MoE bundle.
+
+Decode profile (32 steps): GPU-bound at 17.1 ms/token = wall; no dominant
+kernel (wide Q8 GEMM 12.9%, fused QKV 10.3%, hundreds of ~1 µs cast/
+elementwise graph nodes). Prefill chunk CUDA is ~56% grouped expert GEMM
+(85 TFLOPS gate / 42 TFLOPS down at best — dequant-in-loop design ceiling).
+
+## Validation status
+
+- Baseline suite at session start: 524 passed/22 skipped (GPU, no env).
+- New/changed suites all passing at HEAD: `test_moe_activation.py` (7),
+  `test_q8_grouped_gemm_capturable.py` + `test_q8_grouped_gemm.py` (20),
+  `test_kv_q8.py` (8), `test_graphed_prefill.py` (5, env-gated),
+  `test_sampling.py` (8), `test_speculative_decode.py` +
+  `test_static_decode_adapter.py` (6, env-gated).
+- Q8 KV accuracy: greedy **256/256 token agreement** vs bf16 KV after an
+  8,192-token prompt; kernel tests exact scales / err ≤ scale/2.
+- Fit at 200k (Q8): Engine init 25 s, allocated 32.81 GB / reserved 33.27 GB
+  (< 34.2 GB), short generate OK. bf16 KV at 200k would need ~35.9 GB —
+  do not attempt a real 200k bf16 run (paging/OOM).
+- Known divergence: bf16 graphed path vs mono/llama.cpp greedy outputs
+  diverge at bf16 rounding-path level (documented sources in status doc);
+  FP32 mode remains the exact oracle. Argmax agreement is the contract.
+
+## Known issues / gaps
+
+- Server is serial single-sequence (lock), localhost, no auth. Contexts
+  beyond `--max-len` error by design. Chat endpoint has no template (raw
+  concatenation) — checkpoint ships none.
+- Long-context (>8,192) graphed prefill/decode correctness is reviewed by
+  construction (causal-end skip, ring positions) but not yet measured at
+  32k/200k depth (no needle test at depth yet). Prefill attention and
+  decode tok/s at 200k are estimates (~40–45 tok/s decode if KV resident:
+  18 KB/token-context Q8 reads vs 32 KB bf16).
+- Thermal variance ±10–30% run-to-run: compare same-session back-to-back
+  runs only, same prompt/script, GPU-vs-GPU (**never** CPU comparisons).
+- LM Studio GUI/API measurements are unreliable unless load settings are
+  verified (offload Max, ctx, VRAM residency via `nvidia-smi`). Prefer the
+  direct-binary command above for stock-engine numbers.
+
+## Conventions (project rules — keep them)
+
+- One commit per work unit, benchmark CSVs under `results/` included, push.
+- Back up any file before editing (previous session used
+  `C:\Users\Karthi\AppData\Local\Temp\opencode\backups\`).
+- Every custom op checked against an independent PyTorch reference; no
+  inferred equations, no silent layout/dtype changes, no shared KV across
+  passes, no common-input packed QKV for passes 2–3.
+- Protected validated kernels include `inverse_rms.py`, `qkv_projection.py`,
+  `qkv_postprocess.py`, `attention_projection.py`; packed QKV postprocess
+  must remain the final Q/K/V stage available.
+- Outputs (bench/results) belong under `results/`, never repo root.
+
+## Next optimizations (ranked)
+
+1. **Decode node-count reduction.** Profile-guided audit of `_round` cast
+   sites and `.float()` conversions in the single-token path
+   (`StaticDecodeAdapter._attention_static`, `moe_fn`, executor visits);
+   fuse MoE activation + weighted-sum into the decode grouped-GEMV
+   epilogues. Target: the ~15% of decode CUDA in tiny elementwise nodes.
+   Re-profile with the decode-profile method before/after (steady
+   segment timings, not just end-to-end).
+2. **Tensor-token decode loop.** Keep the sampled token on GPU (embedding
+   gather from a GPU-resident BF16 embedding copy, 0.92 GB — fits at
+   shallow max_len; recheck at 200k Q8 where allocated is already
+   32.8 GB), sync only every K tokens for EOS/stop checks with rollback
+   via the speculative snapshot machinery. Removes per-token host slice +
+   argmax sync from the critical path. Greedy fast path first.
+3. **Grouped GEMM kernel ceiling.** Current dequant-in-loop Triton kernel
+   peaks ~85/42 TFLOPS. A persistent/TMA sm120 kernel is the known big
+   lever for prefill (~56% of replay) but is a multi-day, high-risk
+   rewrite — prototype standalone against the existing sweep benches and
+   only adopt on measured wins at gate/down shapes, T=512/4096.
+4. **Long-context validation at depth.** Needle/retrieval correctness and
+   decode tok/s at 32k and 200k with Q8 KV; prefill tok/s vs depth curve
+   (quadratic full-attention term). gate: if Q8 agreement degrades with
+   depth, evaluate q4_0 (1.84 GB at 200k) vs fp8 scales storage.
+5. **Remaining dedup:** rel/gate weights into executor params (dataclass
+   optional fields) to recover the last ~0.34 GB of duplicated stacks;
+   expandable-segment allocator settings in server launchers.
+6. **Serving:** concurrency (batched/continuous), TTFT measurement,
+   cancellation. DSpark learned drafter only if scope is explicitly
+   expanded (needs `mtp.safetensors` ingestion + verify path exists).
+
+## First commands for the successor
+
+```powershell
+git -C C:\Users\Karthi\recurrent_depth_gpu_kernels log --oneline -8
+git -C C:\Users\Karthi\recurrent_depth_gpu_kernels status --short --branch
+nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader
+# then: read docs/loop_development_status.md (canonical record) and this file;
+# run tests/test_kv_q8.py (fast, no GGUF) as a smoke check.
+```

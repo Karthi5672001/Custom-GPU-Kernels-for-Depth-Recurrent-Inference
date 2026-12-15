@@ -759,6 +759,25 @@ With the Q8_0 GGUF present and authoritative sources fetched
   kernels (wide Q8 GEMM 12.9%, fused QKV 10.3%, many ~1 us cast/
   elementwise nodes) - no single dominant kernel; further decode
   gains need cast/epilogue node reduction, not one fix.
+* Q8_0 full-slot KV behind --kv-q8-full (default off) + params-sourced
+  q/k/v stacks: quantize kernel (kernels/kv_q8.py) writes int8+FP32
+  scales for the 8 full-attention visits; decode/prefill attention
+  kernels dequantize in-kernel (KV_Q8 branch); sliding ring stays
+  bf16.  Speculative snapshot/restore branches on storage type.
+  Validation: kernel tests 8/8 (scales exact, err <= scale/2;
+  attention vs eager on dequantized KV); graphed-prefill env suite
+  5/5 (Q8 argmax == mono and == bf16 graphed, decode continuation
+  agrees); speculative+static-decode suites 6/6.  Depth check:
+  greedy 256/256 token agreement bf16-vs-Q8 after an 8192-token
+  prompt.  Fit check: Engine(max_len=200000, kv_q8_full=True)
+  allocates 32.81 GB / reserves 33.27 GB (< 34.2 GB physical),
+  inits in 25 s, short generate OK (bf16 KV at 200k would need
+  ~35.9 GB allocated - overcommit/paging).  Shallow bench with
+  Q8 on: total 11.55 s (results/kv-q8/bench.csv) vs bf16 10.68 s -
+  within run variance; decode-dominated.  Stack sourcing from
+  executor params (qkv_weights transposed views) avoids duplicate
+  port-cache q/k/v copies: allocated 29.63 -> 29.39 GB at 8k,
+  values identical.  Full state/roadmap: docs/HANDOVER.md.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess
