@@ -40,3 +40,32 @@ prefill **3,757 tok/s**, decode **121.7 tok/s**, total 5.52 s
 (`results/realistic-workload/bench.csv`). The 1.18 tok/s GUI/API figure
 above is superseded by these numbers; the gap to the improved engine is
 ~1.9x on short decode and ~27x on prefill, not 47x.
+
+## Re-measurement after WU-2..WU-6 (2026-12-15)
+
+Same protocol and prompt (4,773 tokens -> 512 greedy tokens;
+`results/realistic-workload/bench.csv` overwritten):
+
+- llama.cpp direct: **5.64 s** total, prefill 3,473 tok/s, decode
+  120.6 tok/s (unchanged from before).
+- Improved engine: **12.05 s** total, prefill 1,738 tok/s
+  (2.75 s for the 4,773-token prompt), decode 55.0 tok/s.
+
+Glow-ups since the previous improved measurement (10.68 s / prefill
+4,524 tok/s derived): none on this workload — decode improved
+53.2 -> 55.0 tok/s (pair-derived, within noise) while the derived
+prefill figure is now slower. Note the earlier 4,524 tok/s was a
+pair-subtraction estimate (t8 - 8/decode_rate); direct in-process
+timing of the same prompt now measures 2.4-2.75 s prefill
+(~1,700-2,000 tok/s) with real-text routing vs 0.97 s with
+pattern-token routing, so treat the old derived number as
+optimistic. Steady bench (same prompt's first 512 tokens,
+in-process) remains prefill512 92.3 ms; per-token prefill cost
+grows with depth (full-attention reads), which the 4,773-token
+prompt exposes more than the 512-token steady slice.
+
+Measurement hazard found: servers launched via PowerShell
+`Start-Process` from the agent shell session ran ~20x slower on
+prefill (CPU job-object throttling); the same server launched
+normally measured as above. Always launch bench servers in the
+foreground shell.
