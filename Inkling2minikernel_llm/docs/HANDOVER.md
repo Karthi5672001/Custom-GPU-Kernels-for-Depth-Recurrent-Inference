@@ -278,6 +278,27 @@ chunk → 0); (3) in-place prefix cache; (4) tensor-token decode;
 fill-to-200k validation; (7) continuous batching only if
 multi-stream serving becomes a goal (needs batched state layout).
 
+## Phase-2 addendum (implementation plan WU-2..WU-4)
+
+- **WU-2 split-KV + GQA-packed decode attention** (`8111d61`): new
+  `_decode_attn_split_kernel` + combine kernel in
+  `kernels/decode_attention.py`; auto-splits above 16k depth
+  (pow2, cap 32), `kv_splits=1` keeps the legacy kernel bit-for-bit.
+  Decode attention at seq=200k: 6.20 -> 1.23 ms bf16 (5.0x),
+  6.16 -> 0.70 ms Q8 (8.8x); 65k: 3.4-3.8x; shallow unchanged.
+  11 new tests incl. Q8, auto-vs-legacy, graph capture.
+- **WU-3 KV layout A/B: negative result.** Position-major
+  [S,H,D] storage through the split path measured 1.00x/0.99x
+  (bf16) and 1.15x/1.05x worse (Q8) at 65k/200k depth - below the
+  5% keep threshold, so head-major storage stays; no adapter
+  change was made.
+- **WU-4 fused short-conv** (`kernels/short_conv.py`): compute +
+  history-update kernels replace the torch cat/per-lag chain in
+  both static adapters (192 cats/chunk -> 0). Steady bench:
+  decode 17.82 -> 15.47 ms/token (56.1 -> 64.6 tok/s),
+  prefill8192 1678.7 -> 1615.0 ms. 9 new tests; full no-env
+  suite 562 passed / 25 skipped; graphed-prefill suite passes.
+
 ## First commands for the successor
 
 ```powershell

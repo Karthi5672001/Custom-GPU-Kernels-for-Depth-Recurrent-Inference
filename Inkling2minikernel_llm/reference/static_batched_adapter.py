@@ -12,14 +12,13 @@ oracle; this path is validated against ``port.prefill``.
 
 from __future__ import annotations
 
-import math
-
 import torch
 
 from kernels.decode_attention import decode_attention
 from kernels.moe_activation import moe_activation
 from kernels.prefill_attention import prefill_attention
 from kernels.q8_grouped_gemm import q8_grouped_expert_gemm_capturable
+from kernels.short_conv import short_conv_fused
 from reference.model_reference import (
     ROUTING_EPSILON,
     InklingModelReference,
@@ -69,25 +68,14 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
     # -- batched short convolution (mirrors port._short_conv_batched) --
     def _short_conv_batched_static(self, slot, name, x, taps, dynamic=None):
         port = self._port
-        width = taps.shape[-1]
-        count, channels = x.shape
-        hist = self._conv_buf[slot, _CONV_KINDS[name], :, :channels]
-        window = torch.cat((hist, x), dim=0)
-        out = torch.zeros_like(x)
-        for lag in range(width):
-            rows = window[width - 1 - lag : width - 1 - lag + count]
-            if dynamic is not None:
-                group = channels // dynamic.shape[1]
-                tap = taps[:, width - 1 - lag].unsqueeze(0) + dynamic[
-                    :, :, lag
-                ].repeat_interleave(group, dim=1)
-                out = out + tap * rows
-            else:
-                out = out + taps[:, width - 1 - lag] * rows
-        terms = 2 * width + 1 if dynamic is not None else width + 1
-        if width > 1:
-            hist.copy_(window[-(width - 1):])
-        return port._round((out + x) / math.sqrt(terms))
+        hist = self._conv_buf[slot, _CONV_KINDS[name], :, : x.shape[-1]]
+        return short_conv_fused(
+            x,
+            hist,
+            taps,
+            dynamic,
+            round_bf16=(port._rounding_mode == "bf16"),
+        )
 
     # -- batched attention (mirrors port._attention_core_batched) -------
     def _attention_batched_static(self, slot, layer, inputs, count, exec_q=None):

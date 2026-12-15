@@ -20,12 +20,11 @@ has run ``prefill``/``decode_token`` into the static buffers.
 
 from __future__ import annotations
 
-import math
-
 import torch
 
 from kernels.decode_attention import decode_attention
 from kernels.kv_q8 import quantize_kv
+from kernels.short_conv import short_conv_fused
 from reference.model_reference import (
     InklingModelReference,
     _block_mix,
@@ -359,20 +358,18 @@ class StaticDecodeAdapter:
     # -- static short convolution (mirrors port._short_conv) ----------
     def _short_conv_static(self, slot, name, x, taps, dynamic=None):
         port = self._port
-        width = taps.shape[-1]
         channels = x.shape[-1]
         hist = self._conv_buf[slot, _CONV_KINDS[name], :, :channels]
-        window = torch.cat((hist, x.unsqueeze(0)), dim=0)
-        out = torch.zeros_like(x)
-        for lag in range(width):
-            tap = taps[:, width - 1 - lag]
-            if dynamic is not None:
-                group = channels // dynamic.shape[0]
-                tap = tap + dynamic[:, lag].repeat_interleave(group)
-            out = out + tap * window[width - 1 - lag]
-        terms = 2 * width + 1 if dynamic is not None else width + 1
-        hist.copy_(window[1:])
-        return port._round((out + x) / math.sqrt(terms))
+        if dynamic is not None and dynamic.ndim == 2:
+            dynamic = dynamic.unsqueeze(0)
+        out = short_conv_fused(
+            x.unsqueeze(0),
+            hist,
+            taps,
+            dynamic,
+            round_bf16=(port._rounding_mode == "bf16"),
+        )
+        return out[0]
 
     # -- static attention core (mirrors port._attention_core) ----------
     def _attention_static(self, slot, layer, inputs, exec_q=None):
