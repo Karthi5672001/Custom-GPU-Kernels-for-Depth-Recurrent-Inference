@@ -298,6 +298,32 @@ multi-stream serving becomes a goal (needs batched state layout).
   decode 17.82 -> 15.47 ms/token (56.1 -> 64.6 tok/s),
   prefill8192 1678.7 -> 1615.0 ms. 9 new tests; full no-env
   suite 562 passed / 25 skipped; graphed-prefill suite passes.
+- **WU-5 MoE down-GEMM epilogue fusion** (`63da1c4`): per-slot BF16
+  round + routing-weight multiply in the grouped-GEMM epilogue,
+  deterministic fixed-order slot reduction after. An atomic
+  in-epilogue reduction was implemented first and REJECTED by
+  measurement: run-to-run nondeterminism (max logit drift 5.8)
+  broke the Q8-vs-bf16 graphed test and greedy reproducibility.
+  Down+reduce micro: 1.20x @T=512, 1.69x @T=4096, maxdiff 0 vs
+  two-step. Steady: prefill512 99.2 -> 92.3 ms, decode neutral.
+- **WU-6 in-place prefix cache** (`67f1883`, `--prefix-cache`,
+  default off): resume only when a prompt extends the full
+  resident token sequence (conv state valid only there); suffix
+  via existing chunk graphs + single-token tail fallback; cached
+  last logits for the empty-suffix case. Adapter-level suffix vs
+  cold last_only is bit-exact; vs cold prefill it inherits the
+  known bf16 chunk/decode path divergence (tie-flips possible,
+  same caveat as speculative). TTFT check: +16-token extension
+  306 ms vs 3.89 s cold at 620 tokens.
+- **WU-7 Q8 output head: REJECTED by measurement.** The GGUF head
+  is natively Q8_0; bf16 head 0.922 GB vs Q8 0.461 GB + 29 MB scales.
+  On 64 real final states argmax agreement was 100% (max logit
+  diff 0.24 pre-softcap), but `q8_gemv` at T=1 runs 0.89 ms vs the
+  bf16 GEMM's 0.61 ms (flat across splits/BLOCK_OUT/warps sweep --
+  FMA-dequant bound, no tensor cores), i.e. ~+2% decode time.
+  Plan keep-criterion (exact + faster) not met; a tensor-core Q8
+  head GEMV (~0.36 ms/token potential) remains possible future
+  work but was out of WU-7 scope.
 
 ## First commands for the successor
 
