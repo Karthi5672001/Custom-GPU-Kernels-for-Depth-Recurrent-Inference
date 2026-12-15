@@ -17,7 +17,10 @@ import torch
 from kernels.decode_attention import decode_attention
 from kernels.moe_activation import moe_activation
 from kernels.prefill_attention import prefill_attention
-from kernels.q8_grouped_gemm import q8_grouped_expert_gemm_capturable
+from kernels.q8_grouped_gemm import (
+    q8_grouped_expert_gemm_capturable,
+    q8_grouped_expert_gemm_capturable_weighted_sum,
+)
 from kernels.short_conv import short_conv_fused
 from reference.model_reference import (
     ROUTING_EPSILON,
@@ -265,16 +268,20 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
             layout.up_softcap,
             round_bf16=(port._rounding_mode == "bf16"),
         )
-        down_out = q8_grouped_expert_gemm_capturable(
+        # Fused epilogue: per-slot BF16 round + routing-weight multiply
+        # in the down GEMM, deterministic slot reduction after (see
+        # q8_grouped_expert_gemm_capturable_weighted_sum).  The final
+        # _round matches the previous two-step path's second round.
+        down_sum = q8_grouped_expert_gemm_capturable_weighted_sum(
             flat_activation,
             chosen.reshape(-1, 1),
             dn_s,
             dn_q,
-        ).reshape(num_tokens, num_slots, -1)
-        down_out = port._round(down_out)
-        return port._round(
-            (down_out * weights.unsqueeze(-1)).sum(dim=1)
+            weights.reshape(-1),
+            out_slots=num_slots,
+            round_bf16=(port._rounding_mode == "bf16"),
         )
+        return port._round(down_sum)
 
     # -- executor callables (dispatch on chunk size) --------------------
     def attention_fn(self, visit, inputs):
