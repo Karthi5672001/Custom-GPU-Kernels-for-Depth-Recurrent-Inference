@@ -41,6 +41,7 @@ from reference.static_batched_adapter import (
     GraphedBatchedPrefill,
     StaticBatchedAdapter,
 )
+from reference.speculative_decode import NGramSpeculativeDecoder
 from reference.static_decode_adapter import GraphedAssembledDecoder
 from reference.tokenizer import GGUFTokenizer
 
@@ -58,7 +59,11 @@ class Engine:
     """Single-sequence graphed prefill+decode engine."""
 
     def __init__(
-        self, gguf_path: str, max_len: int = 2048, kv_q8_full: bool = False
+        self,
+        gguf_path: str,
+        max_len: int = 2048,
+        kv_q8_full: bool = False,
+        speculative_ngram: int = 0,
     ):
         loader = GGUFLoader(gguf_path)
         self.tokenizer = GGUFTokenizer.from_loader(loader)
@@ -93,11 +98,56 @@ class Engine:
         self.decoder = GraphedAssembledDecoder(
             executor, self.adapter, self.port, v0, buckets=(max_len,)
         )
+        # N-gram speculative decoding (non-streaming requests only;
+        # see generate).  max_draft=0 (default) disables it.
+        self._speculative = None
+        if speculative_ngram > 0:
+            self._speculative = NGramSpeculativeDecoder(
+                self.graphed_prefill,
+                self.adapter,
+                max_draft=speculative_ngram,
+            )
         self.max_len = max_len
         self.lock = threading.Lock()
 
+    def _generate_speculative(self, prompt_ids, max_tokens, config,
+                              seed, stop_strings):
+        """Yield sequential-style deltas from a speculative token list.
+
+        EOS/stop-string semantics mirror the sequential path; the
+        token list is truncated at the first EOS.
+        """
+        toks = self._speculative.generate(
+            prompt_ids, max_tokens, config, seed=seed
+        )
+        decoder_utf8 = codecs.getincrementaldecoder("utf-8")(
+            errors="replace"
+        )
+        finish = "length"
+        text_so_far = ""
+        emitted = 0
+        for tok in toks:
+            if tok == self.tokenizer.eos_token_id:
+                finish = "stop"
+                break
+            text_so_far += decoder_utf8.decode(
+                self.tokenizer.token_bytes(tok)
+            )
+            stop_at = None
+            for s in stop_strings:
+                if s and s in text_so_far:
+                    idx = text_so_far.index(s)
+                    stop_at = idx if stop_at is None else min(stop_at, idx)
+            if stop_at is not None:
+                yield tok, text_so_far[emitted:stop_at]
+                finish = "stop"
+                break
+            yield tok, text_so_far[emitted:]
+            emitted = len(text_so_far)
+        yield None, finish
+
     def generate(self, prompt_ids, max_tokens, config: SamplerConfig,
-                 seed: int = 0, stop_strings=()):
+                 seed: int = 0, stop_strings=(), streaming: bool = False):
         """Yield (token_id, text_delta) per generated token.
 
         Caller must hold self.lock.  Ends with finish_reason via
@@ -108,6 +158,14 @@ class Engine:
             raise ValueError(
                 f"prompt+max_tokens exceeds max_len {self.max_len} (reduce max_tokens or restart server with larger --max-len)"
             )
+        if self._speculative is not None and not streaming:
+            # Speculative generation completes before tokens are
+            # yielded, so it would destroy streaming TTFT; restrict
+            # it to non-streaming requests.
+            yield from self._generate_speculative(
+                prompt_ids, max_tokens, config, seed, stop_strings
+            )
+            return
         logits = self.graphed_prefill.prefill(prompt_ids, last_only=True)
         self.decoder.sync_to_adapter()
         generator = torch.Generator(device="cuda").manual_seed(seed)
@@ -275,7 +333,8 @@ class Handler(BaseHTTPRequestHandler):
                     finish = "length"
                     completion_tokens = 0
                     for tok, payload in engine.generate(
-                        prompt_ids, max_tokens, config, seed, stop_strings
+                        prompt_ids, max_tokens, config, seed, stop_strings,
+                        streaming=True,
                     ):
                         if tok is None:
                             finish = payload
@@ -445,12 +504,22 @@ def main():
         help="store full-attention KV in Q8_0 (fits ~200k context; "
         "small quantization error vs bf16 KV)",
     )
+    parser.add_argument(
+        "--speculative-ngram",
+        type=int,
+        default=0,
+        help="max draft tokens for n-gram speculative decoding on "
+        "non-streaming requests (0 = off, recommended 8)",
+    )
     args = parser.parse_args()
     if not args.gguf:
         parser.error("set INKLING_GGUF_PATH or pass --gguf")
     print("loading engine (preload_all_experts, ~30s)...", flush=True)
     engine = Engine(
-        args.gguf, max_len=args.max_len, kv_q8_full=args.kv_q8_full
+        args.gguf,
+        max_len=args.max_len,
+        kv_q8_full=args.kv_q8_full,
+        speculative_ngram=args.speculative_ngram,
     )
     print("engine ready", flush=True)
     server = serve(engine, args.host, args.port)
