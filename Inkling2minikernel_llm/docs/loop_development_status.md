@@ -778,6 +778,28 @@ With the Q8_0 GGUF present and authoritative sources fetched
   executor params (qkv_weights transposed views) avoids duplicate
   port-cache q/k/v copies: allocated 29.63 -> 29.39 GB at 8k,
   values identical.  Full state/roadmap: docs/HANDOVER.md.
+* Phase 1 (single-stream latency priority): attention bias-extent
+  skip in both kernels (uniform branch on block min-distance;
+  zero bias past extent 1024) + prefill launch tuned by sweep
+  (BLOCK_Q16/S32 kept - larger tiles lose at every depth;
+  warps4/stages3 for head_dim<=128: -25% @8k, -27% @65k attention,
+  neutral shallow; >128 falls back to w8/s2 for SMEM).  Fixed-
+  protocol bench benchmarks/bench_steady.py (results/steady-bench):
+  engine prefill512 steady 99 ms, prefill8192 1679 ms, decode
+  17.8 ms/token; decode_attention one full visit at seq200k =
+  6.2 ms (occupancy-bound, ~132 GB/s effective - split-KV is the
+  top long-context item, see HANDOVER addendum).  Speculative:
+  snapshot redesign (ring+conv+pos only; full KV entries beyond
+  pos are causal-masked until overwritten - no 3.5 GB clones at
+  200k), proposer rewritten to bytes-rfind frequency ranking
+  (2.8 ms -> 0.05 ms/round at 5k history, same ranking semantics),
+  server --speculative-ngram (default off, non-streaming only to
+  preserve streaming TTFT; EOS/stop semantics replicated).
+  Summarization bench (4773->512): sequential 12.6 s vs mad8
+  speculative 8.2 s = 1.54x (bf16 chunk-vs-decoder path divergence
+  expected; acceptance is path-dependent, treat as indicative).
+  Suites: attention+kv8 24/24, speculative 2/2, graphed prefill
+  5/5 (earlier), server smoke non-stream+stream OK.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess

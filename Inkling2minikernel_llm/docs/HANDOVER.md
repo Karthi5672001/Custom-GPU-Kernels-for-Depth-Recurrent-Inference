@@ -1,7 +1,9 @@
 # Handover — Inkling 2 Mini custom GPU kernels
 
-State as of 2026-12-15, branch `feature/loop-kernel`, HEAD `279f756` (Q8 KV)
-plus this handover commit. Working tree clean except the user's untracked
+State as of 2026-12-15, branch `feature/loop-kernel` (recent commits:
+`279f756` Q8 KV, `e84a3f2` attention bias skip + tuned prefill launch +
+steady bench, `36a318a` speculative snapshot/proposer/server wiring;
+see `git log`). Working tree clean except the user's untracked
 `opencode.jsonc` at repo root (OpenCode provider config — leave it alone).
 
 ## Goal
@@ -222,6 +224,59 @@ elementwise graph nodes). Prefill chunk CUDA is ~56% grouped expert GEMM
 6. **Serving:** concurrency (batched/continuous), TTFT measurement,
    cancellation. DSpark learned drafter only if scope is explicitly
    expanded (needs `mtp.safetensors` ingestion + verify path exists).
+
+## Addendum 2026-12-15 — Phase 1 done; roadmap corrections
+
+Supersedes items 1–3 of “Next optimizations” above where they conflict:
+
+- **Bias-extent skip landed** in both attention kernels (uniform
+  branch on block minimum distance; >99% of blocks at 200k skip the
+  bias contraction). Attention suites 24/24.
+- **Prefill BLOCK_Q increase REJECTED by sweep:** 16/32 is fastest at
+  seq 512/8192/65536 (larger tiles lose to register pressure; L2
+  absorbs cross-query-block KV reuse). Adopted instead: warps=4,
+  stages=3 for head_dim ≤128 (−25% @8k, −27% @65k, neutral shallow);
+  >128 keeps w8/s2 (SMEM). Do not re-propose bigger tiles without
+  new measurements.
+- **Steady baseline** (`benchmarks/bench_steady.py`,
+  `results/steady-bench/bench.csv`): prefill512 99 ms, prefill8192
+  1679 ms, decode 17.8 ms/token. Attention-only: one full-attention
+  **decode visit at seq=200k costs 6.2 ms** (~132 GB/s effective —
+  occupancy-bound, 24 programs). ×8 full visits ≈ 50 ms/token at
+  200k before MoE/dense time. **Split-KV (Flash-Decoding pattern) +
+  GQA packing is now the #1 long-context item**, ahead of the
+  grouped-GEMM rewrite (gate GEMM already ~1.42 TB/s ≈ 80% peak;
+  down GEMM ~0.75 TB/s has the remaining headroom).
+- **Speculative decoding wired into the server** behind
+  `--speculative-ngram N` (default 0/off; non-streaming only).
+  Snapshot redesigned (ring+conv+position; full KV overwrite-safe
+  under causal masking — no multi-GB clones at depth). Proposer
+  rewritten with bytes-rfind frequency ranking (same semantics,
+  2.8 ms → 0.05 ms/round at 5k history). Summarization bench:
+  1.54× at draft=8 (indicative; bf16 chunk-path vs decoder-path
+  outputs diverge by tie-flips, acceptance is path-dependent).
+- **Literature anchors for remaining work:** Flash-Decoding (Dao
+  et al. 2023, split-KV + log-sum-exp combine); FlashAttention-2/3
+  GQA in-kernel KV sharing; TritonMoE (arXiv:2605.23911, fused
+  gate+up — already single-GEMM here, so its 35% traffic claim
+  does not transfer); PyTorch persistent grouped-GEMM (grouped
+  launch ordering 1.33× on dense shapes — try grid swizzle on the
+  down GEMM before any persistent rewrite); Orca (OSDI’22)
+  continuous batching (aggregate gain here is ~2–4× by roofline,
+  not 5–8× — expert-union growth at batch 8); RadixAttention
+  (SGLang) prefix caching (our cheaper variant: in-place
+  single-entry prefix, suffix-only prefill via `_forward_chunk`);
+  KIVI (NeurIPS’24) asymmetric KV quant + FP16 residual window —
+  only relevant below 8-bit (our Q8 per-32 scales already localize
+  K outliers); prompt-lookup decoding (2024) for the n-gram
+  proposer’s operating envelope (copy-heavy text, batch=1).
+
+Revised priority order: (1) split-KV/GQA decode attention with
+attention-vs-depth bench; (2) fused short-conv kernel (192 `cat`/
+chunk → 0); (3) in-place prefix cache; (4) tensor-token decode;
+(5) down-GEMM ordering experiment; (6) long-context needle +
+fill-to-200k validation; (7) continuous batching only if
+multi-stream serving becomes a goal (needs batched state layout).
 
 ## First commands for the successor
 
