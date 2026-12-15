@@ -31,6 +31,8 @@ def _decode_attention_kernel(
     q_ptr,
     k_ptr,
     v_ptr,
+    ks_ptr,
+    vs_ptr,
     rel_ptr,
     table_ptr,
     sink_ptr,
@@ -43,6 +45,10 @@ def _decode_attention_kernel(
     stride_k_seq,
     stride_v_kv,
     stride_v_seq,
+    stride_ks_kv,
+    stride_ks_seq,
+    stride_vs_kv,
+    stride_vs_seq,
     stride_rel_token,
     stride_rel_head,
     stride_sink_token,
@@ -57,6 +63,9 @@ def _decode_attention_kernel(
     BLOCK_S: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    KV_Q8: tl.constexpr,
+    NB: tl.constexpr,
+    NB_STORE: tl.constexpr,
     IS_SLIDING: tl.constexpr,
     WINDOW: tl.constexpr,
     WINDOW_SKIP: tl.constexpr,
@@ -120,14 +129,37 @@ def _decode_attention_kernel(
         if IS_SLIDING:
             valid = valid & (distances < WINDOW)
 
-        k_tile = tl.load(
-            k_ptr
-            + kv_head * stride_k_kv
-            + seq_offsets[:, None] * stride_k_seq
-            + dim_offsets[None, :],
-            mask=seq_mask[:, None] & dim_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
+        if KV_Q8:
+            blk_offsets = tl.arange(0, NB)
+            kq = tl.load(
+                k_ptr
+                + kv_head * stride_k_kv
+                + seq_offsets[:, None] * stride_k_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            ks = tl.load(
+                ks_ptr
+                + kv_head * stride_ks_kv
+                + seq_offsets[:, None] * stride_ks_seq
+                + blk_offsets[None, :],
+                mask=seq_mask[:, None] & (blk_offsets < NB_STORE)[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            k_tile = tl.reshape(
+                tl.reshape(kq, (BLOCK_S, NB, 32)) * ks[:, :, None],
+                (BLOCK_S, BLOCK_D),
+            )
+        else:
+            k_tile = tl.load(
+                k_ptr
+                + kv_head * stride_k_kv
+                + seq_offsets[:, None] * stride_k_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
 
         scores = tl.sum(k_tile * q_values[None, :], axis=1)
         if ROUND_BF16:
@@ -161,14 +193,37 @@ def _decode_attention_kernel(
         exp_scores = tl.where(
             valid, tl.exp(scores - new_max), 0.0
         )
-        v_tile = tl.load(
-            v_ptr
-            + kv_head * stride_v_kv
-            + seq_offsets[:, None] * stride_v_seq
-            + dim_offsets[None, :],
-            mask=seq_mask[:, None] & dim_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
+        if KV_Q8:
+            blk_offsets = tl.arange(0, NB)
+            vq = tl.load(
+                v_ptr
+                + kv_head * stride_v_kv
+                + seq_offsets[:, None] * stride_v_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            vs = tl.load(
+                vs_ptr
+                + kv_head * stride_vs_kv
+                + seq_offsets[:, None] * stride_vs_seq
+                + blk_offsets[None, :],
+                mask=seq_mask[:, None] & (blk_offsets < NB_STORE)[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            v_tile = tl.reshape(
+                tl.reshape(vq, (BLOCK_S, NB, 32)) * vs[:, :, None],
+                (BLOCK_S, BLOCK_D),
+            )
+        else:
+            v_tile = tl.load(
+                v_ptr
+                + kv_head * stride_v_kv
+                + seq_offsets[:, None] * stride_v_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
         if ROUND_BF16:
             exp_scores = exp_scores.to(tl.bfloat16).to(tl.float32)
         acc = acc * alpha + tl.sum(
@@ -204,6 +259,8 @@ def decode_attention(
     window: int = 1024,
     rounding: str = "fp32",
     window_skip: bool = True,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Attention for query rows against a KV cache (one slot).
 
@@ -211,18 +268,31 @@ def decode_attention(
     ``rel: [T, heads, rel_len]``, ``rel_table: [extent, rel_len]``,
     ``sink: [T, heads]``, integer position tensors ``[T]``/``[S]``.
     Returns context ``[T, heads, dim]`` in ``q``'s dtype.
+
+    With ``key_scales``/``value_scales`` ([kv_heads, S, ceil(dim/32)]),
+    ``keys``/``values`` are int8 Q8_0 quants dequantized in-kernel
+    (see ``kernels.kv_q8``); head_dim must be >= 32.
     """
     if rounding not in ("fp32", "bf16"):
         raise ValueError(
             f"rounding must be 'fp32' or 'bf16', received {rounding!r}"
         )
+    kv_q8 = key_scales is not None or value_scales is not None
+    if kv_q8 and (key_scales is None or value_scales is None):
+        raise ValueError("key_scales and value_scales must be given together")
+    if kv_q8 and q.shape[2] < 32:
+        raise ValueError("Q8 KV requires head_dim >= 32")
     _validate_inputs(
         q, keys, values, rel, rel_table, sink,
-        query_positions, key_positions, window,
+        query_positions, key_positions, window, kv_q8=kv_q8,
     )
+    if kv_q8:
+        _validate_scales(key_scales, "key_scales", keys)
+        _validate_scales(value_scales, "value_scales", values)
 
     num_tokens, num_heads, head_dim = q.shape
     seq_len = keys.shape[1]
+    block_d = triton.next_power_of_2(head_dim)
 
     output = torch.empty_like(q)
     grid = (num_tokens, num_heads)
@@ -230,6 +300,8 @@ def decode_attention(
         q,
         keys,
         values,
+        key_scales if kv_q8 else keys,
+        value_scales if kv_q8 else values,
         rel,
         rel_table,
         sink,
@@ -242,6 +314,10 @@ def decode_attention(
         keys.stride(1),
         values.stride(0),
         values.stride(1),
+        key_scales.stride(0) if kv_q8 else 0,
+        key_scales.stride(1) if kv_q8 else 0,
+        value_scales.stride(0) if kv_q8 else 0,
+        value_scales.stride(1) if kv_q8 else 0,
         rel.stride(0),
         rel.stride(1),
         sink.stride(0),
@@ -254,8 +330,11 @@ def decode_attention(
         EXTENT=rel_table.shape[0],
         SEQ_LEN=seq_len,
         BLOCK_S=_BLOCK_S,
-        BLOCK_D=triton.next_power_of_2(head_dim),
+        BLOCK_D=block_d,
         BLOCK_R=triton.next_power_of_2(rel.shape[2]),
+        KV_Q8=kv_q8,
+        NB=block_d // 32,
+        NB_STORE=(head_dim + 31) // 32,
         IS_SLIDING=sliding,
         WINDOW=int(window),
         WINDOW_SKIP=bool(window_skip),
@@ -265,7 +344,22 @@ def decode_attention(
     return output
 
 
-def _validate_inputs(q, keys, values, rel, rel_table, sink, qpos, kpos, window):
+def _validate_scales(scales, name, quants):
+    if not isinstance(scales, torch.Tensor) or not scales.is_cuda:
+        raise ValueError(f"{name} must be a CUDA tensor")
+    if scales.dtype not in (torch.float32, torch.float16):
+        raise TypeError(f"{name} must be FP32/FP16, received {scales.dtype}")
+    if scales.ndim != 3 or scales.shape[0] != quants.shape[0] \
+            or scales.shape[1] != quants.shape[1] \
+            or scales.shape[2] != (quants.shape[2] + 31) // 32:
+        raise ValueError(
+            f"{name} must have shape [kv_heads, S, ceil(dim/32)] matching quants"
+        )
+
+
+def _validate_inputs(
+    q, keys, values, rel, rel_table, sink, qpos, kpos, window, kv_q8=False
+):
     tensors = {
         "q": q,
         "keys": keys,
@@ -311,7 +405,14 @@ def _validate_inputs(q, keys, values, rel, rel_table, sink, qpos, kpos, window):
         raise ValueError("key_positions must have shape [S]")
     if window <= 0:
         raise ValueError("window must be positive")
-    for name in ("keys", "values", "rel", "rel_table", "sink"):
+    if kv_q8:
+        for name in ("keys", "values"):
+            if tensors[name].dtype != torch.int8:
+                raise TypeError(f"{name} must be int8 quants in Q8 KV mode")
+        dtype_names = ("rel", "rel_table", "sink")
+    else:
+        dtype_names = ("keys", "values", "rel", "rel_table", "sink")
+    for name in dtype_names:
         tensor = tensors[name]
         if tensor.dtype != q.dtype:
             raise TypeError(f"{name} must use the same dtype as q")

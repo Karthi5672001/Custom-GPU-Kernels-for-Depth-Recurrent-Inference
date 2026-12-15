@@ -25,6 +25,7 @@ import math
 import torch
 
 from kernels.decode_attention import decode_attention
+from kernels.kv_q8 import quantize_kv
 from reference.model_reference import (
     InklingModelReference,
     _block_mix,
@@ -44,12 +45,16 @@ class StaticDecodeAdapter:
         port: InklingModelReference,
         max_len: int = 2048,
         layer_params=None,
+        kv_q8_full: bool = False,
     ):
         if port._device.type != "cuda":
             raise ValueError("StaticDecodeAdapter requires a CUDA port")
         if max_len <= 0:
             raise ValueError("max_len must be positive")
+        if kv_q8_full and port._rounding_mode != "bf16":
+            raise ValueError("kv_q8_full requires bf16 rounding mode")
         self._port = port
+        self._kv_q8_full = bool(kv_q8_full)
         # Optional executor params (dict[layer, LayerParams]); when
         # given, attn_q/k/v stacks source from params' transposed
         # qkv_weights instead of loading duplicate copies into the
@@ -91,12 +96,39 @@ class StaticDecodeAdapter:
             else:
                 self._slot_subidx.append(n_full)
                 n_full += 1
-        self._keys_full = torch.zeros(
-            (max(n_full, 1), layout.kv_heads, max_len, layout.head_dim),
-            device=device,
-            dtype=self._kv_dtype,
-        )
-        self._values_full = torch.zeros_like(self._keys_full)
+        if self._kv_q8_full:
+            # Full slots: Q8_0 quants + FP32 block scales (~18 KB per
+            # token of context across all full visits vs 32 KB bf16),
+            # which is what makes max_len=200k fit next to preload-all
+            # experts.  Sliding slots stay bf16 (ring is constant-size).
+            nb_store = (layout.head_dim + 31) // 32
+            self._keys_full = None
+            self._values_full = None
+            self._keys_q8_full = torch.zeros(
+                (max(n_full, 1), layout.kv_heads, max_len, layout.head_dim),
+                device=device,
+                dtype=torch.int8,
+            )
+            self._values_q8_full = torch.zeros_like(self._keys_q8_full)
+            self._keys_q8_scale_full = torch.zeros(
+                (max(n_full, 1), layout.kv_heads, max_len, nb_store),
+                device=device,
+                dtype=torch.float32,
+            )
+            self._values_q8_scale_full = torch.zeros_like(
+                self._keys_q8_scale_full
+            )
+        else:
+            self._keys_q8_full = None
+            self._values_q8_full = None
+            self._keys_q8_scale_full = None
+            self._values_q8_scale_full = None
+            self._keys_full = torch.zeros(
+                (max(n_full, 1), layout.kv_heads, max_len, layout.head_dim),
+                device=device,
+                dtype=self._kv_dtype,
+            )
+            self._values_full = torch.zeros_like(self._keys_full)
         self._keys_slide = torch.zeros(
             (max(n_slide, 1), layout.kv_heads, self._slide_len, layout.head_dim),
             device=device,
@@ -140,8 +172,14 @@ class StaticDecodeAdapter:
         self._pos_buf.fill_(int(position))
 
     def reset_sequence(self) -> None:
-        self._keys_full.zero_()
-        self._values_full.zero_()
+        if self._kv_q8_full:
+            self._keys_q8_full.zero_()
+            self._values_q8_full.zero_()
+            self._keys_q8_scale_full.zero_()
+            self._values_q8_scale_full.zero_()
+        else:
+            self._keys_full.zero_()
+            self._values_full.zero_()
         self._keys_slide.zero_()
         self._values_slide.zero_()
         self._key_pos_slide.fill_(-1_000_000_000)
@@ -166,6 +204,15 @@ class StaticDecodeAdapter:
                 1, idx, values.to(self._kv_dtype)
             )
             self._key_pos_slide[sub].index_copy_(0, idx, positions)
+        elif self._kv_q8_full:
+            quantize_kv(
+                keys, positions,
+                self._keys_q8_full[sub], self._keys_q8_scale_full[sub],
+            )
+            quantize_kv(
+                values, positions,
+                self._values_q8_full[sub], self._values_q8_scale_full[sub],
+            )
         else:
             self._keys_full[sub].index_copy_(
                 1, positions, keys.to(self._kv_dtype)
@@ -175,18 +222,34 @@ class StaticDecodeAdapter:
             )
 
     def _kv_views(self, slot):
-        """(keys, values, key_positions) tensors for attention reads."""
+        """(keys, values, key_positions, key_scales, value_scales).
+
+        Scales are None unless full slots use Q8_0 storage, in
+        which case keys/values are the int8 quants.
+        """
         sub = self._slot_subidx[slot]
         if self._slot_is_sliding[slot]:
             return (
                 self._keys_slide[sub],
                 self._values_slide[sub],
                 self._key_pos_slide[sub],
+                None,
+                None,
+            )
+        if self._kv_q8_full:
+            return (
+                self._keys_q8_full[sub][:, : self.seq_len, :],
+                self._values_q8_full[sub][:, : self.seq_len, :],
+                self._key_pos_buf[: self.seq_len],
+                self._keys_q8_scale_full[sub][:, : self.seq_len, :],
+                self._values_q8_scale_full[sub][:, : self.seq_len, :],
             )
         return (
             self._keys_full[sub][:, : self.seq_len, :],
             self._values_full[sub][:, : self.seq_len, :],
             self._key_pos_buf[: self.seq_len],
+            None,
+            None,
         )
 
     def _rel_table(self, layer):
@@ -427,7 +490,13 @@ class StaticDecodeAdapter:
 
         # Static KV write at the current position (tensor-indexed).
         self._kv_write(slot, k.unsqueeze(1), v.unsqueeze(1), self._pos_buf)
-        kv_keys, kv_values, kv_positions = self._kv_views(slot)
+        (
+            kv_keys,
+            kv_values,
+            kv_positions,
+            kv_key_scales,
+            kv_value_scales,
+        ) = self._kv_views(slot)
 
         context = decode_attention(
             q.unsqueeze(0).to(self._kv_dtype),
@@ -442,6 +511,8 @@ class StaticDecodeAdapter:
             window=layout.window,
             rounding=port._rounding_mode,
             window_skip=not sliding,
+            key_scales=kv_key_scales,
+            value_scales=kv_value_scales,
         )[0]
 
         gated = port._round(

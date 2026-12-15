@@ -38,8 +38,14 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         max_len: int = 2048,
         max_chunk: int = 512,
         layer_params=None,
+        kv_q8_full: bool = False,
     ):
-        super().__init__(port, max_len=max_len, layer_params=layer_params)
+        super().__init__(
+            port,
+            max_len=max_len,
+            layer_params=layer_params,
+            kv_q8_full=kv_q8_full,
+        )
         if max_chunk <= 0:
             raise ValueError("max_chunk must be positive")
         self._max_chunk = max_chunk
@@ -196,7 +202,13 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         self._kv_write(
             slot, k.transpose(0, 1), v.transpose(0, 1), positions_row
         )
-        kv_keys, kv_values, kv_positions = self._kv_views(slot)
+        (
+            kv_keys,
+            kv_values,
+            kv_positions,
+            kv_key_scales,
+            kv_value_scales,
+        ) = self._kv_views(slot)
 
         attn_kernel = (
             prefill_attention if count >= 64 else decode_attention
@@ -220,6 +232,8 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
             sliding=sliding,
             window=layout.window,
             rounding=port._rounding_mode,
+            key_scales=kv_key_scales,
+            value_scales=kv_value_scales,
             **extra_kwargs,
         )
 

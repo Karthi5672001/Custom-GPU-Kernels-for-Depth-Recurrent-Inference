@@ -41,6 +41,8 @@ def _prefill_attention_kernel(
     q_ptr,
     k_ptr,
     v_ptr,
+    ks_ptr,
+    vs_ptr,
     rel_ptr,
     table_ptr,
     sink_ptr,
@@ -53,6 +55,10 @@ def _prefill_attention_kernel(
     stride_k_seq,
     stride_v_kv,
     stride_v_seq,
+    stride_ks_kv,
+    stride_ks_seq,
+    stride_vs_kv,
+    stride_vs_seq,
     stride_rel_token,
     stride_rel_head,
     stride_table_row,
@@ -69,6 +75,9 @@ def _prefill_attention_kernel(
     IS_SLIDING: tl.constexpr,
     WINDOW: tl.constexpr,
     ROUND_BF16: tl.constexpr,
+    KV_Q8: tl.constexpr,
+    NB: tl.constexpr,
+    NB_STORE: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -133,14 +142,37 @@ def _prefill_attention_kernel(
         if IS_SLIDING:
             valid = valid & (distances < WINDOW)
 
-        k_tile = tl.load(
-            k_ptr
-            + kv_head * stride_k_kv
-            + seq_offsets[:, None] * stride_k_seq
-            + dim_offsets[None, :],
-            mask=seq_mask[:, None] & dim_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)  # [BLOCK_S, BLOCK_D]
+        if KV_Q8:
+            blk_offsets = tl.arange(0, NB)
+            kq = tl.load(
+                k_ptr
+                + kv_head * stride_k_kv
+                + seq_offsets[:, None] * stride_k_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            ks = tl.load(
+                ks_ptr
+                + kv_head * stride_ks_kv
+                + seq_offsets[:, None] * stride_ks_seq
+                + blk_offsets[None, :],
+                mask=seq_mask[:, None] & (blk_offsets < NB_STORE)[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            k_tile = tl.reshape(
+                tl.reshape(kq, (BLOCK_S, NB, 32)) * ks[:, :, None],
+                (BLOCK_S, BLOCK_D),
+            )
+        else:
+            k_tile = tl.load(
+                k_ptr
+                + kv_head * stride_k_kv
+                + seq_offsets[:, None] * stride_k_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)  # [BLOCK_S, BLOCK_D]
 
         if ROUND_BF16:
             scores = tl.dot(
@@ -194,14 +226,37 @@ def _prefill_attention_kernel(
         alpha = tl.exp(running_max - new_max)
         exp_scores = tl.where(valid, tl.exp(scores - new_max[:, None]), 0.0)
 
-        v_tile = tl.load(
-            v_ptr
-            + kv_head * stride_v_kv
-            + seq_offsets[:, None] * stride_v_seq
-            + dim_offsets[None, :],
-            mask=seq_mask[:, None] & dim_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)  # [BLOCK_S, BLOCK_D]
+        if KV_Q8:
+            blk_offsets = tl.arange(0, NB)
+            vq = tl.load(
+                v_ptr
+                + kv_head * stride_v_kv
+                + seq_offsets[:, None] * stride_v_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            vs = tl.load(
+                vs_ptr
+                + kv_head * stride_vs_kv
+                + seq_offsets[:, None] * stride_vs_seq
+                + blk_offsets[None, :],
+                mask=seq_mask[:, None] & (blk_offsets < NB_STORE)[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            v_tile = tl.reshape(
+                tl.reshape(vq, (BLOCK_S, NB, 32)) * vs[:, :, None],
+                (BLOCK_S, BLOCK_D),
+            )
+        else:
+            v_tile = tl.load(
+                v_ptr
+                + kv_head * stride_v_kv
+                + seq_offsets[:, None] * stride_v_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)  # [BLOCK_S, BLOCK_D]
 
         if ROUND_BF16:
             exp_scores = exp_scores.to(tl.bfloat16).to(tl.float32)
@@ -242,6 +297,8 @@ def prefill_attention(
     window: int = 1024,
     rounding: str = "fp32",
     skip_window_blocks: bool = False,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Flash-style batched attention for prefill chunks (one slot).
 
@@ -252,13 +309,22 @@ def prefill_attention(
         raise ValueError(
             f"rounding must be 'fp32' or 'bf16', received {rounding!r}"
         )
+    kv_q8 = key_scales is not None or value_scales is not None
+    if kv_q8 and (key_scales is None or value_scales is None):
+        raise ValueError("key_scales and value_scales must be given together")
+    if kv_q8 and q.shape[2] < 32:
+        raise ValueError("Q8 KV requires head_dim >= 32")
     _validate_inputs(
         q, keys, values, rel, rel_table, sink,
-        query_positions, key_positions, window,
+        query_positions, key_positions, window, kv_q8=kv_q8,
     )
+    if kv_q8:
+        _validate_scales(key_scales, "key_scales", keys)
+        _validate_scales(value_scales, "value_scales", values)
 
     num_tokens, num_heads, head_dim = q.shape
     seq_len = keys.shape[1]
+    block_d = triton.next_power_of_2(head_dim)
 
     seq_start = 0
     if skip_window_blocks and sliding:
@@ -282,6 +348,8 @@ def prefill_attention(
         q,
         keys,
         values,
+        key_scales if kv_q8 else keys,
+        value_scales if kv_q8 else values,
         rel,
         rel_table,
         sink,
@@ -294,6 +362,10 @@ def prefill_attention(
         keys.stride(1),
         values.stride(0),
         values.stride(1),
+        key_scales.stride(0) if kv_q8 else 0,
+        key_scales.stride(1) if kv_q8 else 0,
+        value_scales.stride(0) if kv_q8 else 0,
+        value_scales.stride(1) if kv_q8 else 0,
         rel.stride(0),
         rel.stride(1),
         rel_table.stride(0),
@@ -309,9 +381,12 @@ def prefill_attention(
         IS_SLIDING=sliding,
         WINDOW=int(window),
         ROUND_BF16=rounding == "bf16",
+        KV_Q8=kv_q8,
+        NB=block_d // 32,
+        NB_STORE=(head_dim + 31) // 32,
         BLOCK_Q=_BLOCK_Q,
         BLOCK_S=_BLOCK_S,
-        BLOCK_D=triton.next_power_of_2(head_dim),
+        BLOCK_D=block_d,
         BLOCK_RCHUNK=_BLOCK_RCHUNK,
         num_warps=_NUM_WARPS,
         num_stages=_NUM_STAGES,
@@ -320,7 +395,22 @@ def prefill_attention(
     return output
 
 
-def _validate_inputs(q, keys, values, rel, rel_table, sink, qpos, kpos, window):
+def _validate_scales(scales, name, quants):
+    if not isinstance(scales, torch.Tensor) or not scales.is_cuda:
+        raise ValueError(f"{name} must be a CUDA tensor")
+    if scales.dtype not in (torch.float32, torch.float16):
+        raise TypeError(f"{name} must be FP32/FP16, received {scales.dtype}")
+    if scales.ndim != 3 or scales.shape[0] != quants.shape[0] \
+            or scales.shape[1] != quants.shape[1] \
+            or scales.shape[2] != (quants.shape[2] + 31) // 32:
+        raise ValueError(
+            f"{name} must have shape [kv_heads, S, ceil(dim/32)] matching quants"
+        )
+
+
+def _validate_inputs(
+    q, keys, values, rel, rel_table, sink, qpos, kpos, window, kv_q8=False
+):
     tensors = {
         "q": q,
         "keys": keys,
@@ -364,7 +454,14 @@ def _validate_inputs(q, keys, values, rel, rel_table, sink, qpos, kpos, window):
         raise ValueError("key_positions must have shape [S]")
     if window <= 0:
         raise ValueError("window must be positive")
-    for name in ("keys", "values", "rel", "rel_table", "sink"):
+    if kv_q8:
+        for name in ("keys", "values"):
+            if tensors[name].dtype != torch.int8:
+                raise TypeError(f"{name} must be int8 quants in Q8 KV mode")
+        dtype_names = ("rel", "rel_table", "sink")
+    else:
+        dtype_names = ("keys", "values", "rel", "rel_table", "sink")
+    for name in dtype_names:
         tensor = tensors[name]
         if tensor.dtype != q.dtype:
             raise TypeError(f"{name} must use the same dtype as q")

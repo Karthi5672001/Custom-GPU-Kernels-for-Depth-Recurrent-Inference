@@ -57,7 +57,9 @@ MODEL_ID = "inkling-2-mini"
 class Engine:
     """Single-sequence graphed prefill+decode engine."""
 
-    def __init__(self, gguf_path: str, max_len: int = 2048):
+    def __init__(
+        self, gguf_path: str, max_len: int = 2048, kv_q8_full: bool = False
+    ):
         loader = GGUFLoader(gguf_path)
         self.tokenizer = GGUFTokenizer.from_loader(loader)
         self.port = InklingModelReference(
@@ -68,7 +70,11 @@ class Engine:
             loader, dtype=torch.bfloat16, device="cuda"
         )
         self.adapter = StaticBatchedAdapter(
-            port=self.port, max_len=max_len, max_chunk=512, layer_params=params
+            port=self.port,
+            max_len=max_len,
+            max_chunk=512,
+            layer_params=params,
+            kv_q8_full=kv_q8_full,
         )
         executor = LoopExecutor(
             params,
@@ -433,11 +439,19 @@ def main():
     parser.add_argument("--port", type=int, default=1234)
     parser.add_argument("--gguf", default=os.environ.get("INKLING_GGUF_PATH"))
     parser.add_argument("--max-len", type=int, default=2048)
+    parser.add_argument(
+        "--kv-q8-full",
+        action="store_true",
+        help="store full-attention KV in Q8_0 (fits ~200k context; "
+        "small quantization error vs bf16 KV)",
+    )
     args = parser.parse_args()
     if not args.gguf:
         parser.error("set INKLING_GGUF_PATH or pass --gguf")
     print("loading engine (preload_all_experts, ~30s)...", flush=True)
-    engine = Engine(args.gguf, max_len=args.max_len)
+    engine = Engine(
+        args.gguf, max_len=args.max_len, kv_q8_full=args.kv_q8_full
+    )
     print("engine ready", flush=True)
     server = serve(engine, args.host, args.port)
     try:

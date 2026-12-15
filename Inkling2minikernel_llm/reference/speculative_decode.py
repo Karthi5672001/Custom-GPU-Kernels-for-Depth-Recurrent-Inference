@@ -89,9 +89,21 @@ class NGramSpeculativeDecoder:
     def _snapshot(self):
         adapter = self._adapter
         pos = adapter.position
+        if adapter._kv_q8_full:
+            keys_f = (
+                adapter._keys_q8_full[:, :, :pos, :].clone(),
+                adapter._keys_q8_scale_full[:, :, :pos, :].clone(),
+            )
+            values_f = (
+                adapter._values_q8_full[:, :, :pos, :].clone(),
+                adapter._values_q8_scale_full[:, :, :pos, :].clone(),
+            )
+        else:
+            keys_f = adapter._keys_full[:, :, :pos, :].clone()
+            values_f = adapter._values_full[:, :, :pos, :].clone()
         return (
-            adapter._keys_full[:, :, :pos, :].clone(),
-            adapter._values_full[:, :, :pos, :].clone(),
+            keys_f,
+            values_f,
             adapter._keys_slide.clone(),
             adapter._values_slide.clone(),
             adapter._key_pos_slide.clone(),
@@ -102,8 +114,14 @@ class NGramSpeculativeDecoder:
     def _restore(self, snap) -> None:
         keys_f, values_f, keys_s, values_s, key_pos_s, conv, pos = snap
         adapter = self._adapter
-        adapter._keys_full[:, :, :pos, :].copy_(keys_f)
-        adapter._values_full[:, :, :pos, :].copy_(values_f)
+        if adapter._kv_q8_full:
+            adapter._keys_q8_full[:, :, :pos, :].copy_(keys_f[0])
+            adapter._keys_q8_scale_full[:, :, :pos, :].copy_(keys_f[1])
+            adapter._values_q8_full[:, :, :pos, :].copy_(values_f[0])
+            adapter._values_q8_scale_full[:, :, :pos, :].copy_(values_f[1])
+        else:
+            adapter._keys_full[:, :, :pos, :].copy_(keys_f)
+            adapter._values_full[:, :, :pos, :].copy_(values_f)
         adapter._keys_slide.copy_(keys_s)
         adapter._values_slide.copy_(values_s)
         adapter._key_pos_slide.copy_(key_pos_s)
