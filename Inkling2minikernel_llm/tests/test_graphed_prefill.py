@@ -201,6 +201,49 @@ def test_graphed_prefill_last_only_matches_full_last_row():
 
 @requires_cuda
 @requires_gguf
+def test_graphed_prefill_suffix_resume_matches_cold():
+    # Prefix-cache machinery at the adapter level: processing a
+    # prefix, then the suffix over resident state with the same
+    # chunking, must reproduce the cold prefill's last row exactly
+    # (identical kernels/positions, deterministic).  A suffix chunk
+    # without a graph stops cleanly (caller finishes via decode).
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    tokens = [9707, 1879, 11, 220, 68014, 9707, 1879, 13]
+
+    port = InklingModelReference(
+        loader, device="cuda", rounding="bf16", preload_all_experts=True
+    )
+    params = build_all_layer_params(
+        loader, dtype=torch.bfloat16, device="cuda"
+    )
+    adapter = StaticBatchedAdapter(
+        port, max_len=64, max_chunk=2, layer_params=params
+    )
+    executor = LoopExecutor(
+        params, adapter.attention_fn, adapter.moe_fn, KERNEL_FLAGS,
+    )
+    graphed = GraphedBatchedPrefill(executor, adapter, port, chunk_size=2)
+
+    cold_last = graphed.prefill(tokens, last_only=True)[-1]
+
+    # Resident prefix (state at position 4), then suffix resume.
+    # Compared against the cold last_only row: the suffix path uses
+    # the same 1-row head, whereas a full prefill's 2-row head GEMM
+    # differs by bf16 ulps (pre-existing last_only behavior).
+    graphed.prefill(tokens[:4])
+    row, reached = graphed.prefill_suffix_graphed(tokens, 4)
+    assert reached == len(tokens)
+    assert row is not None
+    torch.testing.assert_close(row, cold_last, rtol=0.0, atol=0.0)
+
+    # Empty suffix is a no-op.
+    row, reached = graphed.prefill_suffix_graphed(tokens, len(tokens))
+    assert row is None
+    assert reached == len(tokens)
+
+
+@requires_cuda
+@requires_gguf
 def test_graphed_prefill_q8_kv_matches_port_and_decode():
     loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
     tokens = [9707, 1879, 11, 220] * 16

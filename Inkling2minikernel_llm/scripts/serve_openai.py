@@ -64,6 +64,7 @@ class Engine:
         max_len: int = 2048,
         kv_q8_full: bool = False,
         speculative_ngram: int = 0,
+        prefix_cache: bool = False,
     ):
         loader = GGUFLoader(gguf_path)
         self.tokenizer = GGUFTokenizer.from_loader(loader)
@@ -110,6 +111,16 @@ class Engine:
                 max_draft=speculative_ngram,
             )
         self.max_len = max_len
+        # In-place single-entry prefix cache: tokens resident in the
+        # adapter buffers after the last sequential request, plus the
+        # logits predicting the token after them.  A new prompt that
+        # extends this exact sequence resumes from it (KV/conv state
+        # at the boundary is only valid at the full resident length);
+        # anything else takes the cold path.  Off unless requested.
+        self._prefix_cache = prefix_cache
+        self._cache_tokens: list[int] | None = None
+        self._cache_last_logits = None
+        self.last_prefix_matched = 0
         self.lock = threading.Lock()
 
     def _generate_speculative(self, prompt_ids, max_tokens, config,
@@ -160,6 +171,14 @@ class Engine:
             raise ValueError(
                 f"prompt+max_tokens exceeds max_len {self.max_len} (reduce max_tokens or restart server with larger --max-len)"
             )
+        # Take (and clear) the prefix cache up front: any failure or
+        # non-sequential path below leaves it empty, so a later
+        # request can never resume from a half-advanced state.
+        cached_tokens = self._cache_tokens if self._prefix_cache else None
+        cached_logits = self._cache_last_logits
+        self._cache_tokens = None
+        self._cache_last_logits = None
+        self.last_prefix_matched = 0
         if self._speculative is not None and not streaming:
             # Speculative generation completes before tokens are
             # yielded, so it would destroy streaming TTFT; restrict
@@ -168,11 +187,33 @@ class Engine:
                 prompt_ids, max_tokens, config, seed, stop_strings
             )
             return
-        logits = self.graphed_prefill.prefill(prompt_ids, last_only=True)
+        # Resume only when the prompt extends the entire resident
+        # sequence (conv history is only valid at that boundary).
+        matched = 0
+        if cached_tokens and len(prompt_ids) >= len(cached_tokens) \
+                and list(prompt_ids[:len(cached_tokens)]) == list(cached_tokens):
+            matched = len(cached_tokens)
+        self.last_prefix_matched = matched
+        resident = list(prompt_ids[:matched])
+        last = None
+        if matched == len(prompt_ids) and matched > 0:
+            last = cached_logits
+        elif matched > 0:
+            last, reached = self.graphed_prefill.prefill_suffix_graphed(
+                prompt_ids, matched
+            )
+            if reached < len(prompt_ids):
+                self.decoder.sync_to_adapter()
+                for tok in prompt_ids[reached:]:
+                    last = self.decoder.decode_token(int(tok))
+            resident = list(prompt_ids)
+        else:
+            logits = self.graphed_prefill.prefill(prompt_ids, last_only=True)
+            last = logits[-1]
+            resident = list(prompt_ids)
         self.decoder.sync_to_adapter()
         generator = torch.Generator(device="cuda").manual_seed(seed)
         history = list(prompt_ids)
-        last = logits[-1]
         decoder_utf8 = codecs.getincrementaldecoder("utf-8")(
             errors="replace"
         )
@@ -202,6 +243,13 @@ class Engine:
             yield tok, text_so_far[emitted:]
             emitted = len(text_so_far)
             last = self.decoder.decode_token(tok)
+            resident.append(tok)
+        # `last` now predicts the token after the last fed token on
+        # every exit path (max_tokens, EOS sampled but not fed,
+        # stop-string break before feeding): stash for prefix reuse.
+        if self._prefix_cache:
+            self._cache_tokens = resident
+            self._cache_last_logits = last.detach().clone()
         yield None, finish
 
 
@@ -413,6 +461,7 @@ class Handler(BaseHTTPRequestHandler):
                     print(
                         f"{req_id} prompt_tokens={len(prompt_ids)} "
                         f"completion_tokens={completion_tokens} "
+                        f"cached_prefix={engine.last_prefix_matched} "
                         f"finish={finish}",
                         flush=True,
                     )
@@ -461,6 +510,7 @@ class Handler(BaseHTTPRequestHandler):
                 print(
                     f"{req_id} prompt_tokens={len(prompt_ids)} "
                     f"completion_tokens={completion_tokens} "
+                    f"cached_prefix={engine.last_prefix_matched} "
                     f"finish={finish}",
                     flush=True,
                 )
@@ -513,6 +563,12 @@ def main():
         help="max draft tokens for n-gram speculative decoding on "
         "non-streaming requests (0 = off, recommended 8)",
     )
+    parser.add_argument(
+        "--prefix-cache",
+        action="store_true",
+        help="reuse resident KV/conv state when a prompt extends the "
+        "previous request's full token sequence (single-entry cache)",
+    )
     args = parser.parse_args()
     if not args.gguf:
         parser.error("set INKLING_GGUF_PATH or pass --gguf")
@@ -522,6 +578,7 @@ def main():
         max_len=args.max_len,
         kv_q8_full=args.kv_q8_full,
         speculative_ngram=args.speculative_ngram,
+        prefix_cache=args.prefix_cache,
     )
     print("engine ready", flush=True)
     server = serve(engine, args.host, args.port)

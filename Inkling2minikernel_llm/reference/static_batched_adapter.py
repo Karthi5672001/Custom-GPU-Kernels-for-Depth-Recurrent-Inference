@@ -431,6 +431,42 @@ class GraphedBatchedPrefill:
             final_mix = final_mix[-1:]
         return port._logits_from_final_batched(final_mix)
 
+    def has_graph(self, count: int) -> bool:
+        return int(count) in self._graphs
+
+    def prefill_suffix_graphed(self, token_ids, start: int):
+        """Graphed-forward ``token_ids[start:]`` over resident state.
+
+        Assumes KV/conv/position already reflect the first ``start``
+        tokens (prefix-cache resume).  Processes full chunk_size
+        chunks (and a final partial chunk) only while their graphs
+        already exist -- building a graph here would pollute the
+        resident state with capture warmups.  Returns
+        ``(last_logits_row_or_None, reached)`` where ``reached`` is
+        the absolute position advanced to; the caller finishes any
+        remaining tail (e.g. via single-token decode).  When the
+        suffix is empty, returns ``(None, start)``.
+        """
+        token_ids = [int(t) for t in token_ids]
+        pos = start
+        last_row = None
+        while pos < len(token_ids):
+            remaining = len(token_ids) - pos
+            count = min(self._chunk_size, remaining)
+            if not self.has_graph(count):
+                break
+            is_final = pos + count == len(token_ids)
+            if is_final:
+                last_row = self._forward_chunk(
+                    token_ids[pos:pos + count], pos, last_only=True
+                )[-1]
+            else:
+                self._forward_chunk(
+                    token_ids[pos:pos + count], pos, compute_head=False
+                )
+            pos += count
+        return last_row, pos
+
     def prefill(self, token_ids, last_only: bool = False) -> torch.Tensor:
         """Prefill a fresh sequence; returns logits [len, vocab].
 
