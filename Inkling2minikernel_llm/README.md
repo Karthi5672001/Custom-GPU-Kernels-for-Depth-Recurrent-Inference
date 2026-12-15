@@ -18,10 +18,10 @@ OpenAI-compatible local server.
 |---|---:|---:|
 | Decode, original port (per-token disk reads) | 7,700 ms/token | — |
 | Decode, eager port (resident experts) | ~202 ms/token | 38× |
-| **Decode, graphed assembled** | **22.1 ms/token** (45 tok/s; bucketed 17.9 ms in same run) | **~350× vs original GPU port** |
+| **Decode, graphed assembled** | **17.8 ms/token** (56 tok/s steady, `benchmarks/bench_steady.py`) | **~430× vs original GPU port** |
 | Prefill, eager port (512 tok, same-session) | 14.3 tok/s (thermally depressed; 61 tok/s cold historically) | — |
-| **Prefill, graphed** | **145 tok/s** (same-session bench, 95.5% argmax agreement) | ~10× same-session |
-| Speculative decode (warm history) | 2.0× vs sequential same-path | acceptance-dependent |
+| **Prefill, graphed (steady)** | **~5,160 tok/s @512 tok, ~4,880 tok/s @8192 tok** (`bench_steady.py`) | — |
+| Speculative decode (opt-in `--speculative-ngram`) | 1.54× on summarization bench (draft 8) | acceptance-dependent |
 
 Kernel highlights: static Q8 GEMV 12.2× vs grouping wrapper at T=1
 (21 µs vs 263 µs); wide-tile grouped GEMM T=512 2983→1710 µs;
@@ -106,11 +106,10 @@ From this directory, with the GPU venv (`C:\Users\Karthi\triton-venv`):
 & C:\Users\Karthi\triton-venv\Scripts\python.exe -m pytest -q
 ```
 
-Current status: **524 passed / 22 skipped** on GPU (RTX 5090,
-torch 2.15.0+cu134, Triton 3.9.0). Real-checkpoint suites (port
-equivalence, graphed prefill/decode, speculative, server) are gated
-by `INKLING_GGUF_PATH` and pass when set. CPU-only system Python:
-**228 passed / 318 skipped**.
+Current status: **542 passed / 25 skipped** without `INKLING_GGUF_PATH`
+on GPU (RTX 5090, torch 2.15.0+cu134, Triton 3.9.0). Real-checkpoint
+suites (port equivalence, graphed prefill/decode, speculative, server)
+are gated by `INKLING_GGUF_PATH` and pass when set.
 
 ```powershell
 $env:INKLING_GGUF_PATH = "K:\LM Studio\lmstudio-community\Inkling-2-Mini-GGUF\Inkling-2-Mini-Q8_0.gguf"
@@ -165,8 +164,10 @@ the preserved repo-root `fused_kernel/` baseline importable.
 
 - Small-VRAM fallback (graphed path currently needs ~32 GB; eager port
   is the fallback), server concurrency hardening.
-- Long-context >4096 validation at scale; KV-cache quantization
-  deferred (accuracy/graph constraints).
+- Long-context validation at scale (needle + fill-to-200k runs).
+  KV-cache quantization for full-attention slots is implemented
+  behind `--kv-q8-full` (fits 200k next to preload-all experts;
+  256/256 greedy agreement vs bf16 KV at 8192 depth).
 - Chat template: none in checkpoint — raw completion only (clients
   such as LM Studio template upstream).
 - Vision tower and DSpark drafter: out of scope.

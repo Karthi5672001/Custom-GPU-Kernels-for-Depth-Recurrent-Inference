@@ -85,7 +85,8 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
             else:
                 out = out + taps[:, width - 1 - lag] * rows
         terms = 2 * width + 1 if dynamic is not None else width + 1
-        hist.copy_(window[-3:])
+        if width > 1:
+            hist.copy_(window[-(width - 1):])
         return port._round((out + x) / math.sqrt(terms))
 
     # -- batched attention (mirrors port._attention_core_batched) -------

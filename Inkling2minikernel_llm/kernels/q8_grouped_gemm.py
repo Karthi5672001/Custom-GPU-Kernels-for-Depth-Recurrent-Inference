@@ -50,6 +50,7 @@ def _q8_grouped_kernel(
     BLOCK_TOKENS: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_KB: tl.constexpr,
+    NEEDS_KMASK: tl.constexpr,
 ):
     pid_e = tl.program_id(axis=0)
     pid_o = tl.program_id(axis=1)
@@ -77,36 +78,67 @@ def _q8_grouped_kernel(
     acc = tl.zeros([BLOCK_TOKENS, BLOCK_OUT], dtype=tl.float32)
 
     for kb_start in range(0, NUM_BLOCKS, BLOCK_KB):
-        scales = tl.load(
-            scales_ptr
-            + expert * stride_scale_expert
-            + out_offsets[:, None] * NUM_BLOCKS
-            + (kb_start + kb_offsets)[None, :],
-            mask=out_mask[:, None],
-            other=0.0,
-        ).to(tl.float32)  # [BLOCK_OUT, BLOCK_KB]
-        quants = tl.load(
-            quants_ptr
-            + expert * stride_quant_expert
-            + out_offsets[:, None] * stride_quant_out
-            + kb_start * BLOCK_K
-            + wide_k[None, :],
-            mask=out_mask[:, None],
-            other=0.0,
-        )  # [BLOCK_OUT, BLOCK_K * BLOCK_KB]
+        if NEEDS_KMASK:
+            kb_valid = (kb_start + kb_offsets) < NUM_BLOCKS
+            flat_valid = (kb_start + wide_k // BLOCK_K) < NUM_BLOCKS
+            scales = tl.load(
+                scales_ptr
+                + expert * stride_scale_expert
+                + out_offsets[:, None] * NUM_BLOCKS
+                + (kb_start + kb_offsets)[None, :],
+                mask=out_mask[:, None] & kb_valid[None, :],
+                other=0.0,
+            ).to(tl.float32)  # [BLOCK_OUT, BLOCK_KB]
+            quants = tl.load(
+                quants_ptr
+                + expert * stride_quant_expert
+                + out_offsets[:, None] * stride_quant_out
+                + kb_start * BLOCK_K
+                + wide_k[None, :],
+                mask=out_mask[:, None] & flat_valid[None, :],
+                other=0.0,
+            )  # [BLOCK_OUT, BLOCK_K * BLOCK_KB]
+        else:
+            scales = tl.load(
+                scales_ptr
+                + expert * stride_scale_expert
+                + out_offsets[:, None] * NUM_BLOCKS
+                + (kb_start + kb_offsets)[None, :],
+                mask=out_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)  # [BLOCK_OUT, BLOCK_KB]
+            quants = tl.load(
+                quants_ptr
+                + expert * stride_quant_expert
+                + out_offsets[:, None] * stride_quant_out
+                + kb_start * BLOCK_K
+                + wide_k[None, :],
+                mask=out_mask[:, None],
+                other=0.0,
+            )  # [BLOCK_OUT, BLOCK_K * BLOCK_KB]
         q3 = tl.reshape(quants, (BLOCK_OUT, BLOCK_KB, BLOCK_K))
         weight_tile = tl.reshape(
             q3.to(tl.float32) * scales[:, :, None],
             (BLOCK_OUT, BLOCK_K * BLOCK_KB),
         ).to(tl.bfloat16)
-        x_tile = tl.load(
-            x_ptr
-            + tokens[:, None] * stride_x_row
-            + kb_start * BLOCK_K
-            + wide_k[None, :],
-            mask=token_mask[:, None],
-            other=0.0,
-        )
+        if NEEDS_KMASK:
+            x_tile = tl.load(
+                x_ptr
+                + tokens[:, None] * stride_x_row
+                + kb_start * BLOCK_K
+                + wide_k[None, :],
+                mask=token_mask[:, None] & flat_valid[None, :],
+                other=0.0,
+            )
+        else:
+            x_tile = tl.load(
+                x_ptr
+                + tokens[:, None] * stride_x_row
+                + kb_start * BLOCK_K
+                + wide_k[None, :],
+                mask=token_mask[:, None],
+                other=0.0,
+            )
         if x_tile.dtype == tl.float32:
             x_tile_bf16 = x_tile.to(tl.bfloat16)
         else:
@@ -199,6 +231,7 @@ def q8_grouped_expert_gemm(
         BLOCK_TOKENS=block_tokens,
         BLOCK_K=_BLOCK_K,
         BLOCK_KB=4 if num_blocks % 4 == 0 else 1,
+        NEEDS_KMASK=False,
         num_warps=num_warps,
     )
     return output
@@ -289,6 +322,7 @@ def _q8_grouped_staticmeta_kernel(
     BLOCK_TOKENS: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_KB: tl.constexpr,
+    NEEDS_KMASK: tl.constexpr,
 ):
     # Like _q8_grouped_kernel but the token-block axis is a strided loop
     # over a shape-derived bound, so the launch grid is static.
@@ -318,36 +352,67 @@ def _q8_grouped_staticmeta_kernel(
 
             acc = tl.zeros([BLOCK_TOKENS, BLOCK_OUT], dtype=tl.float32)
             for kb_start in range(0, NUM_BLOCKS, BLOCK_KB):
-                scales = tl.load(
-                    scales_ptr
-                    + expert * stride_scale_expert
-                    + out_offsets[:, None] * NUM_BLOCKS
-                    + (kb_start + kb_offsets)[None, :],
-                    mask=out_mask[:, None],
-                    other=0.0,
-                ).to(tl.float32)
-                quants = tl.load(
-                    quants_ptr
-                    + expert * stride_quant_expert
-                    + out_offsets[:, None] * stride_quant_out
-                    + kb_start * BLOCK_K
-                    + wide_k[None, :],
-                    mask=out_mask[:, None],
-                    other=0.0,
-                )
+                if NEEDS_KMASK:
+                    kb_valid = (kb_start + kb_offsets) < NUM_BLOCKS
+                    flat_valid = (kb_start + wide_k // BLOCK_K) < NUM_BLOCKS
+                    scales = tl.load(
+                        scales_ptr
+                        + expert * stride_scale_expert
+                        + out_offsets[:, None] * NUM_BLOCKS
+                        + (kb_start + kb_offsets)[None, :],
+                        mask=out_mask[:, None] & kb_valid[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    quants = tl.load(
+                        quants_ptr
+                        + expert * stride_quant_expert
+                        + out_offsets[:, None] * stride_quant_out
+                        + kb_start * BLOCK_K
+                        + wide_k[None, :],
+                        mask=out_mask[:, None] & flat_valid[None, :],
+                        other=0.0,
+                    )
+                else:
+                    scales = tl.load(
+                        scales_ptr
+                        + expert * stride_scale_expert
+                        + out_offsets[:, None] * NUM_BLOCKS
+                        + (kb_start + kb_offsets)[None, :],
+                        mask=out_mask[:, None],
+                        other=0.0,
+                    ).to(tl.float32)
+                    quants = tl.load(
+                        quants_ptr
+                        + expert * stride_quant_expert
+                        + out_offsets[:, None] * stride_quant_out
+                        + kb_start * BLOCK_K
+                        + wide_k[None, :],
+                        mask=out_mask[:, None],
+                        other=0.0,
+                    )
                 q3 = tl.reshape(quants, (BLOCK_OUT, BLOCK_KB, BLOCK_K))
                 weight_tile = tl.reshape(
                     q3.to(tl.float32) * scales[:, :, None],
                     (BLOCK_OUT, BLOCK_K * BLOCK_KB),
                 ).to(tl.bfloat16)
-                x_tile = tl.load(
-                    x_ptr
-                    + tokens[:, None] * stride_x_row
-                    + kb_start * BLOCK_K
-                    + wide_k[None, :],
-                    mask=token_mask[:, None],
-                    other=0.0,
-                )
+                if NEEDS_KMASK:
+                    x_tile = tl.load(
+                        x_ptr
+                        + tokens[:, None] * stride_x_row
+                        + kb_start * BLOCK_K
+                        + wide_k[None, :],
+                        mask=token_mask[:, None] & flat_valid[None, :],
+                        other=0.0,
+                    )
+                else:
+                    x_tile = tl.load(
+                        x_ptr
+                        + tokens[:, None] * stride_x_row
+                        + kb_start * BLOCK_K
+                        + wide_k[None, :],
+                        mask=token_mask[:, None],
+                        other=0.0,
+                    )
                 if x_tile.dtype == tl.float32:
                     x_tile_bf16 = x_tile.to(tl.bfloat16)
                 else:
@@ -493,6 +558,7 @@ def q8_grouped_expert_gemm_capturable(
         num_tokens * num_slots, block_tokens
     )
     grid_z_actual = max(1, min(grid_z, num_token_blocks_max))
+    block_kb = 4 if num_blocks % 4 == 0 else 1
     grid = (
         num_experts,
         triton.cdiv(out_dim, block_out),
@@ -521,7 +587,8 @@ def q8_grouped_expert_gemm_capturable(
         BLOCK_OUT=block_out,
         BLOCK_TOKENS=block_tokens,
         BLOCK_K=_BLOCK_K,
-        BLOCK_KB=4 if num_blocks % 4 == 0 else 1,
+        BLOCK_KB=block_kb,
+        NEEDS_KMASK=(num_blocks % block_kb != 0),
         num_warps=num_warps,
         num_stages=2,
     )

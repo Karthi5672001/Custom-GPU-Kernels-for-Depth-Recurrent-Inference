@@ -30,7 +30,5 @@ oracle = ["gguf"]
 # names (loop, reference, kernels, tests, benchmarks) are intentional for
 # this self-contained tree; prefer installing into a dedicated venv.
 packages = ["loop", "reference", "kernels", "tests", "benchmarks"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "-v"
+# Pytest config lives in pytest.ini (single source; defining it here too
+# makes pytest warn and ignore this copy).

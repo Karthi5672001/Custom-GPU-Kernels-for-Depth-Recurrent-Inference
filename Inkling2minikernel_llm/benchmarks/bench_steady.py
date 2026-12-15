@@ -100,8 +100,6 @@ def bench_engine(max_len: int, kv_q8: bool) -> None:
         print(f"prefill8192 steady: {ms8192:.1f} ms ({8192/(ms8192/1000):.0f} tok/s)", flush=True)
 
         # Steady greedy decode (argmax loop, decoder graph).
-        eng.graphed_prefill.prefill(ids512, last_only=True)
-        eng.decoder.sync_to_adapter()
         last = eng.graphed_prefill.prefill(ids512, last_only=True)[-1]
         eng.decoder.sync_to_adapter()
         for _ in range(8):

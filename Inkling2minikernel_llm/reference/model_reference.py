@@ -736,7 +736,9 @@ class InklingModelReference:
             else:
                 out = out + taps[:, width - 1 - lag] * rows
         terms = 2 * width + 1 if dynamic is not None else width + 1
-        self._conv_hist[key] = window[-3:]
+        self._conv_hist[key] = (
+            window[-(width - 1):] if width > 1 else window[:0]
+        )
         return self._round((out + x) / math.sqrt(terms))
 
     def _q8_expert_blocks(self, layer: int):

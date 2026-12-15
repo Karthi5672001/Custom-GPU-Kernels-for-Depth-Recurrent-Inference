@@ -16,8 +16,12 @@ echo "Using interpreter: $PYTHON"
 "$PYTHON" -m pytest "$PROJECT_ROOT" -q
 
 if [[ "${1:-}" == "--baseline" ]]; then
-  echo "Running preserved baseline suite..."
-  "$PYTHON" -m pytest "$REPO_ROOT/fused_kernel/kernels/tests" -q
+  if [[ -d "$REPO_ROOT/fused_kernel/kernels/tests" ]]; then
+    echo "Running preserved baseline suite..."
+    "$PYTHON" -m pytest "$REPO_ROOT/fused_kernel/kernels/tests" -q
+  else
+    echo "warning: baseline suite not found; skipping." >&2
+  fi
 fi
 
 echo "All requested suites passed."
