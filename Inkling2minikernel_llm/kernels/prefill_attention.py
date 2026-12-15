@@ -32,6 +32,12 @@ _ALLOWED_DTYPES = (
 _BLOCK_Q = 16
 _BLOCK_S = 32
 _BLOCK_RCHUNK = 16
+# Fallback launch config for head_dim > 128 (stages=3 exceeds shared
+# memory there).  For head_dim <= 128 (the model: 128) the wrapper
+# uses warps=4/stages=3, swept at T=512, seq 512/8192/65536 (bf16):
+# ~25% faster at depth, neutral shallow.  Larger BLOCK_Q/BLOCK_S
+# lose at every depth (register pressure; L2 already absorbs
+# cross-query-block KV reuse) - do not re-tune by intuition.
 _NUM_WARPS = 8
 _NUM_STAGES = 2
 
@@ -188,32 +194,37 @@ def _prefill_attention_kernel(
             scores = scores * score_scale
 
         # Relative bias: sum over rel_len chunks of table[dist] * rel.
+        # Zero past the table extent: skip the whole contraction for
+        # blocks whose minimum distance reaches it (at long context
+        # >99% of blocks; masked query lanes load q_pos=0, which can
+        # only disable the skip for the final partial query block).
         bias_idx = tl.clamp(distances, 0, EXTENT - 1)
         bias_valid = (
             (distances >= 0) & (distances < EXTENT) & seq_mask[None, :]
         )
         bias = tl.zeros([BLOCK_Q, BLOCK_S], dtype=tl.float32)
-        for rel_start in range(0, REL_LEN, BLOCK_RCHUNK):
-            rel_offsets = rel_start + tl.arange(0, BLOCK_RCHUNK)
-            rel_mask = rel_offsets < REL_LEN
-            rel_chunk = tl.load(
-                rel_ptr
-                + token_offsets[:, None] * stride_rel_token
-                + head * stride_rel_head
-                + rel_offsets[None, :],
-                mask=token_mask[:, None] & rel_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)  # [BLOCK_Q, BLOCK_RCHUNK]
-            table_tile = tl.load(
-                table_ptr
-                + bias_idx[:, :, None] * stride_table_row
-                + rel_offsets[None, None, :],
-                mask=bias_valid[:, :, None] & rel_mask[None, None, :],
-                other=0.0,
-            ).to(tl.float32)  # [BLOCK_Q, BLOCK_S, BLOCK_RCHUNK]
-            bias += tl.sum(
-                table_tile * rel_chunk[:, None, :], axis=2
-            )
+        if tl.min(q_pos) - tl.max(key_pos, axis=0) < EXTENT:
+            for rel_start in range(0, REL_LEN, BLOCK_RCHUNK):
+                rel_offsets = rel_start + tl.arange(0, BLOCK_RCHUNK)
+                rel_mask = rel_offsets < REL_LEN
+                rel_chunk = tl.load(
+                    rel_ptr
+                    + token_offsets[:, None] * stride_rel_token
+                    + head * stride_rel_head
+                    + rel_offsets[None, :],
+                    mask=token_mask[:, None] & rel_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)  # [BLOCK_Q, BLOCK_RCHUNK]
+                table_tile = tl.load(
+                    table_ptr
+                    + bias_idx[:, :, None] * stride_table_row
+                    + rel_offsets[None, None, :],
+                    mask=bias_valid[:, :, None] & rel_mask[None, None, :],
+                    other=0.0,
+                ).to(tl.float32)  # [BLOCK_Q, BLOCK_S, BLOCK_RCHUNK]
+                bias += tl.sum(
+                    table_tile * rel_chunk[:, None, :], axis=2
+                )
         if ROUND_BF16:
             bias = bias.to(tl.bfloat16).to(tl.float32)
         scores = scores + bias
@@ -325,6 +336,10 @@ def prefill_attention(
     num_tokens, num_heads, head_dim = q.shape
     seq_len = keys.shape[1]
     block_d = triton.next_power_of_2(head_dim)
+    if head_dim <= 128:
+        num_warps, num_stages = 4, 3
+    else:
+        num_warps, num_stages = _NUM_WARPS, _NUM_STAGES
 
     seq_start = 0
     if skip_window_blocks and sliding:
@@ -388,8 +403,8 @@ def prefill_attention(
         BLOCK_S=_BLOCK_S,
         BLOCK_D=block_d,
         BLOCK_RCHUNK=_BLOCK_RCHUNK,
-        num_warps=_NUM_WARPS,
-        num_stages=_NUM_STAGES,
+        num_warps=num_warps,
+        num_stages=num_stages,
         NUM_TOKENS=num_tokens,
     )
     return output

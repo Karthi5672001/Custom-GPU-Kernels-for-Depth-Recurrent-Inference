@@ -168,20 +168,27 @@ def _decode_attention_kernel(
         if ROUND_BF16:
             scores = scores.to(tl.bfloat16).to(tl.float32)
 
-        bias_idx = tl.clamp(distances, 0, EXTENT - 1)
-        table_tile = tl.load(
-            table_ptr
-            + bias_idx[:, None] * REL_LEN
-            + rel_offsets[None, :],
-            mask=(distances >= 0)[:, None]
-            & (distances < EXTENT)[:, None]
-            & seq_mask[:, None]
-            & (rel_offsets < REL_LEN)[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        bias = tl.sum(table_tile * rel_values[None, :], axis=1)
-        if ROUND_BF16:
-            bias = bias.to(tl.bfloat16).to(tl.float32)
+        # Bias is zero past the table extent: skip the table
+        # load/contraction for blocks entirely beyond it (uniform
+        # branch on the block's minimum distance; masked lanes have
+        # key_pos=0 and never win the max when a valid lane exists).
+        if q_pos - tl.max(key_pos, axis=0) >= EXTENT:
+            bias = tl.zeros([BLOCK_S], dtype=tl.float32)
+        else:
+            bias_idx = tl.clamp(distances, 0, EXTENT - 1)
+            table_tile = tl.load(
+                table_ptr
+                + bias_idx[:, None] * REL_LEN
+                + rel_offsets[None, :],
+                mask=(distances >= 0)[:, None]
+                & (distances < EXTENT)[:, None]
+                & seq_mask[:, None]
+                & (rel_offsets < REL_LEN)[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            bias = tl.sum(table_tile * rel_values[None, :], axis=1)
+            if ROUND_BF16:
+                bias = bias.to(tl.bfloat16).to(tl.float32)
         scores = scores + bias
         if ROUND_BF16:
             scores = scores.to(tl.bfloat16).to(tl.float32)
