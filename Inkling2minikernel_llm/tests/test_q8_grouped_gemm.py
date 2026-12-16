@@ -149,7 +149,7 @@ def test_staticmeta_kernel_kmask_handles_indivisible_blocks():
         BLOCK_OUT=block_out, BLOCK_TOKENS=block_tokens,
         BLOCK_K=_BLOCK_K, BLOCK_KB=8, NEEDS_KMASK=True,
         weights_ptr=x, stride_w_row=0,
-        WEIGHTED_SUM=False, ROUND_BF16=False,
+        WEIGHTED_SUM=False, ROUND_BF16=False, SWIZZLE_GRID=False,
         num_warps=4, num_stages=2,
     )
     expected = _reference(x, expert_ids, scales, quants)

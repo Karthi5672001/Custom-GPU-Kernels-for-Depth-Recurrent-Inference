@@ -327,6 +327,7 @@ def _q8_grouped_staticmeta_kernel(
     stride_w_row,
     WEIGHTED_SUM: tl.constexpr,
     ROUND_BF16: tl.constexpr,
+    SWIZZLE_GRID: tl.constexpr,
 ):
     # Like _q8_grouped_kernel but the token-block axis is a strided loop
     # over a shape-derived bound, so the launch grid is static.
@@ -336,9 +337,16 @@ def _q8_grouped_staticmeta_kernel(
     # sums slots with a deterministic fixed-order reduction kernel
     # afterwards (an atomic in-kernel reduction was measured
     # nondeterministic run-to-run, logit drift up to 5.8).
-    pid_e = tl.program_id(axis=0)
-    pid_o = tl.program_id(axis=1)
-    pid_t = tl.program_id(axis=2)
+    if SWIZZLE_GRID:
+        # Token-stride axis fastest: concurrently launched CTAs share
+        # (expert, out-block) and reuse its weight tile via L2.
+        pid_t = tl.program_id(axis=0)
+        pid_o = tl.program_id(axis=1)
+        pid_e = tl.program_id(axis=2)
+    else:
+        pid_e = tl.program_id(axis=0)
+        pid_o = tl.program_id(axis=1)
+        pid_t = tl.program_id(axis=2)
 
     expert = tl.load(expert_ids_ptr + pid_e)
     group_start = tl.load(token_offsets_ptr + pid_e)
@@ -537,6 +545,7 @@ def _staticmeta_metadata(flat_ids, num_experts, device):
 def _staticmeta_launch(
     x, num_slots_in, scales, quants, expert_ids_all, offsets, order,
     output, weights, weighted_sum, round_bf16, grid_z,
+    grid_swizzle=False,
 ):
     """Launch _q8_grouped_staticmeta_kernel with a shape-derived grid.
 
@@ -559,11 +568,11 @@ def _staticmeta_launch(
     )
     grid_z_actual = max(1, min(grid_z, num_token_blocks_max))
     block_kb = 4 if num_blocks % 4 == 0 else 1
-    grid = (
-        num_experts,
-        triton.cdiv(out_dim, block_out),
-        grid_z_actual,
-    )
+    out_blocks = triton.cdiv(out_dim, block_out)
+    if grid_swizzle:
+        grid = (grid_z_actual, out_blocks, num_experts)
+    else:
+        grid = (num_experts, out_blocks, grid_z_actual)
     _q8_grouped_staticmeta_kernel[grid](
         x,
         scales,
@@ -595,6 +604,7 @@ def _staticmeta_launch(
         ),
         WEIGHTED_SUM=bool(weighted_sum),
         ROUND_BF16=bool(round_bf16),
+        SWIZZLE_GRID=bool(grid_swizzle),
         num_warps=num_warps,
         num_stages=2,
     )
@@ -606,6 +616,7 @@ def q8_grouped_expert_gemm_capturable(
     scales: torch.Tensor,
     quants: torch.Tensor,
     grid_z: int = 4,
+    grid_swizzle: bool = False,
 ) -> torch.Tensor:
     """Grouped Q8 expert GEMM with a static-shape launch (graph-safe).
 
@@ -640,7 +651,7 @@ def q8_grouped_expert_gemm_capturable(
 
     _staticmeta_launch(
         x, num_slots, scales, quants, expert_ids_all, offsets, order,
-        output, None, False, False, grid_z,
+        output, None, False, False, grid_z, grid_swizzle,
     )
     return output
 
@@ -654,6 +665,7 @@ def q8_grouped_expert_gemm_capturable_weighted_sum(
     out_slots: int,
     round_bf16: bool = False,
     grid_z: int = 4,
+    grid_swizzle: bool = True,
 ) -> torch.Tensor:
     """Grouped Q8 GEMM with a fused weighted-sum epilogue (MoE down).
 
@@ -666,7 +678,11 @@ def q8_grouped_expert_gemm_capturable_weighted_sum(
     ``sum_s round(acc[t, s]) * weights[t, s]`` where ``round`` is a
     BF16 round-trip iff ``round_bf16`` -- matching the adapter's
     per-slot ``_round(down_out)`` before the weighted sum (the caller
-    applies its own final round).  The epilogue stores the weighted
+    applies its own final round).  Grid swizzle defaults on here:
+    measured (down shapes) 0.89x time at 4096 rows and 0.63x at
+    32768 rows vs plain order, bit-identical results; the gate
+    shape at 512 rows measured ~1.04x, so the plain capturable GEMM
+    keeps the unswizzled order by default.  The epilogue stores the weighted
     per-slot rows and a fixed-order reduction kernel sums them
     (deterministic; an atomic in-epilogue reduction was measured to
     drift logits by up to 5.8 run-to-run).
@@ -703,7 +719,7 @@ def q8_grouped_expert_gemm_capturable_weighted_sum(
     )
     _staticmeta_launch(
         x, num_slots_in, scales, quants, expert_ids_all, offsets, order,
-        per_slot, w, True, round_bf16, grid_z,
+        per_slot, w, True, round_bf16, grid_z, grid_swizzle,
     )
     _slot_sum_kernel[(num_tokens, triton.cdiv(out_dim, 1024))](
         per_slot.view(rows, out_dim),
