@@ -33,6 +33,13 @@ _BLOCK_K = 128
 _BLOCK_TOKENS = 32
 _NUM_WARPS = 8
 
+# T=1 split-K path (see _fused_qkv_postprocess_split_kernel).  At T=1
+# the dense kernel is a 32-program launch with a 31/32-masked dot;
+# splitting K raises parallelism to NUM_VECTORS * SPLITS programs.
+_T1_SPLIT_ENABLED = True
+_T1_SPLITS = 9  # 2304 / 9 = 256 elements per split
+_T1_BLOCK_K = 128
+
 
 @triton.jit
 def _fused_qkv_postprocess_kernel(
@@ -198,6 +205,212 @@ def _fused_qkv_postprocess_kernel(
         )
 
 
+@triton.jit
+def _fused_qkv_postprocess_split_kernel(
+    mixed_ptr,
+    inverse_rms_ptr,
+    norm_q_ptr,
+    norm_k_ptr,
+    norm_v_ptr,
+    weight_q_ptr,
+    weight_k_ptr,
+    weight_v_ptr,
+    part_ptr,
+    stride_mixed_stream,
+    stride_wq_row,
+    stride_wk_row,
+    stride_wv_row,
+    stride_part_split,
+    stride_part_vec,
+    HIDDEN_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_Q_HEADS: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    SPLITS: tl.constexpr,
+):
+    # T=1 split-K GEMV: at T=1 the dense kernel launches only
+    # NUM_VECTORS programs (32) on 170 SMs with a 31/32-masked dot.
+    # Here each (vector, K-split) program accumulates its slice with
+    # FMA; a separate epilogue reduces splits in fixed order and
+    # applies clip / V-RMS.
+    vector_id = tl.program_id(axis=0)
+    k_split = tl.program_id(axis=1)
+
+    is_q = vector_id < NUM_Q_HEADS
+    is_k = (vector_id >= NUM_Q_HEADS) & (
+        vector_id < NUM_Q_HEADS + NUM_KV_HEADS
+    )
+    stream = tl.where(is_q, 0, tl.where(is_k, 1, 2))
+    head = tl.where(
+        is_q,
+        vector_id,
+        tl.where(
+            is_k,
+            vector_id - NUM_Q_HEADS,
+            vector_id - NUM_Q_HEADS - NUM_KV_HEADS,
+        ),
+    )
+
+    out_offsets = head * HEAD_DIM + tl.arange(0, BLOCK_D)
+    out_mask = tl.arange(0, BLOCK_D) < HEAD_DIM
+    inv_rms = tl.load(
+        inverse_rms_ptr + stream
+    ).to(tl.float32)
+
+    blocks_per_split = (HIDDEN_SIZE + SPLITS - 1) // SPLITS
+    k_start = k_split * blocks_per_split
+    k_end = tl.minimum(k_start + blocks_per_split, HIDDEN_SIZE)
+
+    m_offsets = tl.arange(0, 16)
+    acc = tl.zeros([16, BLOCK_D], dtype=tl.float32)
+    for kk in range(k_start, k_end, BLOCK_K):
+        k_offsets = kk + tl.arange(0, BLOCK_K)
+        k_mask = k_offsets < k_end
+        x_tile = tl.load(
+            mixed_ptr
+            + stream * stride_mixed_stream
+            + k_offsets,
+            mask=k_mask,
+            other=0.0,
+        ).to(tl.float32)
+        if is_q:
+            norm_values = tl.load(
+                norm_q_ptr + k_offsets, mask=k_mask, other=0.0
+            ).to(tl.float32)
+            w = tl.load(
+                weight_q_ptr
+                + k_offsets[:, None] * stride_wq_row
+                + out_offsets[None, :],
+                mask=k_mask[:, None] & out_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+        elif is_k:
+            norm_values = tl.load(
+                norm_k_ptr + k_offsets, mask=k_mask, other=0.0
+            ).to(tl.float32)
+            w = tl.load(
+                weight_k_ptr
+                + k_offsets[:, None] * stride_wk_row
+                + out_offsets[None, :],
+                mask=k_mask[:, None] & out_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            norm_values = tl.load(
+                norm_v_ptr + k_offsets, mask=k_mask, other=0.0
+            ).to(tl.float32)
+            w = tl.load(
+                weight_v_ptr
+                + k_offsets[:, None] * stride_wv_row
+                + out_offsets[None, :],
+                mask=k_mask[:, None] & out_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+        normalised = x_tile * norm_values * inv_rms
+        # Row 0 carries the single token; the M=16 tile feeds tensor
+        # cores (the 16x redundant compute is free -- memory-bound).
+        x_rows = tl.where(
+            m_offsets[:, None] == 0, normalised[None, :], 0.0
+        )
+        acc = tl.dot(x_rows.to(w.dtype), w, acc)
+
+    row0 = tl.sum(
+        tl.where(m_offsets[:, None] == 0, acc, 0.0), axis=0
+    )
+    tl.store(
+        part_ptr
+        + k_split * stride_part_split
+        + vector_id * stride_part_vec
+        + tl.arange(0, BLOCK_D),
+        row0,
+        mask=out_mask,
+    )
+
+
+@triton.jit
+def _fused_qkv_postprocess_epilogue_kernel(
+    part_ptr,
+    v_rms_weight_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    stride_part_split,
+    stride_part_vec,
+    stride_q_head,
+    stride_k_head,
+    stride_v_head,
+    HEAD_DIM: tl.constexpr,
+    NUM_Q_HEADS: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    SPLITS: tl.constexpr,
+    CLIP_THRESHOLD: tl.constexpr,
+    EPSILON: tl.constexpr,
+    USE_V_WEIGHT: tl.constexpr,
+):
+    vector_id = tl.program_id(axis=0)
+    is_q = vector_id < NUM_Q_HEADS
+    is_k = (vector_id >= NUM_Q_HEADS) & (
+        vector_id < NUM_Q_HEADS + NUM_KV_HEADS
+    )
+    head = tl.where(
+        is_q,
+        vector_id,
+        tl.where(
+            is_k,
+            vector_id - NUM_Q_HEADS,
+            vector_id - NUM_Q_HEADS - NUM_KV_HEADS,
+        ),
+    )
+    d_offsets = tl.arange(0, BLOCK_D)
+    out_mask = d_offsets < HEAD_DIM
+
+    acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+    for s in tl.static_range(SPLITS):
+        acc += tl.load(
+            part_ptr
+            + s * stride_part_split
+            + vector_id * stride_part_vec
+            + d_offsets,
+            mask=out_mask,
+            other=0.0,
+        )
+
+    if is_q or is_k:
+        norms = tl.sqrt(tl.sum(acc * acc, axis=0))
+        scales = tl.minimum(
+            1.0, CLIP_THRESHOLD / tl.maximum(norms, EPSILON)
+        )
+        result = acc * scales
+        if is_q:
+            tl.store(
+                q_out_ptr + head * stride_q_head + d_offsets,
+                result,
+                mask=out_mask,
+            )
+        else:
+            tl.store(
+                k_out_ptr + head * stride_k_head + d_offsets,
+                result,
+                mask=out_mask,
+            )
+    else:
+        mean_square = tl.sum(acc * acc, axis=0) / HEAD_DIM
+        result = acc * tl.rsqrt(mean_square + EPSILON)
+        if USE_V_WEIGHT:
+            v_weight = tl.load(
+                v_rms_weight_ptr + d_offsets, mask=out_mask, other=0.0
+            ).to(tl.float32)
+            result = result * v_weight
+        tl.store(
+            v_out_ptr + head * stride_v_head + d_offsets,
+            result,
+            mask=out_mask,
+        )
+
+
 def fused_qkv_projection_postprocess(
     mixed_qkv: torch.Tensor,
     inverse_rms: torch.Tensor,
@@ -253,6 +466,61 @@ def fused_qkv_projection_postprocess(
             1, device=mixed_qkv.device, dtype=mixed_qkv.dtype
         )
         use_v_weight = False
+
+    if num_tokens == 1 and _T1_SPLIT_ENABLED:
+        block_d = triton.next_power_of_2(_HEAD_DIM)
+        partials = torch.empty(
+            (_T1_SPLITS, _NUM_VECTORS, block_d),
+            device=mixed_qkv.device,
+            dtype=torch.float32,
+        )
+        _fused_qkv_postprocess_split_kernel[(_NUM_VECTORS, _T1_SPLITS)](
+            mixed_qkv,
+            inverse_rms,
+            norm_weight_q,
+            norm_weight_k,
+            norm_weight_v,
+            weight_q,
+            weight_k,
+            weight_v,
+            partials,
+            mixed_qkv.stride(1),
+            weight_q.stride(0),
+            weight_k.stride(0),
+            weight_v.stride(0),
+            partials.stride(0),
+            partials.stride(1),
+            HIDDEN_SIZE=_HIDDEN_SIZE,
+            HEAD_DIM=_HEAD_DIM,
+            NUM_Q_HEADS=_NUM_Q_HEADS,
+            NUM_KV_HEADS=_NUM_KV_HEADS,
+            BLOCK_K=_T1_BLOCK_K,
+            BLOCK_D=block_d,
+            SPLITS=_T1_SPLITS,
+            num_warps=4,
+        )
+        _fused_qkv_postprocess_epilogue_kernel[(_NUM_VECTORS,)](
+            partials,
+            kernel_v_weight,
+            q_out,
+            k_out,
+            v_out,
+            partials.stride(0),
+            partials.stride(1),
+            q_out.stride(1),
+            k_out.stride(1),
+            v_out.stride(1),
+            HEAD_DIM=_HEAD_DIM,
+            NUM_Q_HEADS=_NUM_Q_HEADS,
+            NUM_KV_HEADS=_NUM_KV_HEADS,
+            BLOCK_D=block_d,
+            SPLITS=_T1_SPLITS,
+            CLIP_THRESHOLD=float(clip_threshold),
+            EPSILON=float(epsilon),
+            USE_V_WEIGHT=use_v_weight,
+            num_warps=4,
+        )
+        return q_out, k_out, v_out
 
     _fused_qkv_postprocess_kernel[
         (triton.cdiv(num_tokens, _BLOCK_TOKENS), _NUM_VECTORS)
