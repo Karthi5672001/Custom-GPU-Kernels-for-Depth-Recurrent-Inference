@@ -895,3 +895,43 @@ Milestone 17 (logit/greedy agreement). Optional further performance
 work (outside the original plan scope): persistent multi-layer kernel,
 full-pass graph benchmarking inside the executor benchmark, and
 revisiting grouped-vs-independent gate dispatch at decode sizes.
+
+## Takeover plan execution (2026-12-15/16, docs/IMPLEMENTATION_PLAN.md)
+
+Steady-bench baseline at plan start (WU-1 commit): decode 17.82 ms/token,
+prefill512 99.2 ms, prefill8192 1678.7 ms, decode attn@200k 6.20 ms bf16 /
+6.16 ms Q8.
+
+- **WU-1 audit follow-ups** (`5142221`): constexpr K-mask on grouped GEMM
+  kernels, conv trim generalization, executor except narrowing, pytest
+  dedupe, run_tests baseline guard, bench double-prefill removal.
+- **WU-2 split-KV + GQA-packed decode attention** (`8111d61`): auto-split
+  above 16k depth; attn@200k 6.20 -> 1.23 ms bf16, 6.16 -> 0.70 ms Q8.
+- **WU-3 KV layout A/B**: negative result (position-major <=1.00x bf16,
+  worse Q8); head-major kept, no code change.
+- **WU-4 fused short-conv** (`7138588`): decode 17.82 -> 15.47 ms/token,
+  prefill8192 1679 -> 1615 ms.
+- **WU-5 MoE down epilogue fusion** (`63da1c4`): deterministic epilogue +
+  fixed-order reduction (atomic variant rejected: nondeterministic,
+  logit drift 5.8). Prefill512 99.2 -> 92.3 ms.
+- **WU-6 prefix cache** (`67f1883`): `--prefix-cache` opt-in; resume only
+  on full-sequence extension; adapter-level bit-exact vs cold last_only.
+- **WU-7 Q8 output head**: rejected by measurement (argmax 64/64 exact
+  but q8_gemv 0.89 ms vs bf16 GEMM 0.61 ms at T=1).
+- **Profiling pass** (`ca21374`): torch-profiler traces on H:\profiles;
+  decode MoE GEMM ~20%, qkv_postprocess 14.5%, head 7.8%, elementwise
+  tail ~35%; documented the ~30.2 GB reserved WDDM-paging cliff.
+- **Comparison rerun** (`6d5b32b`): llama.cpp direct 5.64 s / 120.6 tok/s
+  decode vs improved 12.05 s / 55.0 tok/s (4773->512 protocol).
+- **WU-9 tensor-token decode**: rejected by measurement (14.92 ms/token
+  both ways; capture-dependent tie flips); reverted in full (`4f778a3`).
+- **WU-10 down-GEMM grid swizzle** (`d4ba280`): bit-identical; down
+  0.89x@4096rows / 0.63x@32768rows micro; on by default for the down
+  (weighted-sum) path only. Steady: decode 15.40 ms/token, prefill512
+  91.9 ms, prefill8192 1563 ms.
+- **WU-8 long-context validation**: partial -- needle@100k PASS,
+  needle@32k partial retrieval with tie-flip; 190k/fill run in progress
+  at time of writing (see results/long-context/). Key finding: graphed
+  engine at 200k reserves 33.2 GB > ~31.5 GB available and WDDM-pages
+  (chunk replay ~10 s vs 0.09 s); eager path validates correctness.
+- **WU-11 batched continuous serving**: held pending explicit approval.
