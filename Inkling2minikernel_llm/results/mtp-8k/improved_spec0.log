@@ -1,0 +1,7 @@
+loading engine (preload_all_experts, ~30s)...
+engine ready
+serving inkling-2-mini on http://127.0.0.1:18766 (Ctrl-C to stop)
+chatcmpl-ee80dba0a205 prompt_tokens=5 completion_tokens=16 cached_prefix=0 finish=length
+chatcmpl-5433e1687942 prompt_tokens=7853 completion_tokens=1 cached_prefix=0 finish=length
+chatcmpl-97d94a2cc0a1 prompt_tokens=7853 completion_tokens=8 cached_prefix=0 finish=length
+chatcmpl-ea37f845dfd2 prompt_tokens=7853 completion_tokens=128 cached_prefix=0 finish=length

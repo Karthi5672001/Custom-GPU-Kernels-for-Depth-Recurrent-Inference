@@ -559,10 +559,13 @@ def main():
     parser.add_argument(
         "--speculative-ngram",
         type=int,
-        default=8,
+        default=0,
         help="max draft tokens for n-gram speculative decoding on "
-        "non-streaming requests (default 8; 0 disables). Streaming "
-        "requests bypass it.",
+        "non-streaming requests (0 = off). Measured 1.54x on "
+        "short-context summarization with draft 8, but a large LOSS "
+        "at 8k context (102 s vs 4 s for 128 tokens): verification "
+        "chunk replays at depth cost more than low-acceptance drafts "
+        "save. Streaming requests bypass it.",
     )
     parser.add_argument(
         "--prefix-cache",

@@ -1,0 +1,4 @@
+engine,mtp,prompt_tokens,completion_tokens,total_s,prefill_tok_s,decode_tok_s
+lmstudio-llamacpp-direct,n/a (no draft model),7853,128,3.22,3718.7,119.3
+improved,speculative-ngram 0,7853,128,3.98,4585.1,56.5
+improved,speculative-ngram 8,7853,128,101.99,-1,-1
