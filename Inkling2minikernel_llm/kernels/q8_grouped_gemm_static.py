@@ -179,19 +179,162 @@ def _q8_static_wide_kernel(
     )
 
 
+@triton.jit
+def _q8_static_wide_split_kernel(
+    x_ptr,
+    ids_ptr,
+    scales_ptr,
+    quants_ptr,
+    part_ptr,
+    stride_x_row,
+    stride_id_row,
+    stride_scale_expert,
+    stride_quant_expert,
+    stride_quant_out,
+    stride_part_split,
+    stride_part_row,
+    OUT_DIM: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    NUM_SLOTS: tl.constexpr,
+    BLOCK_OUT: tl.constexpr,
+    NUM_KBLOCKS: tl.constexpr,
+    SPLITS: tl.constexpr,
+    NEEDS_KMASK: tl.constexpr,
+):
+    # Split-K variant of _q8_static_wide_kernel: the K loop is
+    # partitioned across SPLITS programs (more CTAs to hide DRAM
+    # latency at T=1, where the plain kernel has only T*S programs per
+    # out-block).  Partials go to a [SPLITS, T*S, out] buffer reduced
+    # in fixed order by _static_split_reduce_kernel (no atomics).
+    pid_slot = tl.program_id(axis=0)
+    pid_o = tl.program_id(axis=1)
+    pid_s = tl.program_id(axis=2)
+
+    token = pid_slot // NUM_SLOTS
+    slot = pid_slot % NUM_SLOTS
+    expert = tl.load(ids_ptr + token * stride_id_row + slot)
+
+    out_offsets = pid_o * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+    out_mask = out_offsets < OUT_DIM
+    k_offsets = tl.arange(0, NUM_KBLOCKS * 32)
+    kb_offsets = tl.arange(0, NUM_KBLOCKS)
+
+    total_iters = NUM_BLOCKS // NUM_KBLOCKS
+    iters_per_split = tl.cdiv(total_iters, SPLITS)
+    it_start = pid_s * iters_per_split
+    it_end = tl.minimum(it_start + iters_per_split, total_iters)
+
+    acc = tl.zeros([BLOCK_OUT], dtype=tl.float32)
+    for it in range(it_start, it_end):
+        group = it * NUM_KBLOCKS
+        if NEEDS_KMASK:
+            valid = (group + kb_offsets) < NUM_BLOCKS
+            scales = tl.load(
+                scales_ptr
+                + expert * stride_scale_expert
+                + out_offsets[:, None] * NUM_BLOCKS
+                + (group + kb_offsets)[None, :],
+                mask=out_mask[:, None] & valid[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            quants = tl.load(
+                quants_ptr
+                + expert * stride_quant_expert
+                + out_offsets[:, None] * stride_quant_out
+                + group * 32
+                + k_offsets[None, :],
+                mask=out_mask[:, None] & valid[None, :],
+                other=0,
+            )
+            x_chunk = tl.load(
+                x_ptr + token * stride_x_row + group * 32 + k_offsets,
+                mask=valid,
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            scales = tl.load(
+                scales_ptr
+                + expert * stride_scale_expert
+                + out_offsets[:, None] * NUM_BLOCKS
+                + (group + kb_offsets)[None, :],
+                mask=out_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            quants = tl.load(
+                quants_ptr
+                + expert * stride_quant_expert
+                + out_offsets[:, None] * stride_quant_out
+                + group * 32
+                + k_offsets[None, :],
+                mask=out_mask[:, None],
+                other=0,
+            )
+            x_chunk = tl.load(
+                x_ptr + token * stride_x_row + group * 32 + k_offsets
+            ).to(tl.float32)
+        q3 = tl.reshape(quants, (BLOCK_OUT, NUM_KBLOCKS, 32))
+        x3 = tl.reshape(x_chunk, (NUM_KBLOCKS, 32))
+        weights = q3.to(tl.float32) * scales[:, :, None]
+        acc += tl.sum(tl.sum(weights * x3[None, :, :], axis=2), axis=1)
+
+    tl.store(
+        part_ptr
+        + pid_s * stride_part_split
+        + pid_slot * stride_part_row
+        + out_offsets,
+        acc,
+        mask=out_mask,
+    )
+
+
+@triton.jit
+def _static_split_reduce_kernel(
+    part_ptr,
+    out_ptr,
+    stride_part_split,
+    stride_part_row,
+    stride_out_row,
+    OUT_DIM: tl.constexpr,
+    SPLITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Fixed-order sum over splits: deterministic (no atomics).
+    # Rows are the flattened [T * S] axis; callers keep the output
+    # [T, S, out] contiguous so row r lives at r * stride_out_row.
+    row = tl.program_id(axis=0)
+    cols = tl.program_id(axis=1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < OUT_DIM
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for s in tl.static_range(SPLITS):
+        acc += tl.load(
+            part_ptr + s * stride_part_split + row * stride_part_row + cols,
+            mask=mask,
+            other=0.0,
+        )
+    tl.store(out_ptr + row * stride_out_row + cols, acc, mask=mask)
+
+
 def q8_grouped_expert_gemm_static(
     x: torch.Tensor,
     expert_ids: torch.Tensor,
     scales: torch.Tensor,
     quants: torch.Tensor,
+    splits: int = 1,
 ) -> torch.Tensor:
     """Static-launch grouped Q8 expert GEMM (see module docstring).
 
     ``x: [T, in]``, ``expert_ids: [T, S]`` int64/int32,
     ``scales: [E, out, in/32]`` FP16, ``quants: [E, out, in/32, 32]``
     int8. Returns FP32 ``[T, S, out]``. No host syncs; ids unchecked.
+
+    ``splits > 1`` partitions the K loop across programs (more CTAs at
+    T=1) and reduces partials in fixed order -- deterministic, same
+    tolerance class as the plain kernel (FP32 accumulation order
+    differs).
     """
     _validate_inputs(x, expert_ids, scales, quants)
+    if splits < 1:
+        raise ValueError("splits must be >= 1")
 
     num_tokens, in_dim = x.shape
     num_slots = expert_ids.shape[1]
@@ -212,6 +355,54 @@ def q8_grouped_expert_gemm_static(
     if num_blocks % 4 == 0:
         num_kblocks = 8 if num_blocks % 8 == 0 else 4
         wide_block_out = 32
+        if splits > 1:
+            partials = torch.empty(
+                (splits, num_tokens * num_slots, out_dim),
+                device=x.device,
+                dtype=torch.float32,
+            )
+            _q8_static_wide_split_kernel[
+                (num_tokens * num_slots, triton.cdiv(out_dim, wide_block_out), splits)
+            ](
+                x,
+                expert_ids,
+                scales,
+                quants,
+                partials,
+                x.stride(0),
+                expert_ids.stride(0),
+                scales.stride(0),
+                quants.stride(0),
+                quants.stride(1),
+                partials.stride(0),
+                partials.stride(1),
+                OUT_DIM=out_dim,
+                NUM_BLOCKS=num_blocks,
+                NUM_SLOTS=num_slots,
+                BLOCK_OUT=wide_block_out,
+                NUM_KBLOCKS=num_kblocks,
+                SPLITS=splits,
+                # Tail iterations are handled by the it_start/it_end
+                # clamp; the K-block mask is only needed when the last
+                # group is partial (never in this branch, since
+                # num_blocks is divisible by num_kblocks here).
+                NEEDS_KMASK=False,
+                num_warps=_NUM_WARPS,
+            )
+            _static_split_reduce_kernel[
+                (num_tokens * num_slots, triton.cdiv(out_dim, 1024))
+            ](
+                partials,
+                output,
+                partials.stride(0),
+                partials.stride(1),
+                output.stride(1),
+                OUT_DIM=out_dim,
+                SPLITS=splits,
+                BLOCK=1024,
+                num_warps=4,
+            )
+            return output
         grid = (
             num_tokens * num_slots,
             triton.cdiv(out_dim, wide_block_out),

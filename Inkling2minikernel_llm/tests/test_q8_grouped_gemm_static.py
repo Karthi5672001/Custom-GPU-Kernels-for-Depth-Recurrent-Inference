@@ -44,6 +44,29 @@ def _reference(x, expert_ids, scales, quants):
 
 
 @requires_cuda
+@pytest.mark.parametrize("splits", [2, 4, 8])
+def test_split_k_matches_plain(splits):
+    scales_cpu, quants_cpu = _synthetic(seed=11)
+    scales, quants = scales_cpu.cuda(), quants_cpu.cuda()
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    x = (
+        torch.randn((1, 256), generator=generator)
+        .cuda()
+        .to(torch.bfloat16)
+    )
+    expert_ids = torch.randint(
+        0, 16, (1, 8), generator=generator
+    ).cuda()
+    plain = q8_grouped_expert_gemm_static(x, expert_ids, scales, quants)
+    split = q8_grouped_expert_gemm_static(
+        x, expert_ids, scales, quants, splits=splits
+    )
+    torch.testing.assert_close(split, plain, rtol=2e-2, atol=2e-2)
+    reference = _reference(x, expert_ids, scales, quants)
+    torch.testing.assert_close(split, reference, rtol=2e-2, atol=2e-2)
+
+
+@requires_cuda
 @pytest.mark.parametrize("num_tokens", [1, 8, 128])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_static_matches_dequantized(num_tokens, dtype):
