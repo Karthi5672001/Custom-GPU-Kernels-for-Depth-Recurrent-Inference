@@ -324,6 +324,25 @@ multi-stream serving becomes a goal (needs batched state layout).
   Plan keep-criterion (exact + faster) not met; a tensor-core Q8
   head GEMV (~0.36 ms/token potential) remains possible future
   work but was out of WU-7 scope.
+- **Profile (2026-12-16, `ca21374`)**: torch-profiler traces on
+  `H:\profiles\` (+ `results/profile/FINDINGS.md`). Decode step:
+  MoE static-wide GEMM ~20%, `_fused_qkv_postprocess` 14.5%
+  (69 µs/visit at T=1!), head GEMV 7.8%, projections ~10%, and a
+  long tail of ~2,000 tiny elementwise kernels/step. Prefill
+  chunk: grouped GEMM 52%, attention 7%. Also documented: the
+  ~30.2 GB reserved cliff at max_len=8192 -- any extra growth
+  tips WDDM into paging (see WU-8).
+- **WU-9 tensor-token decode: REJECTED by measurement.**
+  Implemented in-graph pinned-host embedding gather (zero VRAM,
+  bit-exact vs CPU gather) + in-graph argmax + 8-token sync
+  blocks with snapshot rollback; stop-string semantics verified
+  exact vs sequential. But: (a) decode speed identical
+  (14.92 ms/token both ways over 256 greedy tokens -- host
+  overhead was already overlapped with GPU work); (b) greedy
+  identity vs sequential breaks at capture-dependent near-ties
+  (first flip at a 0.056-logit margin; divergence point varies
+  by capture). Code reverted in full; findings recorded here
+  and in `results/profile/`.
 
 ## First commands for the successor
 
