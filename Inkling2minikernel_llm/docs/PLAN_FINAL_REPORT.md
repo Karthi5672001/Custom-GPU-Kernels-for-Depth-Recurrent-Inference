@@ -26,7 +26,7 @@ torch 2.15.0+cu134, Triton 3.9.0. All benchmarks GPU-vs-GPU.
 | 5 | MoE down epilogue fusion | ✅ | `63da1c4` | Down+reduce 1.20×@512 / 1.69×@4096 rows; prefill512 −7% |
 | 6 | Prefix caching | ✅ | `67f1883` | TTFT: +16-token extension 306 ms vs 3.89 s cold (620 tok) |
 | 7 | Q8 output head | ❌ rejected | `00f96b9` (docs) | Argmax 64/64 exact, but q8_gemv 0.89 ms vs 0.61 ms bf16 |
-| 8 | Long-context validation | 🟡 partial | pending | Needle@100k PASS; @32k partial (tie-flip); 190k/fill running; paging cliff characterized |
+| 8 | Long-context validation | ✅ | (this commit) | Needle@100k+@190k PASS (`7391.` retrieved); @32k partial (tie-flip after `739`); fill@200k done paged (prefill 50 tok/s, decode 325.9 ms/tok eager); paging cliff characterized |
 | 9 | Tensor-token decode | ❌ rejected | `4f778a3` (docs) | 14.92 ms/tok both ways (Δ0); tie flips; reverted |
 | 10 | Down-GEMM grid swizzle | ✅ | `d4ba280` | Bit-identical; down 0.89×@4096rows, 0.63×@32768rows |
 | 11 | Batched continuous serving | ⏸ held | — | Research: `docs/WU11_RESEARCH.md`; needs explicit approval |
@@ -89,9 +89,13 @@ cold → ~5,570 tok/s steady (**~90×**).
 
 ## Remaining / deferred
 
-- **WU-8 completion**: 190k needle + 200k fill rows (running; eager
-  path, paging-bound). Graphed engine at 200k needs a footprint
-  reduction (or TCC mode) to be usable at full speed on this desktop.
+- **200k graphed-engine usability**: validation used the eager path
+  because the graphed engine (preload-all + graph pools) reserves
+  33.2 GB > ~31.5 GB available and WDDM-pages (chunk replay ~10 s vs
+  0.09 s). Usable 200k graphed serving needs a footprint reduction
+  (e.g. smaller graph pools, Q8 head) or TCC driver mode on this
+  desktop. Eager path at 200k: alloc 34.66 GB / reserved 36.94 GB
+  (overcommit), prefill 50 tok/s paged, decode 325.9 ms/token.
 - **WU-11**: held pending explicit approval. Research in
   `docs/WU11_RESEARCH.md` (static-slots spike recommended first).
 - **Profile-directed follow-ups** (not in plan): `_fused_qkv_postprocess`

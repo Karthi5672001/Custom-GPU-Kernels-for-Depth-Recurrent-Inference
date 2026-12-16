@@ -929,9 +929,13 @@ prefill512 99.2 ms, prefill8192 1678.7 ms, decode attn@200k 6.20 ms bf16 /
   0.89x@4096rows / 0.63x@32768rows micro; on by default for the down
   (weighted-sum) path only. Steady: decode 15.40 ms/token, prefill512
   91.9 ms, prefill8192 1563 ms.
-- **WU-8 long-context validation**: partial -- needle@100k PASS,
-  needle@32k partial retrieval with tie-flip; 190k/fill run in progress
-  at time of writing (see results/long-context/). Key finding: graphed
-  engine at 200k reserves 33.2 GB > ~31.5 GB available and WDDM-pages
-  (chunk replay ~10 s vs 0.09 s); eager path validates correctness.
+- **WU-8 long-context validation**: complete -- needle@100k and
+  needle@190k PASS (`7391.` retrieved at depth; eager preload-all
+  path, Q8 KV, 512-chunks), needle@32k partial retrieval (`739` then
+  tie-flip, bf16 chunk-path numerics), fill-to-199900 done paged
+  (prefill 50 tok/s, decode@200k eager 325.9 ms/token, alloc
+  34.66 GB / reserved 36.94 GB). Key finding: graphed engine at 200k
+  reserves 33.2 GB > ~31.5 GB available and WDDM-pages (chunk replay
+  ~10 s vs 0.09 s); eager path validates correctness. See
+  results/long-context/.
 - **WU-11 batched continuous serving**: held pending explicit approval.

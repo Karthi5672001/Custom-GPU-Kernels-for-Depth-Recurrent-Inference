@@ -1,0 +1,6 @@
+check,detail,seconds,allocated_gb,reserved_gb,nvidia_smi,result
+"init","preload-all eager chunk512","30.7","26.63","26.73","27997 MiB, 32607 MiB",""
+"needle_32768","pos=16377 alloc_pre=27.41","31.1","31.57","33.84","31930 MiB, 32607 MiB","FAIL gen=' 739!!!!!!' (partial retrieval, tie-flip)"
+"needle_100000","pos=49993 alloc_pre=32.20","1222.9","32.81","35.09","31077 MiB, 32607 MiB","PASS gen=' 7391.  The quick brown'"
+"needle_190000","pos=94993 alloc_pre=30.31","1036.5","34.47","36.76","31946 MiB, 32607 MiB","PASS gen=' 7391.  The quick brown'"
+"fill_199900_decode32","depth~200k eager chunk512","4032.2","34.66","36.94","31784 MiB, 32607 MiB","decode 325.9 ms/tok (eager path)"
