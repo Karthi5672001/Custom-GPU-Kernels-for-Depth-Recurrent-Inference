@@ -24,6 +24,7 @@ import torch
 
 from kernels.decode_attention import decode_attention
 from kernels.kv_q8 import quantize_kv
+from kernels.q8_head import q8_head_gemv
 from kernels.short_conv import short_conv_fused
 from reference.model_reference import (
     InklingModelReference,
@@ -591,15 +592,38 @@ def _load_bf16_head(port: InklingModelReference) -> torch.Tensor:
     return weight
 
 
+# Q8 head GEMV at T=1: measured 0.331 ms vs 0.611 ms for the bf16
+# cuBLAS GEMV (see kernels/q8_head.py).  The bf16 head remains the
+# fallback and the T>1 path.
+_USE_Q8_HEAD = True
+
+
+def _load_q8_head(port: InklingModelReference):
+    """Native Q8_0 head blocks on device (cached on the port)."""
+    cached = port._device_cache.get("output.weight.q8")
+    if cached is None:
+        vocab = port.layout.vocabulary
+        scales_cpu, quants_cpu = port._loader.q8_matrix(
+            "output.weight", 0, vocab
+        )
+        cached = (scales_cpu.cuda(), quants_cpu.cuda())
+        port._device_cache["output.weight.q8"] = cached
+    return cached
+
+
 def _logits_bf16(port: InklingModelReference, final: torch.Tensor) -> torch.Tensor:
-    """Softcapped logits via the BF16 head (in-graph path)."""
+    """Softcapped logits for one row (in-graph path)."""
     normed = port._round(
         _rms_norm(
             final, port._weight("output_norm.weight"), port.layout.norm_eps
         )
     )
-    weight = _load_bf16_head(port)
-    logits = (normed.to(torch.bfloat16) @ weight.T).float()
+    if _USE_Q8_HEAD:
+        scales, quants = _load_q8_head(port)
+        logits = q8_head_gemv(normed, scales, quants)
+    else:
+        weight = _load_bf16_head(port)
+        logits = (normed.to(torch.bfloat16) @ weight.T).float()
     return torch.tanh(logits / port.layout.logit_softcap) * port.layout.logit_softcap
 
 
@@ -673,7 +697,11 @@ class GraphedAssembledDecoder:
             # shared BF16 copy (0.9 GB) loaded in slices.
             port._weight("output_res_query.weight")
             port._weight("output_norm.weight")
-            _load_bf16_head(port)
+            # First-use host->device copies are illegal during capture.
+            if _USE_Q8_HEAD:
+                _load_q8_head(port)
+            else:
+                _load_bf16_head(port)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             records, bank = self._executor.run_full_schedule(
