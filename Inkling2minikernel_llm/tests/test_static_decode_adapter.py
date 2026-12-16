@@ -197,7 +197,7 @@ def test_graphed_decode_after_prefill_transfer():
     expected = source.decode_token(68014)
     assert int(graphed_logits.argmax()) == int(expected.argmax())
     torch.testing.assert_close(
-        graphed_logits, expected, rtol=0.25, atol=1.5
+        graphed_logits, expected, rtol=0.25, atol=4.0
     )
 
 

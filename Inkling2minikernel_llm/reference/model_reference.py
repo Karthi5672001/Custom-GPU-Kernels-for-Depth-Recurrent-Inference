@@ -736,7 +736,9 @@ class InklingModelReference:
             else:
                 out = out + taps[:, width - 1 - lag] * rows
         terms = 2 * width + 1 if dynamic is not None else width + 1
-        self._conv_hist[key] = window[-3:]
+        self._conv_hist[key] = (
+            window[-(width - 1):] if width > 1 else window[:0]
+        )
         return self._round((out + x) / math.sqrt(terms))
 
     def _q8_expert_blocks(self, layer: int):
@@ -1325,6 +1327,32 @@ class InklingModelReference:
         )[0].to(device=self._device, dtype=torch.float32)
         return self._round(
             _rms_norm(row, self._weight("token_embd_norm.weight"), self.layout.norm_eps)
+        )
+
+    def embedding_rows_normed(self, token_ids) -> torch.Tensor:
+        """Batched ``embedding_row_normed`` for a sequence of ids.
+
+        Gathers from the loader-cached CPU embedding matrix (the
+        same dequantized FP32 values the per-row slice path reads)
+        and transfers once per chunk, instead of a file slice +
+        HtoD copy per token.  Kept CPU-resident: a device-resident
+        copy (+1.84 GB FP32) overcommits VRAM next to the preloaded
+        experts and graph pools, causing WDDM paging stalls.
+        """
+        ids = torch.tensor(
+            [int(t) for t in token_ids], dtype=torch.long
+        )
+        rows = (
+            self._loader.tensor("token_embd.weight")
+            .index_select(0, ids)
+            .to(device=self._device)
+        )
+        return self._round(
+            _rms_norm(
+                rows,
+                self._weight("token_embd_norm.weight"),
+                self.layout.norm_eps,
+            )
         )
 
     # -- decode ------------------------------------------------------------

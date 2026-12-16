@@ -1,0 +1,16 @@
+bench,detail,ms,tok_per_s
+engine_prefill_512,maxlen=8192 q8=False,91.93,5569.4
+engine_prefill_8192,maxlen=8192 q8=False,1563.2,5240.6
+engine_decode,maxlen=8192 q8=False depth~512,15.4,64.9
+attn_decode_bf16,seq=512 full,0.042,
+attn_decode_bf16,seq=4096 full,0.112,
+attn_decode_bf16,seq=16384 full,0.318,
+attn_decode_q8,seq=16384 full,0.32,
+attn_decode_bf16,seq=65536 full,0.661,
+attn_decode_q8,seq=65536 full,0.547,
+attn_decode_bf16,seq=200000 full,1.199,
+attn_decode_q8,seq=200000 full,0.749,
+attn_prefill_bf16,seq=512 T=512 full,0.083,
+attn_prefill_bf16,seq=4096 T=512 full,0.48,
+attn_prefill_bf16,seq=16384 T=512 full,1.672,
+attn_prefill_bf16,seq=65536 T=512 full,6.424,

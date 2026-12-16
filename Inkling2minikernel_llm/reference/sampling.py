@@ -117,7 +117,12 @@ def sample_token(
     config.validate()
     if config.temperature == 0.0 and config.top_k == 0 \
             and config.top_p == 1.0 and config.min_p == 0.0:
-        scores = _penalized_scores(logits, history_ids, config)
+        if config.repetition_penalty != 1.0:
+            scores = _penalized_scores(logits, history_ids, config)
+        else:
+            # Argmax is dtype-order invariant; skip the FP32 clone
+            # _penalized_scores would make of the logits vector.
+            scores = logits
         return int(scores.argmax())
     probs = token_probs(logits, history_ids, config)
     return int(torch.multinomial(probs, 1, generator=generator))

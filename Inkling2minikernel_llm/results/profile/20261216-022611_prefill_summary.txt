@@ -1,0 +1,32 @@
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                                                   Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls  
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                          _q8_grouped_staticmeta_kernel         0.00%       0.000us         0.00%       0.000us       0.000us       27.627s        79.09%       27.627s      95.929ms           288  
+nvjet_sm120_tst_mma_112x256x64_2_112x32x64_tmaAB_ali...         0.00%       0.000us         0.00%       0.000us       0.000us        2.236s         6.40%        2.236s      18.629ms           120  
+nvjet_sm120_tst_mma_96x256x64_2_48x64x64_tmaAB_align...         0.00%       0.000us         0.00%       0.000us       0.000us        1.689s         4.84%        1.689s      11.731ms           144  
+                          _fused_qkv_postprocess_kernel         0.00%       0.000us         0.00%       0.000us       0.000us     679.601ms         1.95%     679.601ms       4.719ms           144  
+_ZN2at6native29vectorized_elementwise_kernelILi4EZNS...         0.00%       0.000us         0.00%       0.000us       0.000us     404.896ms         1.16%     404.896ms     136.882us          2958  
+_ZN2at6native29vectorized_elementwise_kernelILi4EZNS...         0.00%       0.000us         0.00%       0.000us       0.000us     402.092ms         1.15%     402.092ms     179.907us          2235  
+                                     _short_conv_kernel         0.00%       0.000us         0.00%       0.000us       0.000us     292.250ms         0.84%     292.250ms     507.379us           576  
+nvjet_sm120_tst_mma_96x128x64_3_96x16x64_tmaAB_align...         0.00%       0.000us         0.00%       0.000us       0.000us     203.888ms         0.58%     203.888ms       8.495ms            24  
+                                 _moe_activation_kernel         0.00%       0.000us         0.00%       0.000us       0.000us     169.495ms         0.49%     169.495ms       1.177ms           144  
+                                       _slot_sum_kernel         0.00%       0.000us         0.00%       0.000us       0.000us     130.960ms         0.37%     130.960ms     909.446us           144  
+nvjet_sm120_tst_mma_112x64x64_4_112x16x64_tmaAB_alig...         0.00%       0.000us         0.00%       0.000us       0.000us     130.428ms         0.37%     130.428ms       5.435ms            24  
+_ZN2at6native18elementwise_kernelILi128ELi2EZNS0_22g...         0.00%       0.000us         0.00%       0.000us       0.000us     113.590ms         0.33%     113.590ms      98.092us          1158  
+_ZN2at6native40_GLOBAL__N__27eda9f4_8_Shape_cu_85d9f...         0.00%       0.000us         0.00%       0.000us       0.000us     108.218ms         0.31%     108.218ms     188.862us           573  
+_ZN8cublasLt19splitKreduce_kernelILi32ELi16Eif13__nv...         0.00%       0.000us         0.00%       0.000us       0.000us      83.515ms         0.24%      83.515ms     579.964us           144  
+_ZN2at6native18elementwise_kernelILi128ELi2EZNS0_22g...         0.00%       0.000us         0.00%       0.000us       0.000us      79.020ms         0.23%      79.020ms     137.187us           576  
+_ZN2at6native29vectorized_elementwise_kernelILi4ENS0...         0.00%       0.000us         0.00%       0.000us       0.000us      75.542ms         0.22%      75.542ms     262.297us           288  
+                                   _attnres_read_kernel         0.00%       0.000us         0.00%       0.000us       0.000us      64.943ms         0.19%      64.943ms     195.023us           333  
+_ZN7cutlass7Kernel2I42cutlass_80_simt_sgemm_128x64_8...         0.00%       0.000us         0.00%       0.000us       0.000us      53.500ms         0.15%      53.500ms     371.530us           144  
+                              _message_gate_down_kernel         0.00%       0.000us         0.00%       0.000us       0.000us      51.467ms         0.15%      51.467ms     178.705us           288  
+                              _stream_norm_apply_kernel         0.00%       0.000us         0.00%       0.000us       0.000us      48.139ms         0.14%      48.139ms     167.148us           288  
+_ZN7cutlass7Kernel2I41cutlass_80_simt_sgemm_64x64_8x...         0.00%       0.000us         0.00%       0.000us       0.000us      40.129ms         0.11%      40.129ms     209.005us           192  
+_ZN2at6native27unrolled_elementwise_kernelINS0_13Bin...         0.00%       0.000us         0.00%       0.000us       0.000us      39.107ms         0.11%      39.107ms     271.578us           144  
+                            _message_gate_up_mix_kernel         0.00%       0.000us         0.00%       0.000us       0.000us      33.214ms         0.10%      33.214ms     115.326us           288  
+_ZN2at6native18elementwise_kernelILi128ELi2EZNS0_22g...         0.00%       0.000us         0.00%       0.000us       0.000us      31.013ms         0.09%      31.013ms     215.369us           144  
+                              _prefill_attention_kernel         0.00%       0.000us         0.00%       0.000us       0.000us      30.293ms         0.09%      30.293ms     210.369us           144  
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+Self CPU time total: 34.912s
+Self CUDA time total: 34.932s
+

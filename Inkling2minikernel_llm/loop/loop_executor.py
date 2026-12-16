@@ -271,7 +271,10 @@ def _postprocess(packed, params, flags):
                 params.v_rms_weight,
                 params.qk_clip_threshold,
             )
-        except Exception:
+        except ImportError:
+            # Baseline fused_kernel package not importable (this
+            # checkout has no repo-root fused_kernel): plain fallback.
+            # Kernel/runtime errors must propagate, not fall back.
             pass
     return _plain_postprocess(packed, params)
 

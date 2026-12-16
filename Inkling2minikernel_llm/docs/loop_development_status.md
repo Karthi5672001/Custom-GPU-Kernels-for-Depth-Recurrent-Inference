@@ -681,6 +681,125 @@ With the Q8_0 GGUF present and authoritative sources fetched
   level (identical diffs to pre-fusion); graphed decode 23.3 -> 22.1
   ms/token at tokens 260-300 (thermal variance across runs is large;
   bucketed measured 17.9 ms in the same run).
+* Causal-end attention skip + 100k-cap A/B: decode/prefill kernels
+  stop scanning past the maximum query position in the block (safe
+  for linear and ring buffers), so large max_len caps no longer
+  penalize short contexts.  Matched-capacity A/B (both servers
+  --max-len 100000, same 19-token prompt, 64 greedy tokens):
+  improved 9.8 tok/s (first run) / 6.1 tok/s (second, thermally
+  soaked) vs original eager port 0.79-0.80 tok/s in both runs
+  (7.7-12.5x end-to-end; results/ab-improved-vs-original/bench.csv).
+  At the practical 4096 cap the improved decode bench is ~45 tok/s.
+  Original server default cap raised to 100000.
+* Realistic-workload bench + repeated-prefill bug fix: same
+  4773-token document prompt -> 512 greedy tokens, both engines
+  cold (results/realistic-workload/bench.csv).  LM Studio bundled
+  llama.cpp run directly (backend cuda12 2.86.1, -ngl 999 -c 8192
+  -fa on; vendor CUDA DLLs must be on PATH): prefill 3757 tok/s
+  (1.27 s), decode 121.7 tok/s, total 5.52 s.  Improved graphed
+  engine (--max-len 8192): prefill 138.5 tok/s (34.5 s, derived
+  from 8/512 pair), decode 56.5 tok/s (flat vs short context -
+  ring KV), total 43.5 s.  Ratios: total 7.9x, prefill 27x,
+  decode 2.2x - prefill is now the dominant gap.  The earlier
+  LM Studio GUI/API load measured 1.18 tok/s was a pathological
+  partial-offload configuration; the same binary fully offloaded
+  measures 106.5 tok/s wall on the short 19->64 protocol
+  (114.7 tok/s server eval), so that ratio must not be cited
+  (see results/lmstudio-vs-improved/NOTE.md).  Bug found by this
+  bench: GraphedBatchedPrefill.prefill checked stale
+  adapter.position before reset_sequence(), so repeated long
+  prefills failed once cumulative length passed max_len; now
+  checks only the fresh sequence length (+ regression test
+  test_graphed_prefill_repeated_fresh_sequences).
+* Prefill logits-cat fix (supersedes the 138.5 tok/s prefill figure
+  above): step-profiling the 4773-token prefill showed chunk
+  replays at ~0.32 s/512 tokens but the final torch.cat of
+  all-position FP32 logits taking 30.1 s - retained [T, 200058]
+  logits (3.8 GB) plus the concatenated copy pushed the allocator
+  to 38.9 GB reserved, past physical VRAM into WDDM paging.
+  GraphedBatchedPrefill gains last_only mode (skip LM head except
+  final position; default unchanged for oracle tests/benchmarks);
+  serving callers switched (serve_openai, speculative_decode x2,
+  demo_generate).  Same workload re-run: improved prefill
+  1609 tok/s (2.97 s), decode 57.7 tok/s, total 11.84 s vs
+  llama.cpp 3729/121.2 tok/s, 5.55 s - ratios now ~2.1-2.3x in
+  both phases (was 7.9x total).  Output text unchanged.
+  Regression test test_graphed_prefill_last_only_matches_full_last_row.
+* Batched embedding gather (CPU-resident) + greedy sampling shortcut:
+  embedding_row_normed did a GGUF slice + HtoD copy per token
+  (512x per prefill chunk, ~0.10 s/chunk measured host time).
+  embedding_rows_normed gathers from the loader-cached CPU FP32
+  embedding matrix and transfers once per chunk, used by the
+  graphed prefill path (monolithic oracle row loop unchanged;
+  batched RMS reduction differs by ~1 bf16 ulp).  A GPU-resident
+  FP32 copy was tried first and caused WDDM paging thrash
+  (chunks 0.13 s -> 13-19 s) because allocated+graph-pool memory
+  exceeded 32 GB VRAM next to preload-all experts; CPU-resident
+  avoids that entirely (93 GB RAM here).  sample_token greedy
+  path skips the _penalized_scores clone when repetition penalty
+  is disabled (argmax is dtype-order invariant).  Same workload
+  re-run: improved prefill 2196 tok/s (2.17 s), decode 58.4 tok/s,
+  total 10.94 s vs llama.cpp 3679/121.4 tok/s, 5.55 s (gaps:
+  prefill 1.68x, decode 2.08x, total 1.97x).
+* Prefill MoE bundle: grouped-GEMM dispatch sweep at real shapes
+  (gate 512x2304->2304, down 4096x1152->2304, E=128) found the
+  existing 64/64/kb4/w4 config already best; num_stages=2 +
+  grid_z 8->4 gains ~4-7%.  Metadata fusion: counting-sort via two
+  atomic Triton passes (count/scatter) replaces argsort+one-hot+
+  cumsum (~80 us/call eager).  Fused softcap activation Triton
+  kernel (kernels/moe_activation.py, algebraic tanh/sigmoid per
+  repo pattern) replaces the ~10-op torch formula; headless
+  chunks also skip block_mix.  Controlled segment timing:
+  steady 512-token chunk graph replay 107 -> 93 ms (-14%).
+  Server bench (now with full-prompt warmup so the 8/512 split
+  excludes graph-build one-offs; split remains variance-prone):
+  improved total 10.68 s (derived prefill ~1.06 s, decode
+  53.2 tok/s) vs llama.cpp 5.49 s (3725/122.7 tok/s).  Decode
+  profile (32 steps): GPU-bound 17.1 ms/token spread across all
+  kernels (wide Q8 GEMM 12.9%, fused QKV 10.3%, many ~1 us cast/
+  elementwise nodes) - no single dominant kernel; further decode
+  gains need cast/epilogue node reduction, not one fix.
+* Q8_0 full-slot KV behind --kv-q8-full (default off) + params-sourced
+  q/k/v stacks: quantize kernel (kernels/kv_q8.py) writes int8+FP32
+  scales for the 8 full-attention visits; decode/prefill attention
+  kernels dequantize in-kernel (KV_Q8 branch); sliding ring stays
+  bf16.  Speculative snapshot/restore branches on storage type.
+  Validation: kernel tests 8/8 (scales exact, err <= scale/2;
+  attention vs eager on dequantized KV); graphed-prefill env suite
+  5/5 (Q8 argmax == mono and == bf16 graphed, decode continuation
+  agrees); speculative+static-decode suites 6/6.  Depth check:
+  greedy 256/256 token agreement bf16-vs-Q8 after an 8192-token
+  prompt.  Fit check: Engine(max_len=200000, kv_q8_full=True)
+  allocates 32.81 GB / reserves 33.27 GB (< 34.2 GB physical),
+  inits in 25 s, short generate OK (bf16 KV at 200k would need
+  ~35.9 GB allocated - overcommit/paging).  Shallow bench with
+  Q8 on: total 11.55 s (results/kv-q8/bench.csv) vs bf16 10.68 s -
+  within run variance; decode-dominated.  Stack sourcing from
+  executor params (qkv_weights transposed views) avoids duplicate
+  port-cache q/k/v copies: allocated 29.63 -> 29.39 GB at 8k,
+  values identical.  Full state/roadmap: docs/HANDOVER.md.
+* Phase 1 (single-stream latency priority): attention bias-extent
+  skip in both kernels (uniform branch on block min-distance;
+  zero bias past extent 1024) + prefill launch tuned by sweep
+  (BLOCK_Q16/S32 kept - larger tiles lose at every depth;
+  warps4/stages3 for head_dim<=128: -25% @8k, -27% @65k attention,
+  neutral shallow; >128 falls back to w8/s2 for SMEM).  Fixed-
+  protocol bench benchmarks/bench_steady.py (results/steady-bench):
+  engine prefill512 steady 99 ms, prefill8192 1679 ms, decode
+  17.8 ms/token; decode_attention one full visit at seq200k =
+  6.2 ms (occupancy-bound, ~132 GB/s effective - split-KV is the
+  top long-context item, see HANDOVER addendum).  Speculative:
+  snapshot redesign (ring+conv+pos only; full KV entries beyond
+  pos are causal-masked until overwritten - no 3.5 GB clones at
+  200k), proposer rewritten to bytes-rfind frequency ranking
+  (2.8 ms -> 0.05 ms/round at 5k history, same ranking semantics),
+  server --speculative-ngram (default off, non-streaming only to
+  preserve streaming TTFT; EOS/stop semantics replicated).
+  Summarization bench (4773->512): sequential 12.6 s vs mad8
+  speculative 8.2 s = 1.54x (bf16 chunk-vs-decoder path divergence
+  expected; acceptance is path-dependent, treat as indicative).
+  Suites: attention+kv8 24/24, speculative 2/2, graphed prefill
+  5/5 (earlier), server smoke non-stream+stream OK.
 * Executor dispatch wired from measurements: grouped gates for
   T<=256 (shared-mix layers), fused QKV epilogue only for T<=16
   (at T=128 its execution time loses to GEMM+baseline postprocess

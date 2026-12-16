@@ -7,7 +7,12 @@ import os
 import pytest
 import torch
 
-from kernels.q8_grouped_gemm import q8_grouped_expert_gemm
+from kernels.q8_grouped_gemm import (
+    _BLOCK_K,
+    _grouped_metadata,
+    _q8_grouped_staticmeta_kernel,
+    q8_grouped_expert_gemm,
+)
 from reference.gguf_loader import GGUFLoader
 
 requires_cuda = pytest.mark.skipif(
@@ -110,6 +115,45 @@ def test_grouped_gemm_rejects_invalid_inputs():
     out_of_range[0, 0] = 16
     with pytest.raises(ValueError):
         q8_grouped_expert_gemm(x, out_of_range, scales, quants)
+
+
+@requires_cuda
+def test_staticmeta_kernel_kmask_handles_indivisible_blocks():
+    # NUM_BLOCKS=36 with BLOCK_KB=8: the last K group is partial.
+    # Direct launch with NEEDS_KMASK=True must match the reference
+    # (previously this configuration read out of bounds).
+    scales_cpu, quants_cpu = _synthetic(
+        num_experts=16, out_dim=128, in_dim=1152, seed=21
+    )
+    scales = scales_cpu.cuda()
+    quants = quants_cpu.cuda()
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    x = torch.randn((32, 1152), generator=generator).cuda().to(torch.bfloat16)
+    expert_ids = torch.randint(
+        0, 16, (32, 8), generator=generator
+    ).cuda()
+    expert_ids_all, offsets, order = _grouped_metadata(
+        expert_ids.reshape(-1), 16, x.device
+    )
+    out = torch.empty((32, 8, 128), device="cuda", dtype=torch.float32)
+    block_out, block_tokens = 64, 32
+    num_token_blocks_max = (32 * 8 + block_tokens - 1) // block_tokens
+    grid_z = max(1, min(4, num_token_blocks_max))
+    grid = (16, (128 + block_out - 1) // block_out, grid_z)
+    _q8_grouped_staticmeta_kernel[grid](
+        x, scales, quants, expert_ids_all, offsets, order, out,
+        x.stride(0), scales.stride(0), quants.stride(0), quants.stride(1),
+        out.stride(0), out.stride(1),
+        IN_DIM=1152, OUT_DIM=128, NUM_BLOCKS=36, NUM_SLOTS=8,
+        NUM_TOKEN_BLOCKS_MAX=num_token_blocks_max, GRID_Z=grid_z,
+        BLOCK_OUT=block_out, BLOCK_TOKENS=block_tokens,
+        BLOCK_K=_BLOCK_K, BLOCK_KB=8, NEEDS_KMASK=True,
+        weights_ptr=x, stride_w_row=0,
+        WEIGHTED_SUM=False, ROUND_BF16=False, SWIZZLE_GRID=False,
+        num_warps=4, num_stages=2,
+    )
+    expected = _reference(x, expert_ids, scales, quants)
+    torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.skipif(

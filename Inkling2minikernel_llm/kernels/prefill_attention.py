@@ -32,6 +32,12 @@ _ALLOWED_DTYPES = (
 _BLOCK_Q = 16
 _BLOCK_S = 32
 _BLOCK_RCHUNK = 16
+# Fallback launch config for head_dim > 128 (stages=3 exceeds shared
+# memory there).  For head_dim <= 128 (the model: 128) the wrapper
+# uses warps=4/stages=3, swept at T=512, seq 512/8192/65536 (bf16):
+# ~25% faster at depth, neutral shallow.  Larger BLOCK_Q/BLOCK_S
+# lose at every depth (register pressure; L2 already absorbs
+# cross-query-block KV reuse) - do not re-tune by intuition.
 _NUM_WARPS = 8
 _NUM_STAGES = 2
 
@@ -41,6 +47,8 @@ def _prefill_attention_kernel(
     q_ptr,
     k_ptr,
     v_ptr,
+    ks_ptr,
+    vs_ptr,
     rel_ptr,
     table_ptr,
     sink_ptr,
@@ -53,6 +61,10 @@ def _prefill_attention_kernel(
     stride_k_seq,
     stride_v_kv,
     stride_v_seq,
+    stride_ks_kv,
+    stride_ks_seq,
+    stride_vs_kv,
+    stride_vs_seq,
     stride_rel_token,
     stride_rel_head,
     stride_table_row,
@@ -69,6 +81,9 @@ def _prefill_attention_kernel(
     IS_SLIDING: tl.constexpr,
     WINDOW: tl.constexpr,
     ROUND_BF16: tl.constexpr,
+    KV_Q8: tl.constexpr,
+    NB: tl.constexpr,
+    NB_STORE: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -110,7 +125,15 @@ def _prefill_attention_kernel(
     # positions while seq offsets are array indices, so a position
     # threshold cannot be mapped to a loop start without a host-side
     # search (kept simple/correct; masking handles the window).
-    for seq_start in range(SEQ_START, SEQ_LEN, BLOCK_S):
+    # Causal end IS safe in-kernel: blocks past the block's max query
+    # position are fully masked for linear buffers, and capping at
+    # SEQ_LEN makes it a no-op for ring buffers.  This keeps large
+    # max_len caps (e.g. 100k) from slowing short-context prefills.
+    max_qpos = tl.max(tl.where(token_mask, q_pos, -1), axis=0)
+    seq_end = tl.minimum(
+        SEQ_LEN, ((max_qpos + BLOCK_S) // BLOCK_S) * BLOCK_S
+    )
+    for seq_start in range(SEQ_START, seq_end, BLOCK_S):
         seq_offsets = seq_start + tl.arange(0, BLOCK_S)
         seq_mask = seq_offsets < SEQ_LEN
         key_pos = tl.load(
@@ -125,14 +148,37 @@ def _prefill_attention_kernel(
         if IS_SLIDING:
             valid = valid & (distances < WINDOW)
 
-        k_tile = tl.load(
-            k_ptr
-            + kv_head * stride_k_kv
-            + seq_offsets[:, None] * stride_k_seq
-            + dim_offsets[None, :],
-            mask=seq_mask[:, None] & dim_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)  # [BLOCK_S, BLOCK_D]
+        if KV_Q8:
+            blk_offsets = tl.arange(0, NB)
+            kq = tl.load(
+                k_ptr
+                + kv_head * stride_k_kv
+                + seq_offsets[:, None] * stride_k_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            ks = tl.load(
+                ks_ptr
+                + kv_head * stride_ks_kv
+                + seq_offsets[:, None] * stride_ks_seq
+                + blk_offsets[None, :],
+                mask=seq_mask[:, None] & (blk_offsets < NB_STORE)[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            k_tile = tl.reshape(
+                tl.reshape(kq, (BLOCK_S, NB, 32)) * ks[:, :, None],
+                (BLOCK_S, BLOCK_D),
+            )
+        else:
+            k_tile = tl.load(
+                k_ptr
+                + kv_head * stride_k_kv
+                + seq_offsets[:, None] * stride_k_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)  # [BLOCK_S, BLOCK_D]
 
         if ROUND_BF16:
             scores = tl.dot(
@@ -148,32 +194,37 @@ def _prefill_attention_kernel(
             scores = scores * score_scale
 
         # Relative bias: sum over rel_len chunks of table[dist] * rel.
+        # Zero past the table extent: skip the whole contraction for
+        # blocks whose minimum distance reaches it (at long context
+        # >99% of blocks; masked query lanes load q_pos=0, which can
+        # only disable the skip for the final partial query block).
         bias_idx = tl.clamp(distances, 0, EXTENT - 1)
         bias_valid = (
             (distances >= 0) & (distances < EXTENT) & seq_mask[None, :]
         )
         bias = tl.zeros([BLOCK_Q, BLOCK_S], dtype=tl.float32)
-        for rel_start in range(0, REL_LEN, BLOCK_RCHUNK):
-            rel_offsets = rel_start + tl.arange(0, BLOCK_RCHUNK)
-            rel_mask = rel_offsets < REL_LEN
-            rel_chunk = tl.load(
-                rel_ptr
-                + token_offsets[:, None] * stride_rel_token
-                + head * stride_rel_head
-                + rel_offsets[None, :],
-                mask=token_mask[:, None] & rel_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)  # [BLOCK_Q, BLOCK_RCHUNK]
-            table_tile = tl.load(
-                table_ptr
-                + bias_idx[:, :, None] * stride_table_row
-                + rel_offsets[None, None, :],
-                mask=bias_valid[:, :, None] & rel_mask[None, None, :],
-                other=0.0,
-            ).to(tl.float32)  # [BLOCK_Q, BLOCK_S, BLOCK_RCHUNK]
-            bias += tl.sum(
-                table_tile * rel_chunk[:, None, :], axis=2
-            )
+        if tl.min(q_pos) - tl.max(key_pos, axis=0) < EXTENT:
+            for rel_start in range(0, REL_LEN, BLOCK_RCHUNK):
+                rel_offsets = rel_start + tl.arange(0, BLOCK_RCHUNK)
+                rel_mask = rel_offsets < REL_LEN
+                rel_chunk = tl.load(
+                    rel_ptr
+                    + token_offsets[:, None] * stride_rel_token
+                    + head * stride_rel_head
+                    + rel_offsets[None, :],
+                    mask=token_mask[:, None] & rel_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)  # [BLOCK_Q, BLOCK_RCHUNK]
+                table_tile = tl.load(
+                    table_ptr
+                    + bias_idx[:, :, None] * stride_table_row
+                    + rel_offsets[None, None, :],
+                    mask=bias_valid[:, :, None] & rel_mask[None, None, :],
+                    other=0.0,
+                ).to(tl.float32)  # [BLOCK_Q, BLOCK_S, BLOCK_RCHUNK]
+                bias += tl.sum(
+                    table_tile * rel_chunk[:, None, :], axis=2
+                )
         if ROUND_BF16:
             bias = bias.to(tl.bfloat16).to(tl.float32)
         scores = scores + bias
@@ -186,14 +237,37 @@ def _prefill_attention_kernel(
         alpha = tl.exp(running_max - new_max)
         exp_scores = tl.where(valid, tl.exp(scores - new_max[:, None]), 0.0)
 
-        v_tile = tl.load(
-            v_ptr
-            + kv_head * stride_v_kv
-            + seq_offsets[:, None] * stride_v_seq
-            + dim_offsets[None, :],
-            mask=seq_mask[:, None] & dim_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)  # [BLOCK_S, BLOCK_D]
+        if KV_Q8:
+            blk_offsets = tl.arange(0, NB)
+            vq = tl.load(
+                v_ptr
+                + kv_head * stride_v_kv
+                + seq_offsets[:, None] * stride_v_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            vs = tl.load(
+                vs_ptr
+                + kv_head * stride_vs_kv
+                + seq_offsets[:, None] * stride_vs_seq
+                + blk_offsets[None, :],
+                mask=seq_mask[:, None] & (blk_offsets < NB_STORE)[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            v_tile = tl.reshape(
+                tl.reshape(vq, (BLOCK_S, NB, 32)) * vs[:, :, None],
+                (BLOCK_S, BLOCK_D),
+            )
+        else:
+            v_tile = tl.load(
+                v_ptr
+                + kv_head * stride_v_kv
+                + seq_offsets[:, None] * stride_v_seq
+                + dim_offsets[None, :],
+                mask=seq_mask[:, None] & dim_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)  # [BLOCK_S, BLOCK_D]
 
         if ROUND_BF16:
             exp_scores = exp_scores.to(tl.bfloat16).to(tl.float32)
@@ -234,6 +308,8 @@ def prefill_attention(
     window: int = 1024,
     rounding: str = "fp32",
     skip_window_blocks: bool = False,
+    key_scales: torch.Tensor | None = None,
+    value_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Flash-style batched attention for prefill chunks (one slot).
 
@@ -244,13 +320,26 @@ def prefill_attention(
         raise ValueError(
             f"rounding must be 'fp32' or 'bf16', received {rounding!r}"
         )
+    kv_q8 = key_scales is not None or value_scales is not None
+    if kv_q8 and (key_scales is None or value_scales is None):
+        raise ValueError("key_scales and value_scales must be given together")
+    if kv_q8 and q.shape[2] < 32:
+        raise ValueError("Q8 KV requires head_dim >= 32")
     _validate_inputs(
         q, keys, values, rel, rel_table, sink,
-        query_positions, key_positions, window,
+        query_positions, key_positions, window, kv_q8=kv_q8,
     )
+    if kv_q8:
+        _validate_scales(key_scales, "key_scales", keys)
+        _validate_scales(value_scales, "value_scales", values)
 
     num_tokens, num_heads, head_dim = q.shape
     seq_len = keys.shape[1]
+    block_d = triton.next_power_of_2(head_dim)
+    if head_dim <= 128:
+        num_warps, num_stages = 4, 3
+    else:
+        num_warps, num_stages = _NUM_WARPS, _NUM_STAGES
 
     seq_start = 0
     if skip_window_blocks and sliding:
@@ -274,6 +363,8 @@ def prefill_attention(
         q,
         keys,
         values,
+        key_scales if kv_q8 else keys,
+        value_scales if kv_q8 else values,
         rel,
         rel_table,
         sink,
@@ -286,6 +377,10 @@ def prefill_attention(
         keys.stride(1),
         values.stride(0),
         values.stride(1),
+        key_scales.stride(0) if kv_q8 else 0,
+        key_scales.stride(1) if kv_q8 else 0,
+        value_scales.stride(0) if kv_q8 else 0,
+        value_scales.stride(1) if kv_q8 else 0,
         rel.stride(0),
         rel.stride(1),
         rel_table.stride(0),
@@ -301,18 +396,36 @@ def prefill_attention(
         IS_SLIDING=sliding,
         WINDOW=int(window),
         ROUND_BF16=rounding == "bf16",
+        KV_Q8=kv_q8,
+        NB=block_d // 32,
+        NB_STORE=(head_dim + 31) // 32,
         BLOCK_Q=_BLOCK_Q,
         BLOCK_S=_BLOCK_S,
-        BLOCK_D=triton.next_power_of_2(head_dim),
+        BLOCK_D=block_d,
         BLOCK_RCHUNK=_BLOCK_RCHUNK,
-        num_warps=_NUM_WARPS,
-        num_stages=_NUM_STAGES,
+        num_warps=num_warps,
+        num_stages=num_stages,
         NUM_TOKENS=num_tokens,
     )
     return output
 
 
-def _validate_inputs(q, keys, values, rel, rel_table, sink, qpos, kpos, window):
+def _validate_scales(scales, name, quants):
+    if not isinstance(scales, torch.Tensor) or not scales.is_cuda:
+        raise ValueError(f"{name} must be a CUDA tensor")
+    if scales.dtype not in (torch.float32, torch.float16):
+        raise TypeError(f"{name} must be FP32/FP16, received {scales.dtype}")
+    if scales.ndim != 3 or scales.shape[0] != quants.shape[0] \
+            or scales.shape[1] != quants.shape[1] \
+            or scales.shape[2] != (quants.shape[2] + 31) // 32:
+        raise ValueError(
+            f"{name} must have shape [kv_heads, S, ceil(dim/32)] matching quants"
+        )
+
+
+def _validate_inputs(
+    q, keys, values, rel, rel_table, sink, qpos, kpos, window, kv_q8=False
+):
     tensors = {
         "q": q,
         "keys": keys,
@@ -356,7 +469,14 @@ def _validate_inputs(q, keys, values, rel, rel_table, sink, qpos, kpos, window):
         raise ValueError("key_positions must have shape [S]")
     if window <= 0:
         raise ValueError("window must be positive")
-    for name in ("keys", "values", "rel", "rel_table", "sink"):
+    if kv_q8:
+        for name in ("keys", "values"):
+            if tensors[name].dtype != torch.int8:
+                raise TypeError(f"{name} must be int8 quants in Q8 KV mode")
+        dtype_names = ("rel", "rel_table", "sink")
+    else:
+        dtype_names = ("keys", "values", "rel", "rel_table", "sink")
+    for name in dtype_names:
         tensor = tensors[name]
         if tensor.dtype != q.dtype:
             raise TypeError(f"{name} must use the same dtype as q")

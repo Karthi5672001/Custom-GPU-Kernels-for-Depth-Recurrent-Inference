@@ -41,6 +41,7 @@ from reference.static_batched_adapter import (
     GraphedBatchedPrefill,
     StaticBatchedAdapter,
 )
+from reference.speculative_decode import NGramSpeculativeDecoder
 from reference.static_decode_adapter import GraphedAssembledDecoder
 from reference.tokenizer import GGUFTokenizer
 
@@ -57,7 +58,14 @@ MODEL_ID = "inkling-2-mini"
 class Engine:
     """Single-sequence graphed prefill+decode engine."""
 
-    def __init__(self, gguf_path: str, max_len: int = 2048):
+    def __init__(
+        self,
+        gguf_path: str,
+        max_len: int = 2048,
+        kv_q8_full: bool = False,
+        speculative_ngram: int = 0,
+        prefix_cache: bool = False,
+    ):
         loader = GGUFLoader(gguf_path)
         self.tokenizer = GGUFTokenizer.from_loader(loader)
         self.port = InklingModelReference(
@@ -68,7 +76,11 @@ class Engine:
             loader, dtype=torch.bfloat16, device="cuda"
         )
         self.adapter = StaticBatchedAdapter(
-            port=self.port, max_len=max_len, max_chunk=512
+            port=self.port,
+            max_len=max_len,
+            max_chunk=512,
+            layer_params=params,
+            kv_q8_full=kv_q8_full,
         )
         executor = LoopExecutor(
             params,
@@ -87,11 +99,68 @@ class Engine:
         self.decoder = GraphedAssembledDecoder(
             executor, self.adapter, self.port, v0, buckets=(max_len,)
         )
+        # N-gram speculative decoding (non-streaming requests only;
+        # see generate).  max_draft=0 (default) disables it.
+        self._speculative = None
+        if not 0 <= speculative_ngram <= 32:
+            raise ValueError("speculative_ngram must be in [0, 32]")
+        if speculative_ngram > 0:
+            self._speculative = NGramSpeculativeDecoder(
+                self.graphed_prefill,
+                self.adapter,
+                max_draft=speculative_ngram,
+            )
         self.max_len = max_len
+        # In-place single-entry prefix cache: tokens resident in the
+        # adapter buffers after the last sequential request, plus the
+        # logits predicting the token after them.  A new prompt that
+        # extends this exact sequence resumes from it (KV/conv state
+        # at the boundary is only valid at the full resident length);
+        # anything else takes the cold path.  Off unless requested.
+        self._prefix_cache = prefix_cache
+        self._cache_tokens: list[int] | None = None
+        self._cache_last_logits = None
+        self.last_prefix_matched = 0
         self.lock = threading.Lock()
 
+    def _generate_speculative(self, prompt_ids, max_tokens, config,
+                              seed, stop_strings):
+        """Yield sequential-style deltas from a speculative token list.
+
+        EOS/stop-string semantics mirror the sequential path; the
+        token list is truncated at the first EOS.
+        """
+        toks = self._speculative.generate(
+            prompt_ids, max_tokens, config, seed=seed
+        )
+        decoder_utf8 = codecs.getincrementaldecoder("utf-8")(
+            errors="replace"
+        )
+        finish = "length"
+        text_so_far = ""
+        emitted = 0
+        for tok in toks:
+            if tok == self.tokenizer.eos_token_id:
+                finish = "stop"
+                break
+            text_so_far += decoder_utf8.decode(
+                self.tokenizer.token_bytes(tok)
+            )
+            stop_at = None
+            for s in stop_strings:
+                if s and s in text_so_far:
+                    idx = text_so_far.index(s)
+                    stop_at = idx if stop_at is None else min(stop_at, idx)
+            if stop_at is not None:
+                yield tok, text_so_far[emitted:stop_at]
+                finish = "stop"
+                break
+            yield tok, text_so_far[emitted:]
+            emitted = len(text_so_far)
+        yield None, finish
+
     def generate(self, prompt_ids, max_tokens, config: SamplerConfig,
-                 seed: int = 0, stop_strings=()):
+                 seed: int = 0, stop_strings=(), streaming: bool = False):
         """Yield (token_id, text_delta) per generated token.
 
         Caller must hold self.lock.  Ends with finish_reason via
@@ -102,11 +171,49 @@ class Engine:
             raise ValueError(
                 f"prompt+max_tokens exceeds max_len {self.max_len} (reduce max_tokens or restart server with larger --max-len)"
             )
-        logits = self.graphed_prefill.prefill(prompt_ids)
+        # Take (and clear) the prefix cache up front: any failure or
+        # non-sequential path below leaves it empty, so a later
+        # request can never resume from a half-advanced state.
+        cached_tokens = self._cache_tokens if self._prefix_cache else None
+        cached_logits = self._cache_last_logits
+        self._cache_tokens = None
+        self._cache_last_logits = None
+        self.last_prefix_matched = 0
+        if self._speculative is not None and not streaming:
+            # Speculative generation completes before tokens are
+            # yielded, so it would destroy streaming TTFT; restrict
+            # it to non-streaming requests.
+            yield from self._generate_speculative(
+                prompt_ids, max_tokens, config, seed, stop_strings
+            )
+            return
+        # Resume only when the prompt extends the entire resident
+        # sequence (conv history is only valid at that boundary).
+        matched = 0
+        if cached_tokens and len(prompt_ids) >= len(cached_tokens) \
+                and list(prompt_ids[:len(cached_tokens)]) == list(cached_tokens):
+            matched = len(cached_tokens)
+        self.last_prefix_matched = matched
+        resident = list(prompt_ids[:matched])
+        last = None
+        if matched == len(prompt_ids) and matched > 0:
+            last = cached_logits
+        elif matched > 0:
+            last, reached = self.graphed_prefill.prefill_suffix_graphed(
+                prompt_ids, matched
+            )
+            if reached < len(prompt_ids):
+                self.decoder.sync_to_adapter()
+                for tok in prompt_ids[reached:]:
+                    last = self.decoder.decode_token(int(tok))
+            resident = list(prompt_ids)
+        else:
+            logits = self.graphed_prefill.prefill(prompt_ids, last_only=True)
+            last = logits[-1]
+            resident = list(prompt_ids)
         self.decoder.sync_to_adapter()
         generator = torch.Generator(device="cuda").manual_seed(seed)
         history = list(prompt_ids)
-        last = logits[-1]
         decoder_utf8 = codecs.getincrementaldecoder("utf-8")(
             errors="replace"
         )
@@ -136,6 +243,13 @@ class Engine:
             yield tok, text_so_far[emitted:]
             emitted = len(text_so_far)
             last = self.decoder.decode_token(tok)
+            resident.append(tok)
+        # `last` now predicts the token after the last fed token on
+        # every exit path (max_tokens, EOS sampled but not fed,
+        # stop-string break before feeding): stash for prefix reuse.
+        if self._prefix_cache:
+            self._cache_tokens = resident
+            self._cache_last_logits = last.detach().clone()
         yield None, finish
 
 
@@ -254,6 +368,9 @@ class Handler(BaseHTTPRequestHandler):
         req_id = "chatcmpl-" + uuid.uuid4().hex[:12]
         created = int(time.time())
         stream = bool(body.get("stream", False))
+        include_usage = bool(
+            (body.get("stream_options") or {}).get("include_usage", False)
+        )
         with engine.lock:
             responded = False
             try:
@@ -264,12 +381,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     responded = True
                     finish = "length"
+                    completion_tokens = 0
                     for tok, payload in engine.generate(
-                        prompt_ids, max_tokens, config, seed, stop_strings
+                        prompt_ids, max_tokens, config, seed, stop_strings,
+                        streaming=True,
                     ):
                         if tok is None:
                             finish = payload
                             break
+                        completion_tokens += 1
                         if is_chat:
                             chunk = {
                                 "id": req_id,
@@ -315,8 +435,36 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(
                         f"data: {json.dumps(final)}\n\n".encode()
                     )
+                    if include_usage:
+                        usage_chunk = {
+                            "id": req_id,
+                            "object": (
+                                "chat.completion.chunk"
+                                if is_chat
+                                else "text_completion"
+                            ),
+                            "created": created, "model": MODEL_ID,
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": len(prompt_ids),
+                                "completion_tokens": completion_tokens,
+                                "total_tokens": (
+                                    len(prompt_ids) + completion_tokens
+                                ),
+                            },
+                        }
+                        self.wfile.write(
+                            f"data: {json.dumps(usage_chunk)}\n\n".encode()
+                        )
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
+                    print(
+                        f"{req_id} prompt_tokens={len(prompt_ids)} "
+                        f"completion_tokens={completion_tokens} "
+                        f"cached_prefix={engine.last_prefix_matched} "
+                        f"finish={finish}",
+                        flush=True,
+                    )
                     return
 
                 texts = []
@@ -359,6 +507,13 @@ class Handler(BaseHTTPRequestHandler):
                         }],
                         "usage": usage,
                     }
+                print(
+                    f"{req_id} prompt_tokens={len(prompt_ids)} "
+                    f"completion_tokens={completion_tokens} "
+                    f"cached_prefix={engine.last_prefix_matched} "
+                    f"finish={finish}",
+                    flush=True,
+                )
                 responded = True
                 self._send_json(response)
             except Exception as ex:
@@ -395,11 +550,36 @@ def main():
     parser.add_argument("--port", type=int, default=1234)
     parser.add_argument("--gguf", default=os.environ.get("INKLING_GGUF_PATH"))
     parser.add_argument("--max-len", type=int, default=2048)
+    parser.add_argument(
+        "--kv-q8-full",
+        action="store_true",
+        help="store full-attention KV in Q8_0 (fits ~200k context; "
+        "small quantization error vs bf16 KV)",
+    )
+    parser.add_argument(
+        "--speculative-ngram",
+        type=int,
+        default=0,
+        help="max draft tokens for n-gram speculative decoding on "
+        "non-streaming requests (0 = off, recommended 8)",
+    )
+    parser.add_argument(
+        "--prefix-cache",
+        action="store_true",
+        help="reuse resident KV/conv state when a prompt extends the "
+        "previous request's full token sequence (single-entry cache)",
+    )
     args = parser.parse_args()
     if not args.gguf:
         parser.error("set INKLING_GGUF_PATH or pass --gguf")
     print("loading engine (preload_all_experts, ~30s)...", flush=True)
-    engine = Engine(args.gguf, max_len=args.max_len)
+    engine = Engine(
+        args.gguf,
+        max_len=args.max_len,
+        kv_q8_full=args.kv_q8_full,
+        speculative_ngram=args.speculative_ngram,
+        prefix_cache=args.prefix_cache,
+    )
     print("engine ready", flush=True)
     server = serve(engine, args.host, args.port)
     try:

@@ -12,13 +12,16 @@ accepted prefix is re-forwarded to rebuild conv state.
 
 from __future__ import annotations
 
+from array import array
+
 import torch
 
 from reference.sampling import token_probs
 from reference.static_batched_adapter import GraphedBatchedPrefill
 
 
-def _ngram_next(history: list[int], n: int = 3) -> int | None:
+def _ngram_next_slow(history: list[int], n: int = 3) -> int | None:
+    """Frequency-ranked next token (fallback if array('I') is not 4B)."""
     if len(history) < n:
         return None
     key = tuple(history[-n:])
@@ -27,8 +30,6 @@ def _ngram_next(history: list[int], n: int = 3) -> int | None:
     for i in range(len(history) - n):
         if tuple(history[i : i + n]) == key:
             tok = history[i + n]
-            # Rank by (frequency, recency): recompute cheaply by
-            # scanning occurrences from the end.
             freq = 0
             last = -1
             for j in range(len(history) - n):
@@ -42,15 +43,81 @@ def _ngram_next(history: list[int], n: int = 3) -> int | None:
     return best_token
 
 
+def _freq_successor(data: bytes, key: bytes, nn: int) -> int | None:
+    """Frequency-ranked successor of ``key`` occurrences in ``data``.
+
+    ``data``/``key`` are 4-byte little-endian token-id encodings;
+    only 4-aligned occurrence starts count, and an occurrence must
+    leave a following token.  Ranking (count, last occurrence)
+    matches the original O(n^2) implementation exactly; occurrence
+    discovery via bytes.rfind (C memmem) keeps it fast.
+    """
+    counts: dict[int, int] = {}
+    last: dict[int, int] = {}
+    end = len(data) - 4
+    pos = data.rfind(key, 0, end)
+    klen = len(key)
+    while pos != -1:
+        if pos % 4 == 0:
+            idx = pos // 4
+            tok = int.from_bytes(
+                data[(idx + nn) * 4 : (idx + nn) * 4 + 4], "little"
+            )
+            counts[tok] = counts.get(tok, 0) + 1
+            # Traversal is descending: first sighting is the most
+            # recent occurrence - keep it (matches slow path ranking).
+            if tok not in last:
+                last[tok] = idx
+        end = pos + klen - 4
+        if end <= 0:
+            break
+        pos = data.rfind(key, 0, end)
+    if not counts:
+        return None
+    return max(counts, key=lambda t: (counts[t], last[t]))
+
+
+def _ngram_next(history: list[int], n: int = 3) -> int | None:
+    if array("I").itemsize != 4:
+        return _ngram_next_slow(history, n)
+    if len(history) <= n:
+        return None
+    data = array("I", history).tobytes()
+    return _freq_successor(data, array("I", history[-n:]).tobytes(), n)
+
+
 def _propose(history: list[int], max_draft: int, n: int = 3) -> list[int]:
     # Longest-context match first (6-gram down to 2-gram), chained.
+    # Draft choice never affects correctness (verification decides).
+    # Occurrences are searched in the original history bytes; the
+    # chained suffix (including drafted tokens) is the lookup key.
+    if max_draft <= 0 or len(history) < 2:
+        return []
+    if array("I").itemsize != 4:
+        draft = []
+        seq = list(history)
+        for _ in range(max_draft):
+            tok = None
+            for nn in range(6, 1, -1):
+                if len(seq) >= nn:
+                    tok = _ngram_next_slow(seq, nn)
+                    if tok is not None:
+                        break
+            if tok is None:
+                break
+            draft.append(tok)
+            seq.append(tok)
+        return draft
+    data = array("I", history).tobytes()
     draft = []
     seq = list(history)
     for _ in range(max_draft):
         tok = None
         for nn in range(6, 1, -1):
             if len(seq) >= nn:
-                tok = _ngram_next(seq, nn)
+                tok = _freq_successor(
+                    data, array("I", seq[-nn:]).tobytes(), nn
+                )
                 if tok is not None:
                     break
         if tok is None:
@@ -87,27 +154,34 @@ class NGramSpeculativeDecoder:
         }
 
     def _snapshot(self):
+        # Full-slot KV is intentionally not snapshotted: entries at
+        # positions >= pos written by a rejected draft are masked by
+        # causal distances (key_pos > q_pos) until overwritten by the
+        # re-forwarded accepted prefix, for both bf16 and Q8 storage.
+        # Ring slots are snapshotted because draft writes wrap and
+        # destroy still-valid entries; conv state is recurrent.
         adapter = self._adapter
-        pos = adapter.position
         return (
-            adapter._keys_buf[:, :, :pos, :].clone(),
-            adapter._values_buf[:, :, :pos, :].clone(),
+            adapter._keys_slide.clone(),
+            adapter._values_slide.clone(),
+            adapter._key_pos_slide.clone(),
             adapter._conv_buf.clone(),
-            pos,
+            adapter.position,
         )
 
     def _restore(self, snap) -> None:
-        keys, values, conv, pos = snap
+        keys_s, values_s, key_pos_s, conv, pos = snap
         adapter = self._adapter
-        adapter._keys_buf[:, :, :pos, :].copy_(keys)
-        adapter._values_buf[:, :, :pos, :].copy_(values)
+        adapter._keys_slide.copy_(keys_s)
+        adapter._values_slide.copy_(values_s)
+        adapter._key_pos_slide.copy_(key_pos_s)
         adapter._conv_buf.copy_(conv)
         adapter.set_position(pos)
 
     def _generate_sampled(self, prompt_tokens, num_new, config, seed) -> list[int]:
         graphed = self._graphed
         adapter = self._adapter
-        logits = graphed.prefill(prompt_tokens)
+        logits = graphed.prefill(prompt_tokens, last_only=True)
         history = [int(t) for t in prompt_tokens]
         device = logits.device
         gen = torch.Generator(device=device).manual_seed(seed)
@@ -122,7 +196,7 @@ class NGramSpeculativeDecoder:
             )
             chunk = [pending] + draft
             start = adapter.position
-            snap = self._snapshot()
+            snap = self._snapshot() if draft else None
             vlogits = graphed._forward_chunk(chunk, start)
             self.stats["rounds"] += 1
             self.stats["draft_proposed"] += len(draft)
@@ -185,7 +259,7 @@ class NGramSpeculativeDecoder:
         if config is not None and not config.is_greedy:
             return self._generate_sampled(prompt_tokens, num_new, config, seed)
         adapter = self._adapter
-        logits = self._graphed.prefill(prompt_tokens)
+        logits = self._graphed.prefill(prompt_tokens, last_only=True)
         history = [int(t) for t in prompt_tokens]
         last_logits = logits[-1]
         pending = int(last_logits.argmax())
@@ -198,7 +272,7 @@ class NGramSpeculativeDecoder:
             )
             chunk = [pending] + draft
             start = adapter.position
-            snap = self._snapshot()
+            snap = self._snapshot() if draft else None
             vlogits = self._graphed._forward_chunk(chunk, start)
             self.stats["rounds"] += 1
             self.stats["draft_proposed"] += len(draft)

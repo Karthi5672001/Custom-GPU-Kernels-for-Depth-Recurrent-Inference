@@ -20,11 +20,11 @@ has run ``prefill``/``decode_token`` into the static buffers.
 
 from __future__ import annotations
 
-import math
-
 import torch
 
 from kernels.decode_attention import decode_attention
+from kernels.kv_q8 import quantize_kv
+from kernels.short_conv import short_conv_fused
 from reference.model_reference import (
     InklingModelReference,
     _block_mix,
@@ -39,12 +39,26 @@ _CONV_KINDS = {"k": 0, "v": 1, "attn": 2, "ffn": 3}
 class StaticDecodeAdapter:
     """Executor attention/MoE callables with static-shape state."""
 
-    def __init__(self, port: InklingModelReference, max_len: int = 2048):
+    def __init__(
+        self,
+        port: InklingModelReference,
+        max_len: int = 2048,
+        layer_params=None,
+        kv_q8_full: bool = False,
+    ):
         if port._device.type != "cuda":
             raise ValueError("StaticDecodeAdapter requires a CUDA port")
         if max_len <= 0:
             raise ValueError("max_len must be positive")
+        if kv_q8_full and port._rounding_mode != "bf16":
+            raise ValueError("kv_q8_full requires bf16 rounding mode")
         self._port = port
+        self._kv_q8_full = bool(kv_q8_full)
+        # Optional executor params (dict[layer, LayerParams]); when
+        # given, attn_q/k/v stacks source from params' transposed
+        # qkv_weights instead of loading duplicate copies into the
+        # port weight cache (values/dtypes identical in bf16 mode).
+        self._layer_params = layer_params
         self._layout = port.layout
         layout = self._layout
         self._max_len = max_len
@@ -54,13 +68,80 @@ class StaticDecodeAdapter:
             + (layout.layers - layout.loop_end)
         )
         device = port._device
-        self._keys_buf = torch.zeros(
-            (self._num_slots, layout.kv_heads, max_len, layout.head_dim),
-            device=device,
-            dtype=torch.float32,
+        # KV storage: full-attention slots keep max_len entries; sliding
+        # slots keep only the last `window` positions in a ring buffer
+        # (40 of 48 visits) -- this is what makes 32k contexts fit:
+        # ~1.2 GB total in bf16 vs 12.3 GB for naive fp32 full buffers.
+        # BF16 mode stores KV in bf16 (values are bf16-exact there);
+        # FP32 mode keeps fp32 storage.
+        self._kv_dtype = (
+            torch.bfloat16
+            if port._rounding_mode == "bf16"
+            else torch.float32
         )
-        self._values_buf = torch.zeros_like(self._keys_buf)
+        self._slide_len = int(layout.window)
+        from loop.visit_index import visit_coordinate
+
+        self._slot_is_sliding: list[bool] = []
+        self._slot_subidx: list[int] = []
+        n_full = n_slide = 0
+        for slot in range(self._num_slots):
+            layer_of_slot, _pass = visit_coordinate(slot)
+            sliding = bool(layout.sliding[layer_of_slot])
+            self._slot_is_sliding.append(sliding)
+            if sliding:
+                self._slot_subidx.append(n_slide)
+                n_slide += 1
+            else:
+                self._slot_subidx.append(n_full)
+                n_full += 1
+        if self._kv_q8_full:
+            # Full slots: Q8_0 quants + FP32 block scales (~18 KB per
+            # token of context across all full visits vs 32 KB bf16),
+            # which is what makes max_len=200k fit next to preload-all
+            # experts.  Sliding slots stay bf16 (ring is constant-size).
+            nb_store = (layout.head_dim + 31) // 32
+            self._keys_full = None
+            self._values_full = None
+            self._keys_q8_full = torch.zeros(
+                (max(n_full, 1), layout.kv_heads, max_len, layout.head_dim),
+                device=device,
+                dtype=torch.int8,
+            )
+            self._values_q8_full = torch.zeros_like(self._keys_q8_full)
+            self._keys_q8_scale_full = torch.zeros(
+                (max(n_full, 1), layout.kv_heads, max_len, nb_store),
+                device=device,
+                dtype=torch.float32,
+            )
+            self._values_q8_scale_full = torch.zeros_like(
+                self._keys_q8_scale_full
+            )
+        else:
+            self._keys_q8_full = None
+            self._values_q8_full = None
+            self._keys_q8_scale_full = None
+            self._values_q8_scale_full = None
+            self._keys_full = torch.zeros(
+                (max(n_full, 1), layout.kv_heads, max_len, layout.head_dim),
+                device=device,
+                dtype=self._kv_dtype,
+            )
+            self._values_full = torch.zeros_like(self._keys_full)
+        self._keys_slide = torch.zeros(
+            (max(n_slide, 1), layout.kv_heads, self._slide_len, layout.head_dim),
+            device=device,
+            dtype=self._kv_dtype,
+        )
+        self._values_slide = torch.zeros_like(self._keys_slide)
+        self._key_pos_slide = torch.full(
+            (max(n_slide, 1), self._slide_len),
+            -1_000_000_000,
+            device=device,
+            dtype=torch.int64,
+        )
         self._key_pos_buf = torch.arange(max_len, device=device)
+        self._rel_table_cache: dict = {}
         self._pos_buf = torch.zeros(1, device=device, dtype=torch.int64)
         self._conv_buf = torch.zeros(
             (
@@ -90,11 +171,95 @@ class StaticDecodeAdapter:
         self._pos_buf.fill_(int(position))
 
     def reset_sequence(self) -> None:
-        self._keys_buf.zero_()
-        self._values_buf.zero_()
+        if self._kv_q8_full:
+            self._keys_q8_full.zero_()
+            self._values_q8_full.zero_()
+            self._keys_q8_scale_full.zero_()
+            self._values_q8_scale_full.zero_()
+        else:
+            self._keys_full.zero_()
+            self._values_full.zero_()
+        self._keys_slide.zero_()
+        self._values_slide.zero_()
+        self._key_pos_slide.fill_(-1_000_000_000)
         self._conv_buf.zero_()
         self.last_ffn_out = None
         self.set_position(0)
+
+    def _kv_write(self, slot, keys, values, positions) -> None:
+        """Write KV at absolute ``positions`` ([T] int64 tensor).
+
+        ``keys``/``values``: [kv_heads, T, dim] in compute dtype.
+        Sliding slots ring-wrap at ``pos % slide_len`` and record the
+        absolute position per entry; full slots write linearly.
+        """
+        sub = self._slot_subidx[slot]
+        if self._slot_is_sliding[slot]:
+            idx = positions % self._slide_len
+            self._keys_slide[sub].index_copy_(
+                1, idx, keys.to(self._kv_dtype)
+            )
+            self._values_slide[sub].index_copy_(
+                1, idx, values.to(self._kv_dtype)
+            )
+            self._key_pos_slide[sub].index_copy_(0, idx, positions)
+        elif self._kv_q8_full:
+            quantize_kv(
+                keys, positions,
+                self._keys_q8_full[sub], self._keys_q8_scale_full[sub],
+            )
+            quantize_kv(
+                values, positions,
+                self._values_q8_full[sub], self._values_q8_scale_full[sub],
+            )
+        else:
+            self._keys_full[sub].index_copy_(
+                1, positions, keys.to(self._kv_dtype)
+            )
+            self._values_full[sub].index_copy_(
+                1, positions, values.to(self._kv_dtype)
+            )
+
+    def _kv_views(self, slot):
+        """(keys, values, key_positions, key_scales, value_scales).
+
+        Scales are None unless full slots use Q8_0 storage, in
+        which case keys/values are the int8 quants.
+        """
+        sub = self._slot_subidx[slot]
+        if self._slot_is_sliding[slot]:
+            return (
+                self._keys_slide[sub],
+                self._values_slide[sub],
+                self._key_pos_slide[sub],
+                None,
+                None,
+            )
+        if self._kv_q8_full:
+            return (
+                self._keys_q8_full[sub][:, : self.seq_len, :],
+                self._values_q8_full[sub][:, : self.seq_len, :],
+                self._key_pos_buf[: self.seq_len],
+                self._keys_q8_scale_full[sub][:, : self.seq_len, :],
+                self._values_q8_scale_full[sub][:, : self.seq_len, :],
+            )
+        return (
+            self._keys_full[sub][:, : self.seq_len, :],
+            self._values_full[sub][:, : self.seq_len, :],
+            self._key_pos_buf[: self.seq_len],
+            None,
+            None,
+        )
+
+    def _rel_table(self, layer):
+        table = self._port._layer_weight(layer, "attn_rel_bias")
+        if self._kv_dtype == torch.bfloat16:
+            cached = self._rel_table_cache.get(layer)
+            if cached is None:
+                cached = table.to(torch.bfloat16).contiguous()
+                self._rel_table_cache[layer] = cached
+            return cached
+        return table
 
     def load_state_from_port(self, port: InklingModelReference) -> None:
         """Copy a monolithic port's KV/conv state into static buffers.
@@ -114,9 +279,9 @@ class StaticDecodeAdapter:
             slot = slot_map.get(mono_slot)
             if slot is None:
                 continue
-            idx = positions.to(torch.int64)
-            self._keys_buf[slot].index_copy_(1, idx, keys.float())
-            self._values_buf[slot].index_copy_(1, idx, values.float())
+            self._kv_write(
+                slot, keys.float(), values.float(), positions.to(torch.int64)
+            )
         for (mono_slot, name), hist in port._conv_hist.items():
             kind = _CONV_KINDS.get(name)
             slot = slot_map.get(mono_slot)
@@ -126,16 +291,32 @@ class StaticDecodeAdapter:
             self._conv_buf[slot, kind, :, :channels].copy_(hist.float())
         self.set_position(port._position)
 
+    def _stack_source(self, layer, name):
+        """Weight tensor for stacking: executor params' transposed
+        qkv_weights view when available (bf16 mode), else the port
+        weight cache.  Values are identical either way (elementwise
+        cast from the same dequantized FP32 loader tensor)."""
+        if self._layer_params is not None and name in (
+            "attn_q",
+            "attn_k",
+            "attn_v",
+        ):
+            idx = ("attn_q", "attn_k", "attn_v").index(name)
+            tensor = self._layer_params[layer].qkv_weights[idx].T
+            if tensor.dtype == torch.bfloat16:
+                return tensor
+        return self._port._layer_weight(layer, name)
+
+    def _stack_width(self, layer, name):
+        return self._stack_source(layer, name).shape[0]
+
     def _stacked_weights(self, layer, names):
         """Cached row-stacked projection weights for ``names``."""
         key = (layer, tuple(names))
         stacked = self._proj_stack_cache.get(key)
         if stacked is None:
             stacked = torch.cat(
-                [
-                    self._port._layer_weight(layer, name)
-                    for name in names
-                ],
+                [self._stack_source(layer, name) for name in names],
                 dim=0,
             ).contiguous()
             self._proj_stack_cache[key] = stacked
@@ -147,8 +328,8 @@ class StaticDecodeAdapter:
         if stacked is None:
             stacked = torch.stack(
                 [
-                    self._port._layer_weight(layer, "attn_k"),
-                    self._port._layer_weight(layer, "attn_v"),
+                    self._stack_source(layer, "attn_k"),
+                    self._stack_source(layer, "attn_v"),
                 ]
             ).contiguous()
             self._proj_stack_cache[(layer, "kv")] = stacked
@@ -177,20 +358,18 @@ class StaticDecodeAdapter:
     # -- static short convolution (mirrors port._short_conv) ----------
     def _short_conv_static(self, slot, name, x, taps, dynamic=None):
         port = self._port
-        width = taps.shape[-1]
         channels = x.shape[-1]
         hist = self._conv_buf[slot, _CONV_KINDS[name], :, :channels]
-        window = torch.cat((hist, x.unsqueeze(0)), dim=0)
-        out = torch.zeros_like(x)
-        for lag in range(width):
-            tap = taps[:, width - 1 - lag]
-            if dynamic is not None:
-                group = channels // dynamic.shape[0]
-                tap = tap + dynamic[:, lag].repeat_interleave(group)
-            out = out + tap * window[width - 1 - lag]
-        terms = 2 * width + 1 if dynamic is not None else width + 1
-        hist.copy_(window[1:])
-        return port._round((out + x) / math.sqrt(terms))
+        if dynamic is not None and dynamic.ndim == 2:
+            dynamic = dynamic.unsqueeze(0)
+        out = short_conv_fused(
+            x.unsqueeze(0),
+            hist,
+            taps,
+            dynamic,
+            round_bf16=(port._rounding_mode == "bf16"),
+        )
+        return out[0]
 
     # -- static attention core (mirrors port._attention_core) ----------
     def _attention_static(self, slot, layer, inputs, exec_q=None):
@@ -219,7 +398,7 @@ class StaticDecodeAdapter:
             segments = {}
             offset = 0
             for name in names:
-                width = port._layer_weight(layer, name).shape[0]
+                width = self._stack_width(layer, name)
                 segments[name] = fused[..., offset : offset + width]
                 offset += width
             return segments
@@ -307,21 +486,30 @@ class StaticDecodeAdapter:
         v = port._round(_unweighted_norm(convolved[1], eps))
 
         # Static KV write at the current position (tensor-indexed).
-        self._keys_buf[slot].index_copy_(1, self._pos_buf, k.unsqueeze(1))
-        self._values_buf[slot].index_copy_(1, self._pos_buf, v.unsqueeze(1))
+        self._kv_write(slot, k.unsqueeze(1), v.unsqueeze(1), self._pos_buf)
+        (
+            kv_keys,
+            kv_values,
+            kv_positions,
+            kv_key_scales,
+            kv_value_scales,
+        ) = self._kv_views(slot)
 
         context = decode_attention(
-            q.unsqueeze(0),
-            self._keys_buf[slot][:, : self.seq_len, :],
-            self._values_buf[slot][:, : self.seq_len, :],
-            rel.unsqueeze(0),
-            port._layer_weight(layer, "attn_rel_bias"),
-            sink.unsqueeze(0),
+            q.unsqueeze(0).to(self._kv_dtype),
+            kv_keys,
+            kv_values,
+            rel.unsqueeze(0).to(self._kv_dtype),
+            self._rel_table(layer),
+            sink.unsqueeze(0).to(self._kv_dtype),
             self._pos_buf,
-            self._key_pos_buf[: self.seq_len],
+            kv_positions,
             sliding=sliding,
             window=layout.window,
             rounding=port._rounding_mode,
+            window_skip=not sliding,
+            key_scales=kv_key_scales,
+            value_scales=kv_value_scales,
         )[0]
 
         gated = port._round(

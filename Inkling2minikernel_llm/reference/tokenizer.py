@@ -125,19 +125,24 @@ class GGUFTokenizer:
                         out.append(single)
         return out
 
+    def token_bytes(self, token_id: int) -> bytes:
+        """Raw bytes for one token (special tokens as UTF-8 text)."""
+        piece = self._tokens[int(token_id)]
+        if self._token_types[int(token_id)] >= 3:
+            return piece.encode("utf-8", errors="replace")
+        out = bytearray()
+        for ch in piece:
+            b = self._u2b.get(ch)
+            if b is None:
+                out.extend(ch.encode("utf-8", errors="replace"))
+            else:
+                out.append(b)
+        return bytes(out)
+
     def decode(self, token_ids) -> str:
         buf = bytearray()
         for tid in token_ids:
-            piece = self._tokens[int(tid)]
-            if self._token_types[int(tid)] >= 3:
-                buf.extend(piece.encode("utf-8", errors="replace"))
-                continue
-            for ch in piece:
-                b = self._u2b.get(ch)
-                if b is None:
-                    buf.extend(ch.encode("utf-8", errors="replace"))
-                else:
-                    buf.append(b)
+            buf.extend(self.token_bytes(int(tid)))
         return bytes(buf).decode("utf-8", errors="replace")
 
 
