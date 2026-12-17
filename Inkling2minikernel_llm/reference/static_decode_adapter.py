@@ -24,9 +24,12 @@ import torch
 
 from kernels.decode_attention import decode_attention
 from kernels.kv_q8 import quantize_kv
+from kernels.moe_activation import moe_activation
+from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from kernels.q8_head import q8_head_gemv
 from kernels.short_conv import short_conv_fused
 from reference.model_reference import (
+    ROUTING_EPSILON,
     InklingModelReference,
     _block_mix,
     _l2_clip,
@@ -547,11 +550,79 @@ class StaticDecodeAdapter:
         )
         return out.unsqueeze(0).to(inputs.current_mix.dtype)
 
+    def _moe_decode_static(self, layer: int, x: torch.Tensor) -> torch.Tensor:
+        """Single-token MoE with fused activation + weighted down epilogue.
+
+        Mirrors ``InklingModelReference._moe_cuda_single`` (the oracle)
+        exactly in semantics -- same router/topk, same rounding points --
+        but replaces the torch elementwise chains with the fused
+        activation kernel and folds the down GEMM's per-slot round and
+        routing-weight multiply into its epilogue.  The slot sum and the
+        final round stay in torch (the sum's reduction order is the
+        only difference, within bf16 rounding tolerance).
+        """
+        port = self._port
+        layout = port.layout
+        router = port._layer_weight(layer, "ffn_gate_inp")
+        bias = port._weight(f"blk.{layer}.exp_probs_b.bias")
+        scores = torch.sigmoid(router @ x)
+        chosen = torch.topk(scores + bias, layout.experts_per_token).indices
+        chosen_scores = scores[chosen]
+        weights = chosen_scores / (
+            chosen_scores.sum() + ROUTING_EPSILON
+        ) * layout.route_scale
+
+        layer_cached = port._q8_layer_cache.get(layer)
+        if layer_cached is not None:
+            port._q8_layer_cache.move_to_end(layer)
+            port._q8_cache_stats["hits"] += int(chosen.numel())
+            gu_scales, gu_quants, dn_scales, dn_quants = layer_cached
+            gate_up_ids = chosen.unsqueeze(0)
+            down_ids = chosen.reshape(-1, 1)
+        else:
+            present = torch.unique(chosen, sorted=True)
+            compact_ids = torch.searchsorted(present, chosen)
+            blocks_by_expert = {
+                int(e): port._get_expert_blocks(layer, int(e))
+                for e in present.tolist()
+            }
+            ordered_blocks = [
+                blocks_by_expert[int(e)] for e in present.tolist()
+            ]
+            gu_scales = torch.stack([b[0] for b in ordered_blocks])
+            gu_quants = torch.stack([b[1] for b in ordered_blocks])
+            dn_scales = torch.stack([b[2] for b in ordered_blocks])
+            dn_quants = torch.stack([b[3] for b in ordered_blocks])
+            gate_up_ids = compact_ids.unsqueeze(0)
+            down_ids = compact_ids.reshape(-1, 1)
+
+        gate_up = q8_grouped_expert_gemm_static(
+            x.unsqueeze(0), gate_up_ids, gu_scales, gu_quants
+        )[0]
+        gate_up = port._round(gate_up)
+        activation = moe_activation(
+            gate_up,
+            layout.gate_softcap,
+            layout.up_softcap,
+            round_bf16=(port._rounding_mode == "bf16"),
+        )
+        down_out = q8_grouped_expert_gemm_static(
+            activation,
+            down_ids,
+            dn_scales,
+            dn_quants,
+            row_weights=weights,
+            round_bf16=(port._rounding_mode == "bf16"),
+        ).reshape(-1, layout.hidden)
+        return port._round(down_out.sum(dim=0))
+
     def moe_fn(self, visit, inputs):
         port = self._port
         if inputs.moe_input.shape[0] != 1:
             raise ValueError("StaticDecodeAdapter is single-token (T=1)")
-        moe_out = port._moe(visit.layer_idx, inputs.moe_input[0].float())
+        moe_out = self._moe_decode_static(
+            visit.layer_idx, inputs.moe_input[0].float()
+        )
         ffn_out = self._short_conv_static(
             visit.visit_index,
             "ffn",

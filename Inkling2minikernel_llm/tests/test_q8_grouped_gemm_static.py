@@ -67,6 +67,23 @@ def test_split_k_matches_plain(splits):
 
 
 @requires_cuda
+def test_weighted_epilogue_matches_reference():
+    # row_weights epilogue: round_bf16(acc) * w per (token, slot) row.
+    scales_cpu, quants_cpu = _synthetic(seed=21)
+    scales, quants = scales_cpu.cuda(), quants_cpu.cuda()
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    x = torch.randn((4, 256), generator=generator).cuda().to(torch.bfloat16)
+    expert_ids = torch.randint(0, 16, (4, 8), generator=generator).cuda()
+    w = torch.rand((32,), generator=generator).cuda()
+    out = q8_grouped_expert_gemm_static(
+        x, expert_ids, scales, quants, row_weights=w, round_bf16=True
+    )
+    plain = q8_grouped_expert_gemm_static(x, expert_ids, scales, quants)
+    expected = plain.to(torch.bfloat16).float() * w.reshape(4, 8, 1)
+    torch.testing.assert_close(out, expected, rtol=0.0, atol=0.0)
+
+
+@requires_cuda
 @pytest.mark.parametrize("num_tokens", [1, 8, 128])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_static_matches_dequantized(num_tokens, dtype):

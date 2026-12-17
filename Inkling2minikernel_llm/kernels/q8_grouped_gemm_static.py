@@ -120,16 +120,24 @@ def _q8_static_wide_kernel(
     stride_quant_out,
     stride_out_token,
     stride_out_slot,
+    weights_ptr,
+    stride_w,
     OUT_DIM: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,
     NUM_SLOTS: tl.constexpr,
     BLOCK_OUT: tl.constexpr,
     BLOCK_K: tl.constexpr,
     NUM_KBLOCKS: tl.constexpr,
+    WEIGHTED: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
 ):
     # Wide-tile variant: loads NUM_KBLOCKS Q8 blocks per iteration as one
     # contiguous [BLOCK_OUT, BLOCK_K] tile (better DRAM sector locality
     # when experts stream cold).  Requires NUM_BLOCKS % NUM_KBLOCKS == 0.
+    # WEIGHTED (MoE down epilogue): optionally BF16-round the acc
+    # (matching the caller's per-slot round) and multiply by the
+    # routing weight for this slot before storing -- no atomics, so
+    # the result stays deterministic; the caller sums slots.
     pid_slot = tl.program_id(axis=0)
     pid_o = tl.program_id(axis=1)
 
@@ -169,6 +177,11 @@ def _q8_static_wide_kernel(
         weights = q3.to(tl.float32) * scales[:, :, None]
         acc += tl.sum(tl.sum(weights * x3[None, :, :], axis=2), axis=1)
 
+    if WEIGHTED:
+        if ROUND_BF16:
+            acc = acc.to(tl.bfloat16).to(tl.float32)
+        w = tl.load(weights_ptr + pid_slot * stride_w).to(tl.float32)
+        acc = acc * w
     tl.store(
         out_ptr
         + token * stride_out_token
@@ -320,6 +333,8 @@ def q8_grouped_expert_gemm_static(
     scales: torch.Tensor,
     quants: torch.Tensor,
     splits: int = 1,
+    row_weights: torch.Tensor | None = None,
+    round_bf16: bool = False,
 ) -> torch.Tensor:
     """Static-launch grouped Q8 expert GEMM (see module docstring).
 
@@ -331,6 +346,11 @@ def q8_grouped_expert_gemm_static(
     T=1) and reduces partials in fixed order -- deterministic, same
     tolerance class as the plain kernel (FP32 accumulation order
     differs).
+
+    ``row_weights`` ([T*S] vector, wide path only) applies the MoE down
+    epilogue: each slot row is BF16-rounded first iff ``round_bf16``
+    (matching the caller's per-slot ``_round``), then multiplied by its
+    routing weight.  No atomics -- the caller sums slots afterwards.
     """
     _validate_inputs(x, expert_ids, scales, quants)
     if splits < 1:
@@ -407,6 +427,17 @@ def q8_grouped_expert_gemm_static(
             num_tokens * num_slots,
             triton.cdiv(out_dim, wide_block_out),
         )
+        weighted = row_weights is not None
+        if weighted:
+            rw = row_weights.reshape(-1)
+            if rw.numel() != num_tokens * num_slots:
+                raise ValueError(
+                    "row_weights must have one entry per (token, slot) row"
+                )
+            if not rw.is_contiguous():
+                rw = rw.contiguous()
+        else:
+            rw = x
         _q8_static_wide_kernel[grid](
             x,
             expert_ids,
@@ -420,12 +451,16 @@ def q8_grouped_expert_gemm_static(
             quants.stride(1),
             output.stride(0),
             output.stride(1),
+            rw,
+            rw.stride(0) if weighted else 0,
             OUT_DIM=out_dim,
             NUM_BLOCKS=num_blocks,
             NUM_SLOTS=num_slots,
             BLOCK_OUT=wide_block_out,
             BLOCK_K=32 * num_kblocks,
             NUM_KBLOCKS=num_kblocks,
+            WEIGHTED=weighted,
+            ROUND_BF16=bool(round_bf16),
             num_warps=_NUM_WARPS,
         )
         return output

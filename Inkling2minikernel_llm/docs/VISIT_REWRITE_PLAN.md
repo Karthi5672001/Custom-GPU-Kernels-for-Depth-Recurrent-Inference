@@ -41,6 +41,23 @@ suites stay green; rollback is per stage (flags).
    implementation-defined and a custom kernel cannot guarantee
    matching it -- do not replace topk).  Acceptance: bit-identical.
 
+## Status
+
+- **Stage 1 (GEMM-epilogue rounds + fused activation in the decode
+  MoE): DONE** (`_moe_decode_static` in `static_decode_adapter.py`,
+  `row_weights`/`round_bf16` epilogue on `_q8_static_wide_kernel`).
+  Validated against the port oracle (`test_static_decode_adapter.py`
+  4/4) and a bit-exact weighted-epilogue unit test.  Measured effect:
+  decode 14.41-14.52 avg -> 14.35-14.55 avg (~0.05-0.1 ms, within
+  noise; target of 0.3 ms NOT met).  Kept: oracle-exact, strictly
+  fewer kernels, never slower in any run.
+- **Remaining stages 2-4: deferred.**  Evidence from stage 1 and the
+  attribution says each tail kernel is ~1 us and largely overlaps with
+  compute; the profile's ~5 ms tail estimate was profiler-inflated.
+  Expected combined value of stages 2-4 is now well under 0.3 ms.
+  Do not continue without a new reason (e.g. a workload where the
+  tail share grows).
+
 ## Compute cost
 
 CPU-bound overall; GPU used in short validation bursts only
