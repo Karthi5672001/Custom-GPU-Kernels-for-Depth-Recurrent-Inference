@@ -35,6 +35,12 @@ _ALLOWED_DTYPES = (
 _BLOCK_OUT = 64
 _BLOCK_K = 32  # one Q8_0 block per K iteration (fixed by the format)
 _NUM_WARPS = 4
+# Tensor-core (M=16 padded dot) accumulation for the wide decode kernel.
+# Env override Q8_MOE_DOT=1 for A/B measurement; the default is set to
+# the measured winner (see commit message).
+import os as _os
+
+_USE_DOT_DEFAULT = _os.environ.get("Q8_MOE_DOT", "0") == "1"
 
 
 @triton.jit
@@ -130,6 +136,7 @@ def _q8_static_wide_kernel(
     NUM_KBLOCKS: tl.constexpr,
     WEIGHTED: tl.constexpr,
     ROUND_BF16: tl.constexpr,
+    USE_DOT: tl.constexpr,
 ):
     # Wide-tile variant: loads NUM_KBLOCKS Q8 blocks per iteration as one
     # contiguous [BLOCK_OUT, BLOCK_K] tile (better DRAM sector locality
@@ -151,6 +158,8 @@ def _q8_static_wide_kernel(
     kb_offsets = tl.arange(0, NUM_KBLOCKS)
 
     acc = tl.zeros([BLOCK_OUT], dtype=tl.float32)
+    m_offsets = tl.arange(0, 16)
+    acc_dot = tl.zeros([16, BLOCK_OUT], dtype=tl.float32)
     for group in range(0, NUM_BLOCKS, NUM_KBLOCKS):
         scales = tl.load(
             scales_ptr
@@ -175,8 +184,28 @@ def _q8_static_wide_kernel(
         q3 = tl.reshape(quants, (BLOCK_OUT, NUM_KBLOCKS, 32))
         x3 = tl.reshape(x_chunk, (NUM_KBLOCKS, 32))
         weights = q3.to(tl.float32) * scales[:, :, None]
-        acc += tl.sum(tl.sum(weights * x3[None, :, :], axis=2), axis=1)
+        if USE_DOT:
+            # Tensor-core accumulation (M=16 padded): avoids
+            # materializing the [BLOCK_OUT, NUM_KBLOCKS, 32] FP32
+            # product in registers (spill-prone); the 16x redundant
+            # compute is free at ~1 FLOP/byte.
+            w_tile = tl.reshape(
+                weights, (BLOCK_OUT, NUM_KBLOCKS * 32)
+            ).to(tl.bfloat16)
+            x_flat = tl.reshape(
+                x_chunk, (NUM_KBLOCKS * 32,)
+            ).to(tl.bfloat16)
+            x_rows = tl.where(
+                m_offsets[:, None] == 0, x_flat[None, :], 0.0
+            )
+            acc_dot = tl.dot(x_rows, tl.trans(w_tile), acc_dot)
+        else:
+            acc += tl.sum(tl.sum(weights * x3[None, :, :], axis=2), axis=1)
 
+    if USE_DOT:
+        acc = tl.sum(
+            tl.where(m_offsets[:, None] == 0, acc_dot, 0.0), axis=0
+        )
     if WEIGHTED:
         if ROUND_BF16:
             acc = acc.to(tl.bfloat16).to(tl.float32)
@@ -335,6 +364,8 @@ def q8_grouped_expert_gemm_static(
     splits: int = 1,
     row_weights: torch.Tensor | None = None,
     round_bf16: bool = False,
+    use_dot: bool | None = None,
+    num_kblocks: int | None = None,
 ) -> torch.Tensor:
     """Static-launch grouped Q8 expert GEMM (see module docstring).
 
@@ -373,7 +404,14 @@ def q8_grouped_expert_gemm_static(
     # benchmarks/bench_static_gemv_rotating.py).  Falls back to the
     # original kernel when the block count is not divisible by 4.
     if num_blocks % 4 == 0:
+        forced_kblocks = num_kblocks
         num_kblocks = 8 if num_blocks % 8 == 0 else 4
+        if forced_kblocks is not None:
+            num_kblocks = int(forced_kblocks)
+            if num_blocks % num_kblocks != 0:
+                raise ValueError(
+                    "num_kblocks must divide the Q8 block count"
+                )
         wide_block_out = 32
         if splits > 1:
             partials = torch.empty(
@@ -461,6 +499,9 @@ def q8_grouped_expert_gemm_static(
             NUM_KBLOCKS=num_kblocks,
             WEIGHTED=weighted,
             ROUND_BF16=bool(round_bf16),
+            USE_DOT=(
+                _USE_DOT_DEFAULT if use_dot is None else bool(use_dot)
+            ),
             num_warps=_NUM_WARPS,
         )
         return output
