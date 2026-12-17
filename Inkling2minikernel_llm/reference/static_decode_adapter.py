@@ -25,6 +25,7 @@ import torch
 from kernels.decode_attention import decode_attention
 from kernels.kv_q8 import quantize_kv
 from kernels.moe_activation import moe_activation
+from kernels.q8_gemv_cuda import q8_gemv_cuda
 from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from kernels.q8_head import q8_head_gemv
 from kernels.short_conv import short_conv_fused
@@ -596,9 +597,20 @@ class StaticDecodeAdapter:
             gate_up_ids = compact_ids.unsqueeze(0)
             down_ids = compact_ids.reshape(-1, 1)
 
-        gate_up = q8_grouped_expert_gemm_static(
-            x.unsqueeze(0), gate_up_ids, gu_scales, gu_quants
-        )[0]
+        gate_up = None
+        gate_up_cu = q8_gemv_cuda(
+            x.unsqueeze(0),
+            gu_scales,
+            gu_quants,
+            gate_up_ids.reshape(-1),
+            stride_x_row=0,
+        )
+        if gate_up_cu is not None:
+            gate_up = gate_up_cu
+        else:
+            gate_up = q8_grouped_expert_gemm_static(
+                x.unsqueeze(0), gate_up_ids, gu_scales, gu_quants
+            )[0]
         gate_up = port._round(gate_up)
         activation = moe_activation(
             gate_up,
@@ -606,14 +618,27 @@ class StaticDecodeAdapter:
             layout.up_softcap,
             round_bf16=(port._rounding_mode == "bf16"),
         )
-        down_out = q8_grouped_expert_gemm_static(
+        down_out = None
+        down_cu = q8_gemv_cuda(
             activation,
-            down_ids,
             dn_scales,
             dn_quants,
+            down_ids.reshape(-1),
+            stride_x_row=activation.stride(0),
             row_weights=weights,
             round_bf16=(port._rounding_mode == "bf16"),
-        ).reshape(-1, layout.hidden)
+        )
+        if down_cu is not None:
+            down_out = down_cu
+        else:
+            down_out = q8_grouped_expert_gemm_static(
+                activation,
+                down_ids,
+                dn_scales,
+                dn_quants,
+                row_weights=weights,
+                round_bf16=(port._rounding_mode == "bf16"),
+            ).reshape(-1, layout.hidden)
         return port._round(down_out.sum(dim=0))
 
     def moe_fn(self, visit, inputs):
