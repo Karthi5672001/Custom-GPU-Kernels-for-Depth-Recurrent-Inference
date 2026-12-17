@@ -35,6 +35,7 @@ _ALLOWED_DTYPES = (
 _BLOCK_OUT = 64
 _BLOCK_K = 32  # one Q8_0 block per K iteration (fixed by the format)
 _NUM_WARPS = 4
+_NUM_STAGES = 3  # software-pipeline depth for the wide decode kernel
 # Tensor-core (M=16 padded dot) accumulation for the wide decode kernel.
 # Env override Q8_MOE_DOT=1 for A/B measurement; the default is set to
 # the measured winner (see commit message).
@@ -366,6 +367,7 @@ def q8_grouped_expert_gemm_static(
     round_bf16: bool = False,
     use_dot: bool | None = None,
     num_kblocks: int | None = None,
+    block_out: int | None = None,
 ) -> torch.Tensor:
     """Static-launch grouped Q8 expert GEMM (see module docstring).
 
@@ -413,6 +415,10 @@ def q8_grouped_expert_gemm_static(
                     "num_kblocks must divide the Q8 block count"
                 )
         wide_block_out = 32
+        if block_out is not None:
+            wide_block_out = int(block_out)
+            if wide_block_out < 1:
+                raise ValueError("block_out must be >= 1")
         if splits > 1:
             partials = torch.empty(
                 (splits, num_tokens * num_slots, out_dim),
@@ -503,6 +509,7 @@ def q8_grouped_expert_gemm_static(
                 _USE_DOT_DEFAULT if use_dot is None else bool(use_dot)
             ),
             num_warps=_NUM_WARPS,
+            num_stages=_NUM_STAGES,
         )
         return output
 
