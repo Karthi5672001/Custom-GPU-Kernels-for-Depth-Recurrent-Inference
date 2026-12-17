@@ -1,0 +1,57 @@
+# Per-visit decode kernel rewrite (plan)
+
+Date: 2026-12-17. Branch `feature/loop-kernel`. Grounded in
+`results/profile/FINDINGS.md` (ATen op+shape attribution) and
+`docs/DECODE_OPT_PLAN.md` (item 3 conclusion).
+
+## Why a rewrite
+
+After WU-4/WU-5 fusions and the decode-opt items, the decode tail is
+~400 small op instances per visit.  The attribution shows the largest
+clusters are the model's **load-bearing bf16 rounding points** (8
+`[2304]` copies/visit = 4 rounds x 2 casts: gate-up, activation,
+down, weighted sum), head-tensor plumbing (`[24,128]`, `[8,128]`,
+`[24,16]`), and gate/router scalar math.  They cannot be elided
+without changing numerics; each must be absorbed into its producing
+kernel, or the producing chain merged into one bigger kernel.
+
+Target: ~1.5-2 ms/step off decode (~14.4 -> ~12.5-13 ms/token).
+Each stage is kept only if the steady bench improves and the gated
+suites stay green; rollback is per stage (flags).
+
+## Stages (each: backup, reference test, gated suite, steady bench, commit)
+
+1. **GEMM-epilogue rounds (biggest).**  Add `STORE_BF16` /
+   fp32-out epilogue variants to `q8_grouped_expert_gemm_static`
+   (decode MoE), the projection sites in `_moe_cuda_single` and the
+   attention output projection, so `_round` after each GEMM becomes
+   an in-register store instead of 2 cast kernels.  Must preserve the
+   exact rounding point semantics (round(acc) in bf16 mode).
+   Acceptance: value-identical outputs (bf16 round of the same fp32
+   acc), >=0.3 ms/step.
+2. **Residual round-delta.**  One kernel for
+   `round_bf16(residual + ffn_out) - residual` (4 kernels -> 1),
+   used in `moe_fn` tails.  Acceptance: bit-identical, >=0.1 ms/step.
+3. **Packed-QKV cat removal.**  Have `loop_executor` write q/k/v
+   streams into the preallocated packed buffer (or extend
+   `fused_qkv_projection_postprocess` to take three pointers).
+   Acceptance: bit-identical, cat count ~112 -> lower.
+4. **Gate/router scalar chain.**  Fuse sigmoid+bias+renorm into the
+   existing gate kernels; keep `torch.topk` (CUDA tie-breaking is
+   implementation-defined and a custom kernel cannot guarantee
+   matching it -- do not replace topk).  Acceptance: bit-identical.
+
+## Compute cost
+
+CPU-bound overall; GPU used in short validation bursts only
+(unit tests seconds, gated suite ~5 min, steady bench ~4 min per
+stage): ~1-2 h GPU across the whole rewrite, one engine at a time.
+No long background runs, no new disk artifacts beyond bench CSVs.
+
+## Do not
+
+- Do not replace `torch.topk` (tie-breaking mismatch risk).
+- Do not elide rounding points (they are load-bearing).
+- Do not touch protected baseline kernels; keep the packed QKV
+  postprocess as the final Q/K/V stage.
+- Do not batch several stages in one commit (attribution breaks).
