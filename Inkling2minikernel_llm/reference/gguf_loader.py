@@ -2,7 +2,9 @@
 
 Reads tensor data by offset without loading the whole checkpoint:
 F32/BF16/F16 tensors are returned as stored; Q8_0 tensors are
-dequantized to FP32 (32-element blocks: fp16 scale + int8 values).
+dequantized to FP32 (32-element blocks: fp16 scale + int8 values), and
+the K-quants Q4_K/Q5_K/Q6_K are dequantized from their 256-element
+super-blocks (see ``_K_QUANT_TYPES``).
 Tensor shapes are reported in PyTorch order (GGUF dims reversed).
 
 Verified-layout helpers build the internal cross-pass query tensor
@@ -84,6 +86,126 @@ def _dequantize_q8_0(raw: bytes, shape: tuple[int, ...]) -> torch.Tensor:
     return torch.from_numpy(
         np.ascontiguousarray(values.reshape(shape))
     )
+
+
+# K-quant super-block: 256 elements, split into 8 sub-blocks of 32.
+_QK_K = 256
+
+
+def _k_quant_blocks(
+    raw: bytes, shape: tuple[int, ...], block_bytes: int
+) -> np.ndarray:
+    count = 1
+    for dim in shape:
+        count *= dim
+    if count % _QK_K != 0:
+        raise ValueError(
+            f"K-quant element count {count} is not divisible by {_QK_K}"
+        )
+    return np.frombuffer(raw, dtype=np.uint8).reshape(-1, block_bytes)
+
+
+def _f16_columns(blocks: np.ndarray, start: int) -> np.ndarray:
+    """Decode the fp16 at ``blocks[:, start:start+2]`` to fp32."""
+    return (
+        np.frombuffer(
+            blocks[:, start : start + 2].tobytes(), dtype=np.float16
+        ).astype(np.float32)
+    )
+
+
+def _k_quant_scales_min(
+    scales: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Unpack the 8 six-bit sub-block scales and mins (get_scale_min_k4)."""
+    num_blocks = scales.shape[0]
+    sc = np.empty((num_blocks, 8), dtype=np.uint8)
+    mn = np.empty((num_blocks, 8), dtype=np.uint8)
+    for j in range(4):
+        sc[:, j] = scales[:, j] & 0x3F
+        mn[:, j] = scales[:, j + 4] & 0x3F
+    for j in range(4, 8):
+        sc[:, j] = (scales[:, j + 4] & 0x0F) | ((scales[:, j - 4] >> 6) << 4)
+        mn[:, j] = (scales[:, j + 4] >> 4) | ((scales[:, j] >> 6) << 4)
+    return sc, mn
+
+
+def _k_quant_sub_blocks(qs: np.ndarray) -> np.ndarray:
+    """[blocks, 128] packed nibbles -> [blocks, 8, 32] sub-blocks.
+
+    llama.cpp order: for each 32-byte chunk, the low nibbles are the next
+    sub-block and the high nibbles the one after.
+    """
+    num_blocks = qs.shape[0]
+    low = (qs & 0x0F).astype(np.float32).reshape(num_blocks, 4, 32)
+    high = (qs >> 4).astype(np.float32).reshape(num_blocks, 4, 32)
+    return np.stack([low, high], axis=2).reshape(num_blocks, 8, 32)
+
+
+def _dequantize_q4_k(raw: bytes, shape: tuple[int, ...]) -> torch.Tensor:
+    blocks = _k_quant_blocks(raw, shape, 144)
+    d = _f16_columns(blocks, 0)
+    dmin = _f16_columns(blocks, 2)
+    sc, mn = _k_quant_scales_min(blocks[:, 4:16])
+    q = _k_quant_sub_blocks(blocks[:, 16:144])
+    values = (
+        q * (d[:, None] * sc)[:, :, None]
+        - (dmin[:, None] * mn)[:, :, None]
+    )
+    return torch.from_numpy(np.ascontiguousarray(values).reshape(shape))
+
+
+def _dequantize_q5_k(raw: bytes, shape: tuple[int, ...]) -> torch.Tensor:
+    blocks = _k_quant_blocks(raw, shape, 176)
+    d = _f16_columns(blocks, 0)
+    dmin = _f16_columns(blocks, 2)
+    sc, mn = _k_quant_scales_min(blocks[:, 4:16])
+    qh = blocks[:, 16:48]
+    q = _k_quant_sub_blocks(blocks[:, 48:176])
+    high_bits = np.stack(
+        [((qh >> s) & 1).astype(np.float32) for s in range(8)], axis=1
+    )
+    values = (
+        (q + 16.0 * high_bits) * (d[:, None] * sc)[:, :, None]
+        - (dmin[:, None] * mn)[:, :, None]
+    )
+    return torch.from_numpy(np.ascontiguousarray(values).reshape(shape))
+
+
+def _dequantize_q6_k(raw: bytes, shape: tuple[int, ...]) -> torch.Tensor:
+    blocks = _k_quant_blocks(raw, shape, 210)
+    num_blocks = blocks.shape[0]
+    ql = blocks[:, 0:128]
+    qh = blocks[:, 128:192]
+    sc = (
+        np.frombuffer(blocks[:, 192:208].tobytes(), dtype=np.int8)
+        .reshape(num_blocks, 16)
+        .astype(np.float32)
+    )
+    d = _f16_columns(blocks, 208)
+    out = np.empty((num_blocks, _QK_K), dtype=np.float32)
+    is_index = np.arange(32) // 16
+    for half in range(2):
+        ql_h = ql[:, half * 64 : (half + 1) * 64]
+        qh_h = qh[:, half * 32 : (half + 1) * 32]
+        sc_h = sc[:, half * 8 : (half + 1) * 8]
+        q1 = (ql_h[:, :32] & 0x0F) | ((qh_h & 0x03) << 4)
+        q2 = (ql_h[:, 32:] & 0x0F) | (((qh_h >> 2) & 0x03) << 4)
+        q3 = (ql_h[:, :32] >> 4) | (((qh_h >> 4) & 0x03) << 4)
+        q4 = (ql_h[:, 32:] >> 4) | (((qh_h >> 6) & 0x03) << 4)
+        q = np.stack([q1, q2, q3, q4], axis=1).astype(np.float32) - 32.0
+        s = np.stack([sc_h[:, 2 * k + is_index] for k in range(4)], axis=1)
+        out[:, half * 128 : (half + 1) * 128] = (
+            q * s * d[:, None, None]
+        ).reshape(num_blocks, 128)
+    return torch.from_numpy(np.ascontiguousarray(out).reshape(shape))
+
+
+_K_QUANT_TYPES = {
+    12: (144, _dequantize_q4_k),  # Q4_K
+    13: (176, _dequantize_q5_k),  # Q5_K
+    14: (210, _dequantize_q6_k),  # Q6_K
+}
 
 
 class GGUFLoader:
@@ -234,7 +356,7 @@ class GGUFLoader:
             raise KeyError(f"tensor {name!r} not in checkpoint") from exc
 
     def tensor(self, name: str) -> torch.Tensor:
-        """Load one tensor (Q8_0 dequantized to FP32), cached by name."""
+        """Load one tensor (Q8_0/K-quants dequantized to FP32), cached."""
         if name in self._cache:
             return self._cache[name]
         result = self._load_full_tensor(self._record(name))
@@ -407,6 +529,19 @@ class GGUFLoader:
                 record, (elem_start // 32) * 34, (count // 32) * 34
             )
             return _dequantize_q8_0(raw, out_shape)
+        if record.type_id in _K_QUANT_TYPES:  # Q4_K / Q5_K / Q6_K
+            block_bytes, dequantize = _K_QUANT_TYPES[record.type_id]
+            if elem_start % _QK_K != 0 or count % _QK_K != 0:
+                raise ValueError(
+                    "K-quant slice start/count must be block-aligned "
+                    "(multiple of 256)"
+                )
+            raw = self._read_bytes(
+                record,
+                (elem_start // _QK_K) * block_bytes,
+                (count // _QK_K) * block_bytes,
+            )
+            return dequantize(raw, out_shape)
         raise ValueError(
             f"unsupported tensor type "
             f"{_GGML_TYPE_NAMES.get(record.type_id, record.type_id)} "

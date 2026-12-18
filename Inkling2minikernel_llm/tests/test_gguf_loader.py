@@ -1,14 +1,17 @@
 """Tests for the GGUF loader (synthetic files + optional real-file smoke).
 
 Synthetic GGUFs are written byte-for-byte here (header, alignment
-padding, tensor data) so the parser and Q8_0 dequantizer are tested
-without any real checkpoint.  A smoke test against the real Q8_0 file
-runs only when INKLING_GGUF_PATH is set.
+padding, tensor data) so the parser and the Q8_0/K-quant dequantizers
+are tested without any real checkpoint.  K-quant expectations are scalar
+references ported literally from llama.cpp's dequantize_row_q4_K/q5_K/
+q6_K.  A smoke test against the real file runs only when
+INKLING_GGUF_PATH is set.
 """
 
 from __future__ import annotations
 
 import os
+import random
 import struct
 
 import pytest
@@ -167,6 +170,129 @@ def test_loader_shapes_and_names(tmp_path):
     assert loader.tensor_shape("a_f32") == (2, 3)
     assert loader.has("b_q8")
     assert not loader.has("nope")
+
+
+# --- K-quants: scalar references ported from llama.cpp ----------------------
+
+
+def _f16(raw):
+    return struct.unpack("<e", raw)[0]
+
+
+def _ref_scale_min(scales, j):
+    if j < 4:
+        return scales[j] & 63, scales[j + 4] & 63
+    return (
+        (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4),
+        (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+    )
+
+
+def _ref_q4_k(block):
+    d, dmin = _f16(block[0:2]), _f16(block[2:4])
+    scales, qs = block[4:16], block[16:144]
+    out = []
+    is_, qi = 0, 0
+    for _ in range(0, 256, 64):
+        sc, m = _ref_scale_min(scales, is_ + 0)
+        d1, m1 = d * sc, dmin * m
+        sc, m = _ref_scale_min(scales, is_ + 1)
+        d2, m2 = d * sc, dmin * m
+        for l in range(32):
+            out.append(d1 * (qs[qi + l] & 0xF) - m1)
+        for l in range(32):
+            out.append(d2 * (qs[qi + l] >> 4) - m2)
+        qi += 32
+        is_ += 2
+    return out
+
+
+def _ref_q5_k(block):
+    d, dmin = _f16(block[0:2]), _f16(block[2:4])
+    scales, qh, ql = block[4:16], block[16:48], block[48:176]
+    out = []
+    is_, qi = 0, 0
+    u1, u2 = 1, 2
+    for _ in range(0, 256, 64):
+        sc, m = _ref_scale_min(scales, is_ + 0)
+        d1, m1 = d * sc, dmin * m
+        sc, m = _ref_scale_min(scales, is_ + 1)
+        d2, m2 = d * sc, dmin * m
+        for l in range(32):
+            out.append(d1 * ((ql[qi + l] & 0xF) + (16 if qh[l] & u1 else 0)) - m1)
+        for l in range(32):
+            out.append(d2 * ((ql[qi + l] >> 4) + (16 if qh[l] & u2 else 0)) - m2)
+        qi += 32
+        is_ += 2
+        u1 <<= 2
+        u2 <<= 2
+    return out
+
+
+def _ref_q6_k(block):
+    d = _f16(block[208:210])
+    ql, qh = block[0:128], block[128:192]
+    sc = struct.unpack("<16b", block[192:208])
+    y = [0.0] * 256
+    pos = 0
+    for _ in range(0, 256, 128):
+        for l in range(32):
+            is_ = l // 16
+            q1 = ((ql[l + 0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32
+            q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32
+            q3 = ((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32
+            q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32
+            y[pos + l + 0] = d * sc[is_ + 0] * q1
+            y[pos + l + 32] = d * sc[is_ + 2] * q2
+            y[pos + l + 64] = d * sc[is_ + 4] * q3
+            y[pos + l + 96] = d * sc[is_ + 6] * q4
+        pos += 128
+        ql = ql[64:]
+        qh = qh[32:]
+        sc = sc[8:]
+    return y
+
+
+def _k_block_bytes(block_bytes, seed, type_id):
+    rng = random.Random(seed)
+    data = bytearray(rng.randrange(256) for _ in range(block_bytes))
+    if type_id in (12, 13):
+        data[0:2] = struct.pack("<e", 0.5)
+        data[2:4] = struct.pack("<e", 0.25)
+    else:
+        data[208:210] = struct.pack("<e", 0.125)
+    return bytes(data)
+
+
+@pytest.mark.parametrize(
+    "type_id,block_bytes,ref",
+    [
+        (12, 144, _ref_q4_k),
+        (13, 176, _ref_q5_k),
+        (14, 210, _ref_q6_k),
+    ],
+)
+def test_k_quant_dequant_matches_llama_cpp_reference(
+    tmp_path, type_id, block_bytes, ref
+):
+    blocks = [
+        _k_block_bytes(block_bytes, seed=100 + i, type_id=type_id)
+        for i in range(2)
+    ]
+    path = _write_gguf(
+        tmp_path / f"k{type_id}.gguf",
+        [("w", (256, 2), type_id, b"".join(blocks))],
+    )
+    loader = GGUFLoader(path)
+
+    full = loader.tensor("w")
+    expected = torch.tensor([ref(b) for b in blocks], dtype=torch.float32)
+    assert full.shape == (2, 256)
+    torch.testing.assert_close(full, expected, rtol=1e-6, atol=0.0)
+
+    # Outer slices decode the same rows from the same block-aligned bytes.
+    row = loader.tensor_outer_slice("w", 1, 2)
+    torch.testing.assert_close(row, expected[1:2], rtol=0.0, atol=0.0)
 
 
 def _msg_query_file(path):
