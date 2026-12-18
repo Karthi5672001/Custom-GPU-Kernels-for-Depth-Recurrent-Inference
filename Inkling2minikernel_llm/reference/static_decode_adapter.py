@@ -28,6 +28,7 @@ from kernels.moe_activation import moe_activation
 from kernels.q8_gemv_cuda import q8_gemv_cuda
 from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from kernels.q8_head import q8_head_gemv
+from kernels.router_fusion import router_scores, router_weights
 from kernels.short_conv import short_conv_fused
 from reference.model_reference import (
     ROUTING_EPSILON,
@@ -566,12 +567,11 @@ class StaticDecodeAdapter:
         layout = port.layout
         router = port._layer_weight(layer, "ffn_gate_inp")
         bias = port._weight(f"blk.{layer}.exp_probs_b.bias")
-        scores = torch.sigmoid(router @ x)
-        chosen = torch.topk(scores + bias, layout.experts_per_token).indices
-        chosen_scores = scores[chosen]
-        weights = chosen_scores / (
-            chosen_scores.sum() + ROUTING_EPSILON
-        ) * layout.route_scale
+        biased, scores = router_scores(router @ x, bias)
+        chosen = torch.topk(biased, layout.experts_per_token).indices
+        weights = router_weights(
+            scores, chosen, ROUTING_EPSILON, layout.route_scale
+        )
 
         layer_cached = port._q8_layer_cache.get(layer)
         if layer_cached is not None:
