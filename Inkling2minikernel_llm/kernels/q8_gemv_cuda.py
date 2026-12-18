@@ -27,6 +27,8 @@ _CPP_DECL = (
     "torch::Tensor q8_gemv_warp(torch::Tensor x, torch::Tensor scales, "
     "torch::Tensor quants, torch::Tensor ids, int64_t stride_x_row, "
     "c10::optional<torch::Tensor> row_weights, bool round_bf16);"
+    "torch::Tensor bf16_gemv_warp(torch::Tensor x, torch::Tensor w, "
+    "int64_t stride_x_row);"
 )
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "q8_gemv_warp.cu")
 
@@ -52,7 +54,7 @@ def _module():
             name="q8_gemv_warp",
             cpp_sources=_CPP_DECL,
             cuda_sources=src,
-            functions=["q8_gemv_warp"],
+            functions=["q8_gemv_warp", "bf16_gemv_warp"],
             extra_cuda_cflags=flags,
             verbose=False,
         )
@@ -96,4 +98,21 @@ def q8_gemv_cuda(
     )
 
 
-__all__ = ["cuda_gemv_available", "q8_gemv_cuda"]
+def bf16_gemv_cuda(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    stride_x_row: int = 0,
+) -> torch.Tensor | None:
+    """Warp-per-row BF16 GEMV; ``None`` when unavailable.
+
+    ``x``: FP32 ``[rows, in]``; ``w``: BF16 ``[out, in]``; returns
+    FP32 ``[rows, out]``.  Reduction order differs from cuBLAS, so
+    callers gated by the oracle-exact anchor must stay opt-in.
+    """
+    mod = _module()
+    if mod is None:
+        return None
+    return mod.bf16_gemv_warp(x, w, int(stride_x_row))
+
+
+__all__ = ["cuda_gemv_available", "bf16_gemv_cuda", "q8_gemv_cuda"]
