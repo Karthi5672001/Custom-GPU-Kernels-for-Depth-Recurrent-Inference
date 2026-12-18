@@ -28,7 +28,7 @@ from kernels.attn_gate import gate_scale_round
 from kernels.decode_attention import decode_attention
 from kernels.kv_q8 import quantize_kv
 from kernels.moe_activation import moe_activation
-from kernels.q8_gemv_cuda import q8_gemv_cuda
+from kernels.q8_gemv_cuda import bf16_gemv_gated, q8_gemv_cuda
 from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from kernels.q8_head import q8_head_gemv
 from kernels.router_fusion import router_scores, router_weights
@@ -370,6 +370,16 @@ class StaticDecodeAdapter:
         return self._port._round(self._port._proj(x, weight))
 
     # -- static short convolution (mirrors port._short_conv) ----------
+    def _out_proj_t(self, layer: int) -> torch.Tensor:
+        """Cached BF16 transposed attention-output projection [out, in]."""
+        cached = self._proj_stack_cache.get((layer, "attn_output_t"))
+        if cached is None:
+            cached = self._port._layer_weight(
+                layer, "attn_output"
+            ).T.contiguous().to(torch.bfloat16)
+            self._proj_stack_cache[(layer, "attn_output_t")] = cached
+        return cached
+
     def _short_conv_static(self, slot, name, x, taps, dynamic=None):
         port = self._port
         channels = x.shape[-1]
@@ -535,11 +545,19 @@ class StaticDecodeAdapter:
         gated = gate_scale_round(
             context.reshape(heads * dim), gate, dim
         )
-        # gated is BF16; _proj_r's to(bf16) is then a no-op and the
-        # matmul matches the previous path exactly (values identical).
-        attn_projected = self._proj_r(
-            gated, port._layer_weight(layer, "attn_output")
+        gated_cu = bf16_gemv_gated(
+            context.reshape(heads * dim).float(),
+            gate.float(),
+            self._out_proj_t(layer),
         )
+        if gated_cu is not None:
+            attn_projected = gated_cu[0]
+        else:
+            # gated is BF16; _proj_r's to(bf16) is then a no-op and the
+            # matmul matches the previous path exactly.
+            attn_projected = self._proj_r(
+                gated, port._layer_weight(layer, "attn_output")
+            )
         return self._short_conv_static(
             slot,
             "attn",

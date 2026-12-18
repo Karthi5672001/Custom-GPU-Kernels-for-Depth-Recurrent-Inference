@@ -32,6 +32,8 @@ _CPP_DECL = (
     "c10::optional<torch::Tensor> row_weights, bool round_bf16);"
     "torch::Tensor bf16_gemv_warp(torch::Tensor x, torch::Tensor w, "
     "int64_t stride_x_row);"
+    "torch::Tensor bf16_gemv_gated(torch::Tensor ctx, torch::Tensor gate, "
+    "torch::Tensor w);"
 )
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "q8_gemv_warp.cu")
 
@@ -56,7 +58,7 @@ def _module():
             name="q8_gemv_warp",
             cpp_sources=_CPP_DECL,
             cuda_sources=src,
-            functions=["q8_gemv_warp", "bf16_gemv_warp"],
+            functions=["q8_gemv_warp", "bf16_gemv_warp", "bf16_gemv_gated"],
             extra_cuda_cflags=flags,
             verbose=False,
         )
@@ -117,4 +119,26 @@ def bf16_gemv_cuda(
     return mod.bf16_gemv_warp(x, w, int(stride_x_row))
 
 
-__all__ = ["cuda_gemv_available", "bf16_gemv_cuda", "q8_gemv_cuda"]
+def bf16_gemv_gated(
+    ctx: torch.Tensor,
+    gate: torch.Tensor,
+    w_t: torch.Tensor,
+) -> torch.Tensor | None:
+    """``bf16(ctx * sigmoid(gate)) @ w_t.T`` in one warp; None if unavailable.
+
+    ``w_t``: BF16 ``[out, in]`` (transposed output projection).  The
+    in-kernel BF16 round is the model's gate rounding point, so this
+    replaces the gated-scale kernel + matmul with one launch.
+    """
+    mod = _module()
+    if mod is None:
+        return None
+    return mod.bf16_gemv_gated(ctx, gate, w_t)
+
+
+__all__ = [
+    "cuda_gemv_available",
+    "bf16_gemv_cuda",
+    "bf16_gemv_gated",
+    "q8_gemv_cuda",
+]

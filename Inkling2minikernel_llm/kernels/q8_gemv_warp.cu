@@ -228,6 +228,87 @@ __global__ void bf16_gemv_warp_kernel(
     }
 }
 
+// Gated variant: xs[i] = bf16(ctx[i] * sigmoid(gate[i])) -- the
+// attention-gate rounding point -- then the same warp-per-row GEMV.
+// sigmoid matches torch (expf + round-to-nearest division).
+__global__ void bf16_gemv_gated_kernel(
+    const float* __restrict__ ctx,           // [in] fp32
+    const float* __restrict__ gate,          // [in] fp32
+    const __nv_bfloat16* __restrict__ w,     // [out, in]
+    float* __restrict__ out,                 // [1, out]
+    int in_dim,
+    int out_dim)
+{
+    extern __shared__ float xs[];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rows_per_cta = blockDim.x >> 5;
+    const int row = blockIdx.x * rows_per_cta + warp;
+
+    for (int i = threadIdx.x; i < in_dim; i += blockDim.x) {
+        const float sig = __fdiv_rn(1.f, 1.f + expf(-gate[i]));
+        xs[i] = __bfloat162float(__float2bfloat16(ctx[i] * sig));
+    }
+    __syncthreads();
+    if (row >= out_dim) {
+        return;
+    }
+
+    const __nv_bfloat16* wrow = w + (int64_t)row * in_dim;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    for (int base = lane * 8; base < in_dim; base += 32 * 8 * 4) {
+        const int o0 = base;
+        const int o1 = base + 32 * 8;
+        const int o2 = base + 2 * 32 * 8;
+        const int o3 = base + 3 * 32 * 8;
+#define DOT8(off, acc)                                                      \
+    if ((off) + 7 < in_dim) {                                               \
+        const int4 v = *reinterpret_cast<const int4*>(wrow + (off));        \
+        const __nv_bfloat162* p =                                          \
+            reinterpret_cast<const __nv_bfloat162*>(&v);                    \
+        _Pragma("unroll") for (int e = 0; e < 4; ++e) {                     \
+            acc += __bfloat162float(p[e].x) * xs[(off) + 2 * e]            \
+                 + __bfloat162float(p[e].y) * xs[(off) + 2 * e + 1];        \
+        }                                                                  \
+    }
+        DOT8(o0, a0);
+        DOT8(o1, a1);
+        DOT8(o2, a2);
+        DOT8(o3, a3);
+#undef DOT8
+    }
+    float acc = (a0 + a1) + (a2 + a3);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    if (lane == 0) {
+        out[row] = acc;
+    }
+}
+
+torch::Tensor bf16_gemv_gated(
+    torch::Tensor ctx,
+    torch::Tensor gate,
+    torch::Tensor w)
+{
+    const int in_dim = ctx.numel();
+    const int out_dim = w.size(0);
+    auto out = torch::empty(
+        {1, out_dim}, ctx.options().dtype(torch::kFloat32));
+    const int warps_per_cta = 8;
+    dim3 grid((out_dim + warps_per_cta - 1) / warps_per_cta);
+    const size_t smem = in_dim * sizeof(float);
+    bf16_gemv_gated_kernel<<<grid, 32 * warps_per_cta, smem>>>(
+        ctx.data_ptr<float>(),
+        gate.data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16*>(
+            w.data_ptr<at::BFloat16>()),
+        out.data_ptr<float>(),
+        in_dim,
+        out_dim);
+    return out;
+}
+
 torch::Tensor bf16_gemv_warp(
     torch::Tensor x,
     torch::Tensor w,
