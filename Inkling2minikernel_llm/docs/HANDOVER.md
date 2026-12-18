@@ -359,6 +359,14 @@ multi-stream serving becomes a goal (needs batched state layout).
   block_k {128,256}: flat 52-57 us (block_k=256 exceeds SMEM);
   best splits=18/warps=8 at 52.2 us kept. The remaining headroom
   needs a wide-GEMM restructure, not tuning.
+- **Bit-exact tail fusions: REJECTED by measurement.** Fused
+  residual round-delta (4 kernels -> 1) and gate-up round folded
+  into the activation kernel were verified bit-identical in
+  isolation, oracle and graphed suites passed, but the steady bench
+  regressed (decode 15.8 -> 18.4 ms, prefill8192 1.6 -> 2.1 s, one
+  run worse still): the added per-call allocations grow the graph
+  pools toward the WDDM paging cliff. Reverted; exactness alone is
+  not sufficient -- the memory footprint decides.
 
 ## First commands for the successor
 ```powershell
