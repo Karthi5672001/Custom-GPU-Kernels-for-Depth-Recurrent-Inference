@@ -371,12 +371,16 @@ class StaticDecodeAdapter:
 
     # -- static short convolution (mirrors port._short_conv) ----------
     def _out_proj_t(self, layer: int) -> torch.Tensor:
-        """Cached BF16 transposed attention-output projection [out, in]."""
+        """Cached BF16 attention-output projection, [out, in] layout.
+
+        ``_layer_weight`` already returns [out, in] (2304 x 3072) --
+        exactly what the warp GEMV reads; no transpose.
+        """
         cached = self._proj_stack_cache.get((layer, "attn_output_t"))
         if cached is None:
             cached = self._port._layer_weight(
                 layer, "attn_output"
-            ).T.contiguous().to(torch.bfloat16)
+            ).contiguous().to(torch.bfloat16)
             self._proj_stack_cache[(layer, "attn_output_t")] = cached
         return cached
 
