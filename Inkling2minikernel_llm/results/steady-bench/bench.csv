@@ -1,16 +1,16 @@
 bench,detail,ms,tok_per_s
-engine_prefill_512,maxlen=8192 q8=False,93.13,5497.8
-engine_prefill_8192,maxlen=8192 q8=False,1580.3,5183.8
-engine_decode,maxlen=8192 q8=False depth~512,13.51,74.0
-attn_decode_bf16,seq=512 full,0.042,
-attn_decode_bf16,seq=4096 full,0.102,
-attn_decode_bf16,seq=16384 full,0.299,
-attn_decode_q8,seq=16384 full,0.317,
-attn_decode_bf16,seq=65536 full,0.648,
-attn_decode_q8,seq=65536 full,0.506,
-attn_decode_bf16,seq=200000 full,1.505,
-attn_decode_q8,seq=200000 full,0.712,
+engine_prefill_512,maxlen=8192 q8=False,92.99,5506.1
+engine_prefill_8192,maxlen=8192 q8=False,1579.1,5187.8
+engine_decode,maxlen=8192 q8=False depth~512,13.53,73.9
+attn_decode_bf16,seq=512 full,0.043,
+attn_decode_bf16,seq=4096 full,0.101,
+attn_decode_bf16,seq=16384 full,0.302,
+attn_decode_q8,seq=16384 full,0.32,
+attn_decode_bf16,seq=65536 full,0.686,
+attn_decode_q8,seq=65536 full,0.595,
+attn_decode_bf16,seq=200000 full,1.487,
+attn_decode_q8,seq=200000 full,0.713,
 attn_prefill_bf16,seq=512 T=512 full,0.083,
-attn_prefill_bf16,seq=4096 T=512 full,0.461,
-attn_prefill_bf16,seq=16384 T=512 full,1.651,
-attn_prefill_bf16,seq=65536 T=512 full,6.447,
+attn_prefill_bf16,seq=4096 T=512 full,0.433,
+attn_prefill_bf16,seq=16384 T=512 full,1.657,
+attn_prefill_bf16,seq=65536 T=512 full,6.466,

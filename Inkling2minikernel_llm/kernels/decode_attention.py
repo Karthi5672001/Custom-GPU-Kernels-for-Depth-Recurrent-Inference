@@ -11,6 +11,7 @@ caller (matching the model port's attention core inputs).
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import triton
@@ -638,7 +639,7 @@ def decode_attention(
     seq_len = keys.shape[1]
     block_d = triton.next_power_of_2(head_dim)
 
-    splits = _resolve_splits(kv_splits, seq_len)
+    splits = _resolve_splits(kv_splits, seq_len, sliding=sliding)
     if splits > 1:
         return _decode_attention_split(
             q, keys, values, rel, rel_table, sink,
@@ -699,16 +700,14 @@ def decode_attention(
     return output
 
 
-def _resolve_splits(kv_splits, seq_len: int) -> int:
+def _resolve_splits(kv_splits, seq_len: int, sliding: bool = False) -> int:
     """Auto split-KV count by sequence length (1 = legacy kernel).
 
-    Kept at the 16k bypass: a lower threshold was measured better on
-    a single full-attention visit (8 splits at 4096: 90 vs 146 us)
-    but REGRESSED the engine (24.3 vs 14.0 ms/token) because most
-    visits are sliding (window 1024 -- split-K adds only overhead)
-    and the buffer length is max_len regardless of actual depth, so
-    the host cannot see the real span.  Do not lower without a
-    sliding-aware, depth-aware criterion.
+    Sliding visits always stay at 1: they read at most the window
+    (1024) keys, so split-K only adds overhead.  A lower threshold
+    for full visits was measured better on a single visit (8 splits
+    at 4096: 90 vs 146 us) but applying it to all visits regressed
+    the engine (24.3 vs 14.0 ms/token); this variant is full-only.
     """
     if kv_splits is not None:
         if isinstance(kv_splits, bool) or not isinstance(kv_splits, int):
@@ -716,10 +715,12 @@ def _resolve_splits(kv_splits, seq_len: int) -> int:
         if kv_splits < 1:
             raise ValueError("kv_splits must be >= 1")
         return kv_splits
-    if seq_len <= 16384:
+    if sliding:
+        return 1
+    if seq_len < int(os.environ.get("INK2_SPLIT_MIN_SEQ", "16385")):
         return 1
     needed = (seq_len + 8191) // 8192
-    splits = 1
+    splits = int(os.environ.get("INK2_SPLIT_BASE", "1"))
     while splits < needed:
         splits *= 2
     return min(splits, 32)
