@@ -65,6 +65,15 @@ suites stay green; rollback is per stage (flags).
   launch of a new kernel in this stream). The norm->projection halves
   are already fused (`qkv_stream_norm_apply`,
   `fused_qkv_projection_postprocess`).
+- **Third attempt (in-place tau-scale kernel only, keeping torch
+  clip): also fails the oracle suite in-engine**, while the isolated
+  capture test of the same kernel passes -- so the failure is
+  specific to launching these new kernels inside this engine's
+  captured region, not to the kernel code or allocations. The
+  attention-gate fusion (`cce2bd1`) is the only epilogue fusion in
+  this chain that captured successfully. Further isolation needs a
+  focused session (compare capture with the kernel at one site vs
+  another; check launcher metadata init).
 
 - **Stage 1 (GEMM-epilogue rounds + fused activation in the decode
   MoE): DONE** (`_moe_decode_static` in `static_decode_adapter.py`,
