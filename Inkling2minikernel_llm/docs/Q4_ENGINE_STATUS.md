@@ -22,9 +22,12 @@ The Q8_0 checkpoint was deleted; the engine now targets the Q4_K_M GGUF.
   expert id (capture-safe, no gather). Measured 12.60 ms/token
   (79.4 tok/s) at `max_len=8192` from a cold depth, 21.7 GB allocated;
   the steady bench at depth 512 measures 13.84 ms/token (72.2 tok/s).
-  llama.cpp on the same Q4 file measured 91.1 tok/s decode (short
-  protocol, shallow depth), so the equal-quant gap is ~1.2-1.3x (it
-  was ~2x at Q8).
+  After the Q6_K head GEMV (item 3): 12.17 ms (82.2 tok/s). With the
+  opt-in CUDA kernels rebuilt (item 5): **10.70 ms (93.4 tok/s)**.
+  llama.cpp on the same Q4 file measures 128 tok/s at ~4.7k but 95.3
+  at 100k (its KV grows), while ours stays flat (~12.9 ms at 100k), so
+  at long context the two are at parity and at short context
+  llama.cpp still leads.
 - **Prefill:** graphed Q4_K prefill works (96.4 ms for 512 tokens =
   5.3k tok/s, 1.66 s for 8192 = 4.9k tok/s) via the Q4_K grouped GEMM
   and the Q8-form down weighted-sum kernel over resident blocks.
