@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import torch
 
+from kernels.attn_gate import gate_scale_round
 from kernels.decode_attention import decode_attention
 from kernels.kv_q8 import quantize_kv
 from kernels.moe_activation import moe_activation
@@ -519,9 +520,11 @@ class StaticDecodeAdapter:
             value_scales=kv_value_scales,
         )[0]
 
-        gated = port._round(
-            context.reshape(heads * dim) * torch.sigmoid(gate)
+        gated = gate_scale_round(
+            context.reshape(heads * dim), gate, dim
         )
+        # gated is BF16; _proj_r's to(bf16) is then a no-op and the
+        # matmul matches the previous path exactly (values identical).
         attn_projected = self._proj_r(
             gated, port._layer_weight(layer, "attn_output")
         )
