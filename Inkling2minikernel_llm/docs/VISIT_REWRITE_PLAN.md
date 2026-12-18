@@ -52,10 +52,19 @@ suites stay green; rollback is per stage (flags).
   same workload family: 8.3 ms/token (119-120 tok/s). The goal of
   meeting it is NOT met.
 - **Stage 1 remainder (stream-norm -> projection -> gate single
-  kernel): not started** -- the norm->projection halves are already
-  fused (`qkv_stream_norm_apply`, `fused_qkv_projection_postprocess`);
-  the remainder is the attention gate and out-projection epilogue.
-  Needs a fresh session with full context.
+  kernel): the gate half is DONE** (`cce2bd1`: attention-gate epilogue
+  fused, bit-exact, oracle 4/4, A/B decode 14.04 vs 14.23 ms).
+- **Q/rel/K clip epilogue fusion: REJECTED (capture-illegal).** Kernel
+  is bit-exact in isolation, but launching it inside the decode graph
+  capture raises `cudaErrorStreamCaptureUnsupported`
+  (cuStreamSynchronize). Reproduced twice: with `torch.empty` output
+  AND with preallocated static per-site buffers -- so it is not the
+  allocation. Not isolated further; do not retry without a new idea
+  (e.g. warming every constexpr combination explicitly, or checking
+  whether the launcher's metadata init syncs on first capture-time
+  launch of a new kernel in this stream). The norm->projection halves
+  are already fused (`qkv_stream_norm_apply`,
+  `fused_qkv_projection_postprocess`).
 
 - **Stage 1 (GEMM-epilogue rounds + fused activation in the decode
   MoE): DONE** (`_moe_decode_static` in `static_decode_adapter.py`,
