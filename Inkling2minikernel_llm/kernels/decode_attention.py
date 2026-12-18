@@ -700,7 +700,16 @@ def decode_attention(
 
 
 def _resolve_splits(kv_splits, seq_len: int) -> int:
-    """Auto split-KV count by sequence length (1 = legacy kernel)."""
+    """Auto split-KV count by sequence length (1 = legacy kernel).
+
+    Kept at the 16k bypass: a lower threshold was measured better on
+    a single full-attention visit (8 splits at 4096: 90 vs 146 us)
+    but REGRESSED the engine (24.3 vs 14.0 ms/token) because most
+    visits are sliding (window 1024 -- split-K adds only overhead)
+    and the buffer length is max_len regardless of actual depth, so
+    the host cannot see the real span.  Do not lower without a
+    sliding-aware, depth-aware criterion.
+    """
     if kv_splits is not None:
         if isinstance(kv_splits, bool) or not isinstance(kv_splits, int):
             raise TypeError("kv_splits must be an int or None")
