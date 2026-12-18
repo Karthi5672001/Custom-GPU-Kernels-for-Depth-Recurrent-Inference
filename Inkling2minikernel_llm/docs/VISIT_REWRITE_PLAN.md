@@ -74,7 +74,6 @@ suites stay green; rollback is per stage (flags).
   this chain that captured successfully. Further isolation needs a
   focused session (compare capture with the kernel at one site vs
   another; check launcher metadata init).
-
 - **Stage 1 (GEMM-epilogue rounds + fused activation in the decode
   MoE): DONE** (`_moe_decode_static` in `static_decode_adapter.py`,
   `row_weights`/`round_bf16` epilogue on `_q8_static_wide_kernel`).
@@ -104,3 +103,28 @@ No long background runs, no new disk artifacts beyond bench CSVs.
 - Do not touch protected baseline kernels; keep the packed QKV
   postprocess as the final Q/K/V stage.
 - Do not batch several stages in one commit (attribution breaks).
+
+## Capture bisect (tau-round kernel) -- state at 2026-12-18
+
+Harness: `INK2_TAU_SITE=q|rel` env switch in
+`reference/static_decode_adapter.py` (default empty = baseline; the
+tau-round kernel is `kernels/tau_round.py`).  Probe results, each a
+single `test_graphed_decode_matches_monolithic_greedy` run:
+
+| INK2_TAU_SITE | Result |
+|---|---|
+| (unset) | baseline passes |
+| `q` | capture fails: cudaErrorStreamCaptureUnsupported |
+| `rel` | capture fails: cudaErrorStreamCaptureUnsupported |
+
+So it is kernel-specific, not site-specific -- and a single-launch
+capture of the SAME kernel in isolation succeeds.  Remaining
+hypotheses for the next session: (a) Triton global-scratch allocation
+in the launcher on first capture-time launch (check
+`global_scratch_size` in the compiled metadata); (b) launcher
+metadata init syncing when the kernel is first launched inside this
+stream; (c) interplay with the surrounding graph pool.  Probe by
+capturing the kernel N times in a loop in isolation (does repetition
+inside one capture fail?), and by checking the compiled kernel's
+scratch requirement.  The gauntlet kernel (`attn_gate.py`) captures
+fine at a nearby site, so a Triton launch per se is legal here.

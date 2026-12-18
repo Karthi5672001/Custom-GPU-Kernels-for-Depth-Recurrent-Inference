@@ -20,6 +20,8 @@ has run ``prefill``/``decode_token`` into the static buffers.
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from kernels.attn_gate import gate_scale_round
@@ -31,6 +33,7 @@ from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from kernels.q8_head import q8_head_gemv
 from kernels.router_fusion import router_scores, router_weights
 from kernels.short_conv import short_conv_fused
+from kernels.tau_round import tau_round
 from reference.model_reference import (
     ROUTING_EPSILON,
     InklingModelReference,
@@ -41,6 +44,10 @@ from reference.model_reference import (
 )
 
 _CONV_KINDS = {"k": 0, "v": 1, "attn": 2, "ffn": 3}
+
+# Capture bisect switch: comma list of sites ("q", "rel") that use the
+# fused tau-round kernel instead of mul + 2 casts.  Empty = baseline.
+_TAU_SITES = os.environ.get("INK2_TAU_SITE", "")
 
 
 class StaticDecodeAdapter:
@@ -460,7 +467,10 @@ class StaticDecodeAdapter:
                     layout.qk_clip,
                 )
             )
-        q = port._round(q * tau)
+        if "q" in _TAU_SITES:
+            q = tau_round(q, tau, out=q)
+        else:
+            q = port._round(q * tau)
 
         rel = port._round(
             _l2_clip(
@@ -469,7 +479,10 @@ class StaticDecodeAdapter:
                 layout.relative_clip,
             )
         )
-        rel = port._round(rel * tau)
+        if "rel" in _TAU_SITES:
+            rel = tau_round(rel, tau, out=rel)
+        else:
+            rel = port._round(rel * tau)
 
         sink = port._round(port._layer_weight(layer, "attn_sink_proj") @ q_in)
         gate = segments["attn_gate"]
