@@ -344,8 +344,23 @@ multi-stream serving becomes a goal (needs batched state layout).
   by capture). Code reverted in full; findings recorded here
   and in `results/profile/`.
 
-## First commands for the successor
+- **CUDA warp-per-row Q8 GEMV** (`48923d0`, `kernels/q8_gemv_warp.cu` +
+  `q8_gemv_cuda.py`): hand-written CUDA with int4 loads and 4
+  independent accumulators. Cold down 24.0 us / 941 GB/s vs Triton
+  35.4 us / 637; gate par. Opt-in only (`INK2_CUDA_GEMV=1`): per call
+  it is exact to one BF16 ulp at the weighted rounding point
+  (7e-7 before rounding), but the different reduction order
+  amplifies through 48 visits of BF16 rounding points (measured
+  greedy agreement 1/128 over 128 tokens, a flip even at an
+  8.1-logit oracle margin). Matching Triton's reduction order is
+  infeasible, so the oracle-exact decode anchor keeps it off by
+  default. With it enabled: decode 11.67 ms/token (85.7 tok/s).
+- **QKV postprocess T=1**: swept splits {4,9,18} x warps {4,8} x
+  block_k {128,256}: flat 52-57 us (block_k=256 exceeds SMEM);
+  best splits=18/warps=8 at 52.2 us kept. The remaining headroom
+  needs a wide-GEMM restructure, not tuning.
 
+## First commands for the successor
 ```powershell
 git -C C:\Users\Karthi\recurrent_depth_gpu_kernels log --oneline -8
 git -C C:\Users\Karthi\recurrent_depth_gpu_kernels status --short --branch

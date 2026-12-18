@@ -37,8 +37,11 @@ _NUM_WARPS = 8
 # the dense kernel is a 32-program launch with a 31/32-masked dot;
 # splitting K raises parallelism to NUM_VECTORS * SPLITS programs.
 _T1_SPLIT_ENABLED = True
-_T1_SPLITS = 9  # 2304 / 9 = 256 elements per split
+# Swept at T=1 (real shapes): 52-57 us across splits {4,9,18} x warps
+# {4,8}; block_k=256 exceeds SMEM.  Best measured: splits=18, warps=8.
+_T1_SPLITS = 18
 _T1_BLOCK_K = 128
+_T1_WARPS = 8
 
 
 @triton.jit
@@ -497,7 +500,7 @@ def fused_qkv_projection_postprocess(
             BLOCK_K=_T1_BLOCK_K,
             BLOCK_D=block_d,
             SPLITS=_T1_SPLITS,
-            num_warps=4,
+            num_warps=_T1_WARPS,
         )
         _fused_qkv_postprocess_epilogue_kernel[(_NUM_VECTORS,)](
             partials,
@@ -518,7 +521,7 @@ def fused_qkv_projection_postprocess(
             CLIP_THRESHOLD=float(clip_threshold),
             EPSILON=float(epsilon),
             USE_V_WEIGHT=use_v_weight,
-            num_warps=4,
+            num_warps=_T1_WARPS,
         )
         return q_out, k_out, v_out
 
