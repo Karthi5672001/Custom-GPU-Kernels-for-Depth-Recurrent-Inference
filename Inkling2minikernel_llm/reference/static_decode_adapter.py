@@ -29,6 +29,7 @@ from kernels.decode_attention import decode_attention
 from kernels.kv_q8 import quantize_kv
 from kernels.moe_activation import moe_activation
 from kernels.q4k_grouped_gemm import q4k_grouped_expert_gemm_static
+from kernels.q6k_head import q6k_head_gemv
 from kernels.q8_gemv_cuda import bf16_gemv_gated, q8_gemv_cuda
 from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from kernels.q8_head import q8_head_gemv
@@ -842,6 +843,23 @@ def _q8_head_available(port: InklingModelReference) -> bool:
     return _USE_Q8_HEAD and port._loader.tensor_type_id("output.weight") == 8
 
 
+def _q6k_head_available(port: InklingModelReference) -> bool:
+    """Q6_K head kernel when output.weight is Q6_K (the Q4_K_M mix)."""
+    return port._loader.tensor_type_id("output.weight") == 14
+
+
+def _load_q6k_head(port: InklingModelReference):
+    """Repacked Q6_K head blocks on device (cached on the port)."""
+    cached = port._device_cache.get("output.weight.q6k")
+    if cached is None:
+        qv, s = port._loader.q6k_head_blocks(
+            "output.weight", 0, port.layout.vocabulary
+        )
+        cached = (qv.cuda(), s.cuda())
+        port._device_cache["output.weight.q6k"] = cached
+    return cached
+
+
 def _load_q8_head(port: InklingModelReference):
     """Native Q8_0 head blocks on device (cached on the port)."""
     cached = port._device_cache.get("output.weight.q8")
@@ -865,6 +883,9 @@ def _logits_bf16(port: InklingModelReference, final: torch.Tensor) -> torch.Tens
     if _q8_head_available(port):
         scales, quants = _load_q8_head(port)
         logits = q8_head_gemv(normed, scales, quants)
+    elif _q6k_head_available(port):
+        qv, s = _load_q6k_head(port)
+        logits = q6k_head_gemv(normed, qv, s)
     else:
         weight = _load_bf16_head(port)
         logits = (normed.to(torch.bfloat16) @ weight.T).float()
@@ -944,6 +965,8 @@ class GraphedAssembledDecoder:
             # First-use host->device copies are illegal during capture.
             if _q8_head_available(port):
                 _load_q8_head(port)
+            elif _q6k_head_available(port):
+                _load_q6k_head(port)
             else:
                 _load_bf16_head(port)
         graph = torch.cuda.CUDAGraph()

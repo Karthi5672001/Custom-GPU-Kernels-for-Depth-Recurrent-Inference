@@ -642,6 +642,76 @@ class GGUFLoader:
             torch.from_numpy(values),
         )
 
+    def q6k_head_blocks(
+        self, name: str, outer_start: int = 0, outer_stop: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Repacked Q6_K blocks for the output-head GEMV.
+
+        Q6_K stores 256 values per super-block as packed nibbles plus 2-bit
+        highs, with 16 scale groups of 16 values each.  The GEMV wants
+        element order, so this unpacks to
+
+        * ``qv`` [rows, blocks, 256] uint8 -- the raw 6-bit value (0..63,
+          not yet biased by 32);
+        * ``s`` [rows, blocks, 16] FP32 -- ``d * scale`` per 16-value group.
+
+        Then ``weight[i] = (qv[i] - 32) * s[i // 16]``.
+        """
+        record = self._record(name)
+        if record.type_id != 14:
+            raise ValueError(f"tensor {name!r} is not Q6_K")
+        shape = record.shape
+        per_outer = 1
+        for dim in shape[1:]:
+            per_outer *= dim
+        if per_outer % _QK_K != 0:
+            raise ValueError(
+                f"Q6_K inner size {per_outer} for {name!r} is not "
+                f"divisible by {_QK_K}"
+            )
+        if outer_stop is None:
+            outer_stop = shape[0]
+        blocks_per_outer = per_outer // _QK_K
+        rows = outer_stop - outer_start
+        raw = self._read_bytes(
+            record,
+            outer_start * blocks_per_outer * 210,
+            rows * blocks_per_outer * 210,
+        )
+        blocked = np.frombuffer(raw, dtype=np.uint8).reshape(
+            rows, blocks_per_outer, 210
+        )
+        ql = blocked[:, :, 0:128]
+        qh = blocked[:, :, 128:192]
+        sc = (
+            np.frombuffer(blocked[:, :, 192:208].tobytes(), dtype=np.int8)
+            .reshape(rows, blocks_per_outer, 16)
+            .astype(np.float32)
+        )
+        d = (
+            np.ascontiguousarray(blocked[:, :, 208:210])
+            .view(np.float16)
+            .reshape(rows, blocks_per_outer)
+            .astype(np.float32)
+        )
+        qv = np.empty((rows, blocks_per_outer, _QK_K), dtype=np.uint8)
+        for half in range(2):
+            ql_h = ql[:, :, half * 64 : (half + 1) * 64]
+            qh_h = qh[:, :, half * 32 : (half + 1) * 32]
+            q1 = (ql_h[:, :, :32] & 0x0F) | ((qh_h & 0x03) << 4)
+            q2 = (ql_h[:, :, 32:] & 0x0F) | (((qh_h >> 2) & 0x03) << 4)
+            q3 = (ql_h[:, :, :32] >> 4) | (((qh_h >> 4) & 0x03) << 4)
+            q4 = (ql_h[:, :, 32:] >> 4) | (((qh_h >> 6) & 0x03) << 4)
+            for k, q in enumerate((q1, q2, q3, q4)):
+                qv[
+                    :, :, half * 128 + k * 32 : half * 128 + (k + 1) * 32
+                ] = q
+        scales = d[:, :, None] * sc
+        return (
+            torch.from_numpy(qv),
+            torch.from_numpy(scales),
+        )
+
     def _load_full_tensor(self, record: _TensorRecord) -> torch.Tensor:
         return self._load_range(record, 0, record.num_elements, record.shape)
 
