@@ -392,3 +392,5 @@ nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader
 # then: read docs/loop_development_status.md (canonical record) and this file;
 # run tests/test_kv_q8.py (fast, no GGUF) as a smoke check.
 ```
+
+- **Quality check of the fast CUDA path (teacher-forced, 82-token text)**: default path mean NLL 2.3455 / ppl 10.44 / top1 44-81; INK2_CUDA_GEMV=1 path mean NLL 19.68 / ppl 3.5e8 / top1 0-81. BF16 rounding points are a chaotic map: one-ulp per-visit differences decorrelate completely within a 48-visit step. The fast path is NOT quality-equivalent and must stay opt-in (evidence for the divergence-policy decision: do not ship as default).
