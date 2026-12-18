@@ -20,14 +20,18 @@ The Q8_0 checkpoint was deleted; the engine now targets the Q4_K_M GGUF.
 - **Decode engine:** `StaticDecodeAdapter(q4k_experts=True)` keeps the
   experts resident in VRAM (Q4_K gate_up, Q8-form down) indexed by raw
   expert id (capture-safe, no gather). Measured 12.60 ms/token
-  (79.4 tok/s) at `max_len=8192`, 21.7 GB allocated. llama.cpp on the
-  same Q4 file measured 91.1 tok/s decode (short protocol), so the
-  equal-quant gap is ~1.15x (it was ~2x at Q8).
-- **Prefill:** mixed-quant prefill runs eagerly through the generic MoE
-  oracle (correct, ~8.5 s/token; it cannot be graph-captured because the
-  oracle host-syncs). A Q4_K prefill grouped GEMM is the open follow-up.
+  (79.4 tok/s) at `max_len=8192` from a cold depth, 21.7 GB allocated;
+  the steady bench at depth 512 measures 13.84 ms/token (72.2 tok/s).
+  llama.cpp on the same Q4 file measured 91.1 tok/s decode (short
+  protocol, shallow depth), so the equal-quant gap is ~1.2-1.3x (it
+  was ~2x at Q8).
+- **Prefill:** graphed Q4_K prefill works (96.4 ms for 512 tokens =
+  5.3k tok/s, 1.66 s for 8192 = 4.9k tok/s) via the Q4_K grouped GEMM
+  and the Q8-form down weighted-sum kernel over resident blocks.
 - **Head:** the Q8 head kernel falls back to the BF16 head for Q6_K
   `output.weight`.
 
-Open items: Q4_K prefill GEMM; a Q4_K/Q6_K dense projection path if
-needed; re-run the quality protocol (teacher-forced NLL / top-1) at Q4.
+Open items: rebuild the opt-in CUDA extensions (INK2_CUDA_GEMV /
+INK2_QKV_M1) in the proper VS+CUDA env and re-measure at Q4; a proper
+same-workload llama.cpp Q4 comparison; re-run the quality protocol
+(teacher-forced NLL / top-1) at Q4.
