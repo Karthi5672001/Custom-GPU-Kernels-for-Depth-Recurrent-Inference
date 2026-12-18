@@ -368,6 +368,22 @@ multi-stream serving becomes a goal (needs batched state layout).
   pools toward the WDDM paging cliff. Reverted; exactness alone is
   not sufficient -- the memory footprint decides.
 
+- **Memory-neutral epilogue fusions: REJECTED by A/B.** Round folded
+  into the wide-GEMM store and into the slot-sum store (exactness
+  verified bit-identical; all suites passed). Same-environment A/B:
+  decode 18.62 ms with vs 17.17 ms at HEAD, prefill mixed -- not
+  demonstrably better, so reverted per the keep rule. Note the same
+  environment measured HEAD 23% slower than its earlier 13.98 ms
+  record with identical code: single-run steady values carry large
+  environmental swings; always A/B in one session.
+- **Hardware correction**: the RTX 5090's peak DRAM bandwidth is
+  ~1.79 TB/s (measured 1,481 GB/s on a device copy = ~83%), not the
+  3.3 TB/s quoted earlier in this session. So the decode MoE at
+  ~900 GB/s (gate) is ~50% of peak and down at ~500 GB/s is ~28% --
+  there is real headroom, but every kernel-level lever tried so far
+  (split-K, dot, warps, k-blocks, CUDA warp GEMV) has been measured
+  and only the CUDA warp GEMV moved it.
+
 ## First commands for the successor
 ```powershell
 git -C C:\Users\Karthi\recurrent_depth_gpu_kernels log --oneline -8
