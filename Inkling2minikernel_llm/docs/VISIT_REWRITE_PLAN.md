@@ -134,3 +134,17 @@ scratch allocation in the launcher (check
 `global_scratch_size` in the compiled metadata).  The gate kernel
 (`attn_gate.py`) captures fine at a nearby site, so a Triton launch
 per se is legal here.
+
+Update (same day): the scratch probe is DONE -- both the tau and
+gate kernels compile to exactly one variant with
+``global_scratch_size=0 shared=0``, so global scratch is ruled out,
+and ``TRITON_DEBUG=1`` produced no Triton log output in this build
+(no compile evidence either way).  The tau kernel is compile-level
+indistinguishable from the gate kernel, captures fine x48 in
+isolation (in-place included), and fails only inside the engine
+capture at either site.  Remaining lead: dump
+``device_caches[0][0]`` keys at capture time in-engine to check for a
+specialization-key miss (pointer alignment / scalar-1 specialization)
+that would force a JIT at capture.  Alternatively sidestep: fold tau
+into an existing capturing kernel (e.g. decode_attention's q load with
+the bf16 round point preserved) instead of adding a new launch.
