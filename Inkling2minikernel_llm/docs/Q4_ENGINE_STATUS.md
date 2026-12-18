@@ -1,0 +1,33 @@
+# Q4 engine status (2026-12-18)
+
+The Q8_0 checkpoint was deleted; the engine now targets the Q4_K_M GGUF.
+
+- **Checkpoint:** `K:\LM Studio\lmstudio-community\Inkling-2-Mini-GGUF\Inkling-2-Mini-Q4_K_M.gguf`
+  (17.48 GB, 704 tensors). Type mix: F32 478, Q4_K 189, Q6_K 13, Q8_0 12,
+  Q5_0 12. `ffn_gate_up_exps` is Q4_K; `ffn_down_exps` is Q8_0 in layers
+  0-5, 8, 11, 14, 17, 20, 23 and Q5_0 elsewhere; `attn_v` is Q6_K/Q4_K
+  mixed; `output.weight` is Q6_K.
+- **Correctness:** `scripts/validate_gguf.py` passes, and the fp32
+  reference port matches llama.cpp's greedy continuation 16/16 tokens on
+  the same prompt (`results/q4-validation/NOTE.md`).
+- **Loader:** dequantizes F32/BF16/F16/Q8_0/Q5_0 and K-quants
+  Q4_K/Q5_K/Q6_K; `q4k_expert_blocks` splits a Q4_K expert into
+  qs/sc/mn/d/dmin; `q5_0_expert_blocks_as_q8` re-expresses Q5_0 exactly
+  as Q8_0 blocks (q5 fits int8 with the same fp16 scale).
+- **Kernels:** `kernels/q4k_grouped_gemm.py` has the static grouped
+  expert GEMV (narrow and wide tiles). Measured at the 128-expert
+  2304x2304 decode shape: 26.1 us (Q4_K narrow) vs 31.5 us (Q8_0), 1.2x.
+- **Decode engine:** `StaticDecodeAdapter(q4k_experts=True)` keeps the
+  experts resident in VRAM (Q4_K gate_up, Q8-form down) indexed by raw
+  expert id (capture-safe, no gather). Measured 12.60 ms/token
+  (79.4 tok/s) at `max_len=8192`, 21.7 GB allocated. llama.cpp on the
+  same Q4 file measured 91.1 tok/s decode (short protocol), so the
+  equal-quant gap is ~1.15x (it was ~2x at Q8).
+- **Prefill:** mixed-quant prefill runs eagerly through the generic MoE
+  oracle (correct, ~8.5 s/token; it cannot be graph-captured because the
+  oracle host-syncs). A Q4_K prefill grouped GEMM is the open follow-up.
+- **Head:** the Q8 head kernel falls back to the BF16 head for Q6_K
+  `output.weight`.
+
+Open items: Q4_K prefill GEMM; a Q4_K/Q6_K dense projection path if
+needed; re-run the quality protocol (teacher-forced NLL / top-1) at Q4.

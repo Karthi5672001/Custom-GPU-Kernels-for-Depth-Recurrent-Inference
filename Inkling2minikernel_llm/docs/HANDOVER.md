@@ -1,5 +1,9 @@
 # Handover — Inkling 2 Mini custom GPU kernels
 
+> **2026-12-18 update:** the Q8_0 checkpoint was deleted and the engine
+> now targets the Q4_K_M GGUF. See `docs/Q4_ENGINE_STATUS.md` for the
+> current state (Q8_0 paths below remain valid for Q8 checkpoints).
+
 State as of 2026-12-15, branch `feature/loop-kernel` (recent commits:
 `279f756` Q8 KV, `e84a3f2` attention bias skip + tuned prefill launch +
 steady bench, `36a318a` speculative snapshot/proposer/server wiring;
