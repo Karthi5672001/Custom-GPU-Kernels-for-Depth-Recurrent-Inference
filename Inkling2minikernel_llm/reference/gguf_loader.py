@@ -519,6 +519,71 @@ class GGUFLoader:
         )
         return scales, quants
 
+    def q4k_expert_blocks(
+        self, name: str, expert: int
+    ) -> tuple[torch.Tensor, ...]:
+        """Decoded Q4_K blocks for one expert of a 3-D tensor (CPU).
+
+        Returns ``(qs, sc, mn, d, dmin)``:
+
+        * ``qs`` [out, blocks, 128] uint8 -- packed 4-bit quants in
+          llama.cpp order (per 32-byte chunk: low nibbles are sub-block
+          2c, high nibbles 2c+1);
+        * ``sc``/``mn`` [out, blocks, 8] uint8 -- the 6-bit sub-block
+          scales and mins (``get_scale_min_k4`` unpacked);
+        * ``d``/``dmin`` [out, blocks] float16 -- super-block scale and
+          min scale.
+
+        The weight of element ``l`` of sub-block ``s`` is
+        ``d * sc[s] * q - dmin * mn[s]`` with ``q`` the 4-bit value.
+        """
+        record = self._record(name)
+        if record.type_id != 12:
+            raise ValueError(f"tensor {name!r} is not Q4_K")
+        shape = record.shape
+        if len(shape) != 3:
+            raise ValueError(
+                f"q4k_expert_blocks requires a 3-D tensor, got {shape}"
+            )
+        if shape[2] % _QK_K != 0:
+            raise ValueError(
+                f"expert inner size {shape[2]} is not divisible by {_QK_K}"
+            )
+        if not (0 <= expert < shape[0]):
+            raise ValueError(
+                f"expert {expert} out of range for {name!r} "
+                f"with {shape[0]} experts"
+            )
+        blocks_per_outer = shape[2] // _QK_K
+        byte_start = (
+            self._data_start
+            + record.offset
+            + expert * shape[1] * blocks_per_outer * 144
+        )
+        byte_count = shape[1] * blocks_per_outer * 144
+        raw = self._get_memmap()[byte_start : byte_start + byte_count]
+        blocked = np.asarray(raw).reshape(shape[1], blocks_per_outer, 144)
+        scales = blocked[:, :, 4:16].reshape(-1, 12)
+        sc, mn = _k_quant_scales_min(scales)
+        rows, blocks = shape[1], blocks_per_outer
+        return (
+            torch.from_numpy(np.ascontiguousarray(blocked[:, :, 16:144])),
+            torch.from_numpy(sc.reshape(rows, blocks, 8)),
+            torch.from_numpy(mn.reshape(rows, blocks, 8)),
+            torch.from_numpy(
+                np.ascontiguousarray(blocked[:, :, 0:2])
+                .view(np.float16)
+                .reshape(rows, blocks)
+                .copy()
+            ),
+            torch.from_numpy(
+                np.ascontiguousarray(blocked[:, :, 2:4])
+                .view(np.float16)
+                .reshape(rows, blocks)
+                .copy()
+            ),
+        )
+
     def _load_full_tensor(self, record: _TensorRecord) -> torch.Tensor:
         return self._load_range(record, 0, record.num_elements, record.shape)
 
