@@ -41,12 +41,14 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         max_chunk: int = 512,
         layer_params=None,
         kv_q8_full: bool = False,
+        q4k_experts: bool = False,
     ):
         super().__init__(
             port,
             max_len=max_len,
             layer_params=layer_params,
             kv_q8_full=kv_q8_full,
+            q4k_experts=q4k_experts,
         )
         if max_chunk <= 0:
             raise ValueError("max_chunk must be positive")
@@ -256,6 +258,14 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         weights = chosen_scores / (
             chosen_scores.sum(dim=-1, keepdim=True) + ROUTING_EPSILON
         ) * layout.route_scale
+
+        if port._loader.tensor_type_id(
+            f"blk.{layer}.ffn_gate_up_exps.weight"
+        ) != 8:
+            # Mixed-quant checkpoint: no Q8 grouped GEMM for this layer.
+            # The generic per-expert oracle path is correct but slow;
+            # a Q4_K prefill GEMM is the follow-up optimisation.
+            return port._moe_batched(layer, x)
 
         gu_s, gu_q, dn_s, dn_q = port._q8_expert_blocks(layer)
         gate_up = port._round(

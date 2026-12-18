@@ -81,6 +81,9 @@ class Engine:
             max_chunk=512,
             layer_params=params,
             kv_q8_full=kv_q8_full,
+            q4k_experts=(
+                loader.tensor_type_id("blk.0.ffn_gate_up_exps.weight") == 12
+            ),
         )
         executor = LoopExecutor(
             params,
