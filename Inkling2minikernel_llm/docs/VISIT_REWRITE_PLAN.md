@@ -32,10 +32,14 @@ suites stay green; rollback is per stage (flags).
 2. **Residual round-delta.**  One kernel for
    `round_bf16(residual + ffn_out) - residual` (4 kernels -> 1),
    used in `moe_fn` tails.  Acceptance: bit-identical, >=0.1 ms/step.
-3. **Packed-QKV cat removal.**  Have `loop_executor` write q/k/v
-   streams into the preallocated packed buffer (or extend
-   `fused_qkv_projection_postprocess` to take three pointers).
-   Acceptance: bit-identical, cat count ~112 -> lower.
+3. **Packed-QKV cat removal.**  REJECTED after implementation:
+   writing q/k/v directly into one cached packed buffer (strided
+   views, `q_out/k_out/v_out` params) is bit-identical within a
+   visit but ALIASES retained records -- `AttentionInputs` escapes
+   the visit, so later visits overwrite earlier records
+   (test_loop_executor caught it: 97.9% mismatch).  Per-visit
+   buffers would cost ~500 MB at prefill T=512.  The cat stays.
+   (Gate/router scalar chain: done -- router fusion, `793c0c9`.)
 4. **Gate/router scalar chain.**  Fuse sigmoid+bias+renorm into the
    existing gate kernels; keep `torch.topk` (CUDA tie-breaking is
    implementation-defined and a custom kernel cannot guarantee
