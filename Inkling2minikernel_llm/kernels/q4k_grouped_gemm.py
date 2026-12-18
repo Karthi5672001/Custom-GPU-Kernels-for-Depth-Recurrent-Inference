@@ -138,6 +138,128 @@ def _q4k_static_kernel(
     )
 
 
+@triton.jit
+def _q4k_static_wide_kernel(
+    x_ptr,
+    ids_ptr,
+    qs_ptr,
+    sc_ptr,
+    mn_ptr,
+    d_ptr,
+    dmin_ptr,
+    out_ptr,
+    stride_x_row,
+    stride_id_row,
+    stride_qs_expert,
+    stride_qs_out,
+    stride_sc_expert,
+    stride_sc_out,
+    stride_mn_expert,
+    stride_mn_out,
+    stride_d_expert,
+    stride_d_out,
+    stride_dmin_expert,
+    stride_dmin_out,
+    stride_out_token,
+    stride_out_slot,
+    OUT_DIM: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    NUM_SLOTS: tl.constexpr,
+    BLOCK_OUT: tl.constexpr,
+):
+    # Wide-tile variant: one 128-byte load per row per super-block (the
+    # whole packed nibble span) and one 8-entry load for scales/mins.
+    # Sub-blocks are kept split even/odd instead of interleaved:
+    #   sum_s (q_s * dsc_s - mn_s) x_s
+    # = sum_c [ low(c) * dsc_even(c) * x_even(c) - mn_even(c) x_even(c)
+    #         + high(c) * dsc_odd(c) * x_odd(c) - mn_odd(c) x_odd(c) ]
+    # where chunk c holds sub-blocks 2c (low nibbles) and 2c+1 (high).
+    pid_slot = tl.program_id(axis=0)
+    pid_o = tl.program_id(axis=1)
+
+    token = pid_slot // NUM_SLOTS
+    slot = pid_slot % NUM_SLOTS
+    expert = tl.load(ids_ptr + token * stride_id_row + slot)
+
+    out_offsets = pid_o * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+    out_mask = out_offsets < OUT_DIM
+    lane = tl.arange(0, 32)
+    chunk = tl.arange(0, 4)
+
+    acc = tl.zeros([BLOCK_OUT], dtype=tl.float32)
+    for blk in range(NUM_BLOCKS):
+        d = tl.load(
+            d_ptr
+            + expert * stride_d_expert
+            + out_offsets * stride_d_out
+            + blk,
+            mask=out_mask,
+            other=0.0,
+        ).to(tl.float32)
+        dmin = tl.load(
+            dmin_ptr
+            + expert * stride_dmin_expert
+            + out_offsets * stride_dmin_out
+            + blk,
+            mask=out_mask,
+            other=0.0,
+        ).to(tl.float32)
+        sc = tl.load(
+            sc_ptr
+            + expert * stride_sc_expert
+            + out_offsets[:, None] * stride_sc_out
+            + blk * 8
+            + tl.arange(0, 8)[None, :],
+            mask=out_mask[:, None],
+            other=0,
+        ).to(tl.float32)
+        mn = tl.load(
+            mn_ptr
+            + expert * stride_mn_expert
+            + out_offsets[:, None] * stride_mn_out
+            + blk * 8
+            + tl.arange(0, 8)[None, :],
+            mask=out_mask[:, None],
+            other=0,
+        ).to(tl.float32)
+        sc_even, sc_odd = tl.split(tl.reshape(sc, (BLOCK_OUT, 4, 2)))
+        mn_even, mn_odd = tl.split(tl.reshape(mn, (BLOCK_OUT, 4, 2)))
+        q = tl.load(
+            qs_ptr
+            + expert * stride_qs_expert
+            + out_offsets[:, None] * stride_qs_out
+            + blk * 128
+            + tl.arange(0, 128)[None, :],
+            mask=out_mask[:, None],
+            other=0,
+        )
+        q3 = tl.reshape(q, (BLOCK_OUT, 4, 32))
+        w_low = (q3 & 0xF).to(tl.float32) * (
+            d[:, None] * sc_even
+        )[:, :, None] - (dmin[:, None] * mn_even)[:, :, None]
+        w_high = (q3 >> 4).to(tl.float32) * (
+            d[:, None] * sc_odd
+        )[:, :, None] - (dmin[:, None] * mn_odd)[:, :, None]
+        x_base = x_ptr + token * stride_x_row + blk * 256
+        x_even = tl.load(
+            x_base + chunk[:, None] * 64 + lane[None, :]
+        ).to(tl.float32)
+        x_odd = tl.load(
+            x_base + chunk[:, None] * 64 + 32 + lane[None, :]
+        ).to(tl.float32)
+        acc += tl.sum(tl.sum(w_low * x_even[None, :, :], axis=2), axis=1)
+        acc += tl.sum(tl.sum(w_high * x_odd[None, :, :], axis=2), axis=1)
+
+    tl.store(
+        out_ptr
+        + token * stride_out_token
+        + slot * stride_out_slot
+        + out_offsets,
+        acc,
+        mask=out_mask,
+    )
+
+
 def q4k_grouped_expert_gemm_static(
     x: torch.Tensor,
     expert_ids: torch.Tensor,
@@ -147,6 +269,7 @@ def q4k_grouped_expert_gemm_static(
     d: torch.Tensor,
     dmin: torch.Tensor,
     block_out: int | None = None,
+    wide: bool = True,
 ) -> torch.Tensor:
     """Static-launch grouped Q4_K expert GEMV (see module docstring).
 
@@ -174,7 +297,8 @@ def q4k_grouped_expert_gemm_static(
         num_tokens * num_slots,
         triton.cdiv(out_dim, wide_block_out),
     )
-    _q4k_static_kernel[grid](
+    kernel = _q4k_static_wide_kernel if wide else _q4k_static_kernel
+    kernel[grid](
         x,
         expert_ids,
         qs,
