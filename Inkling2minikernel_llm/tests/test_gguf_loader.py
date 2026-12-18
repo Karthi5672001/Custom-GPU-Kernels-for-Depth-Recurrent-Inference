@@ -168,6 +168,9 @@ def test_loader_shapes_and_names(tmp_path):
     loader = GGUFLoader(_small_synthetic(tmp_path / "small.gguf"))
     assert set(loader.tensor_names) == {"a_f32", "b_q8", "c_bf16"}
     assert loader.tensor_shape("a_f32") == (2, 3)
+    assert loader.tensor_type_id("a_f32") == 0
+    assert loader.tensor_type_id("b_q8") == 8
+    assert loader.tensor_type_id("c_bf16") == 30
     assert loader.has("b_q8")
     assert not loader.has("nope")
 
@@ -293,6 +296,40 @@ def test_k_quant_dequant_matches_llama_cpp_reference(
     # Outer slices decode the same rows from the same block-aligned bytes.
     row = loader.tensor_outer_slice("w", 1, 2)
     torch.testing.assert_close(row, expected[1:2], rtol=0.0, atol=0.0)
+
+
+def _ref_q5_0(block):
+    d = _f16(block[0:2])
+    qh = struct.unpack("<I", block[2:6])[0]
+    qs = block[6:22]
+    out = [0.0] * 32
+    for j in range(16):
+        xh0 = ((qh >> j) << 4) & 0x10
+        xh1 = (qh >> (j + 12)) & 0x10
+        x0 = ((qs[j] & 0x0F) | xh0) - 16
+        x1 = ((qs[j] >> 4) | xh1) - 16
+        out[j] = x0 * d
+        out[j + 16] = x1 * d
+    return out
+
+
+def test_q5_0_dequant_matches_llama_cpp_reference(tmp_path):
+    rng = random.Random(42)
+    blocks = []
+    for _ in range(2):
+        data = bytearray(rng.randrange(256) for _ in range(22))
+        data[0:2] = struct.pack("<e", 0.25)
+        blocks.append(bytes(data))
+    path = _write_gguf(
+        tmp_path / "q5_0.gguf", [("w", (32, 2), 6, b"".join(blocks))]
+    )
+    loader = GGUFLoader(path)
+    expected = torch.tensor(
+        [_ref_q5_0(b) for b in blocks], dtype=torch.float32
+    )
+    torch.testing.assert_close(
+        loader.tensor("w"), expected, rtol=1e-6, atol=0.0
+    )
 
 
 def _msg_query_file(path):

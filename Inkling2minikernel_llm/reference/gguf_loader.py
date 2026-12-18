@@ -1,9 +1,9 @@
 """GGUF tensor loader (headers + on-demand tensor reads).
 
 Reads tensor data by offset without loading the whole checkpoint:
-F32/BF16/F16 tensors are returned as stored; Q8_0 tensors are
-dequantized to FP32 (32-element blocks: fp16 scale + int8 values), and
-the K-quants Q4_K/Q5_K/Q6_K are dequantized from their 256-element
+F32/BF16/F16 tensors are returned as stored; Q8_0 and Q5_0 tensors are
+dequantized to FP32 (32-element blocks: fp16 scale + quants), and the
+K-quants Q4_K/Q5_K/Q6_K are dequantized from their 256-element
 super-blocks (see ``_K_QUANT_TYPES``).
 Tensor shapes are reported in PyTorch order (GGUF dims reversed).
 
@@ -90,6 +90,32 @@ def _dequantize_q8_0(raw: bytes, shape: tuple[int, ...]) -> torch.Tensor:
 
 # K-quant super-block: 256 elements, split into 8 sub-blocks of 32.
 _QK_K = 256
+
+
+def _dequantize_q5_0(raw: bytes, shape: tuple[int, ...]) -> torch.Tensor:
+    count = 1
+    for dim in shape:
+        count *= dim
+    if count % 32 != 0:
+        raise ValueError(
+            f"Q5_0 element count {count} is not divisible by 32"
+        )
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 22)
+    scales = (
+        np.frombuffer(blocks[:, :2].tobytes(), dtype=np.float16)
+        .astype(np.float32)
+    )
+    high = np.frombuffer(blocks[:, 2:6].tobytes(), dtype=np.uint32)
+    quants = blocks[:, 6:22]
+    j = np.arange(16, dtype=np.uint32)
+    xh0 = (((high[:, None] >> j) & 1) << 4).astype(np.int32)
+    xh1 = (((high[:, None] >> (j + 16)) & 1) << 4).astype(np.int32)
+    low = ((quants & 0x0F).astype(np.int32) | xh0) - 16
+    upp = ((quants >> 4).astype(np.int32) | xh1) - 16
+    values = np.empty((blocks.shape[0], 32), dtype=np.float32)
+    values[:, :16] = low * scales[:, None]
+    values[:, 16:] = upp * scales[:, None]
+    return torch.from_numpy(np.ascontiguousarray(values.reshape(shape)))
 
 
 def _k_quant_blocks(
@@ -355,6 +381,10 @@ class GGUFLoader:
         except KeyError as exc:
             raise KeyError(f"tensor {name!r} not in checkpoint") from exc
 
+    def tensor_type_id(self, name: str) -> int:
+        """GGML type id of tensor ``name`` (8 = Q8_0, 12-14 = K-quants)."""
+        return self._record(name).type_id
+
     def tensor(self, name: str) -> torch.Tensor:
         """Load one tensor (Q8_0/K-quants dequantized to FP32), cached."""
         if name in self._cache:
@@ -529,6 +559,16 @@ class GGUFLoader:
                 record, (elem_start // 32) * 34, (count // 32) * 34
             )
             return _dequantize_q8_0(raw, out_shape)
+        if record.type_id == 6:  # Q5_0
+            if elem_start % 32 != 0 or count % 32 != 0:
+                raise ValueError(
+                    "Q5_0 slice start/count must be block-aligned "
+                    "(multiple of 32)"
+                )
+            raw = self._read_bytes(
+                record, (elem_start // 32) * 22, (count // 32) * 22
+            )
+            return _dequantize_q5_0(raw, out_shape)
         if record.type_id in _K_QUANT_TYPES:  # Q4_K / Q5_K / Q6_K
             block_bytes, dequantize = _K_QUANT_TYPES[record.type_id]
             if elem_start % _QK_K != 0 or count % _QK_K != 0:

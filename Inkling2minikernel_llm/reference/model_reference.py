@@ -166,6 +166,11 @@ class InklingModelReference:
         Raises RuntimeError if free VRAM is insufficient (estimated
         from tensor shapes before loading anything).
         """
+        layers = [
+            layer for layer in layers if self._q8_experts_available(layer)
+        ]
+        if not layers:
+            return
         if self._device.type != "cuda":
             raise ValueError(f"{label} requires CUDA")
         self._q8_layer_capacity = max(
@@ -520,8 +525,15 @@ class InklingModelReference:
         down_out = self._round(down_out)
         return self._round((weights.unsqueeze(-1) * down_out).sum(dim=0))
 
+    def _q8_experts_available(self, layer: int) -> bool:
+        """True when both expert tensors are Q8_0 (the Q8 block paths)."""
+        return all(
+            self._loader.tensor_type_id(f"blk.{layer}.{name}.weight") == 8
+            for name in ("ffn_gate_up_exps", "ffn_down_exps")
+        )
+
     def _moe(self, layer: int, x: torch.Tensor) -> torch.Tensor:
-        if x.is_cuda:
+        if x.is_cuda and self._q8_experts_available(layer):
             return self._moe_cuda_single(layer, x)
         layout = self.layout
         router = self._layer_weight(layer, "ffn_gate_inp")
@@ -780,7 +792,11 @@ class InklingModelReference:
             chosen_scores.sum(dim=-1, keepdim=True) + ROUTING_EPSILON
         ) * layout.route_scale
 
-        if x.is_cuda and x.shape[0] >= 32:
+        if (
+            x.is_cuda
+            and x.shape[0] >= 32
+            and self._q8_experts_available(layer)
+        ):
             # Grouped Q8 GEMM path (prefill): resident per-layer blocks,
             # one grouped launch per projection instead of per-expert
             # dequantize+matmul loops.

@@ -28,7 +28,7 @@ import torch  # noqa: E402
 from reference.checkpoint_inspect import inspect_gguf_header  # noqa: E402
 from reference.gguf_loader import GGUFLoader, _K_QUANT_TYPES  # noqa: E402
 
-_SUPPORTED = {"F32", "F16", "BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K"}
+_SUPPORTED = {"F32", "F16", "BF16", "Q8_0", "Q5_0", "Q4_K", "Q5_K", "Q6_K"}
 _K_TYPE_NAMES = {12: "Q4_K", 13: "Q5_K", 14: "Q6_K"}
 
 
