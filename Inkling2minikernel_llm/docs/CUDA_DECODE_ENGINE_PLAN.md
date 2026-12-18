@@ -45,6 +45,24 @@ the token loop except the router topk and sampling:
    points preserved in-register.
 4. **Short conv + residual + round-delta** fused into the MoE epilogue.
 
+## Milestone 1 prototype result (2026-12-18): NOT viable as assembled
+
+Measured on real shapes:
+- The three projection GEMVs (bf16 warp-per-row): q 14.0-19.6 us,
+  k 13.9-20.9 us, v 14.0-20.6 us (run variance); merged k+v in one
+  2048-row GEMV with per-slot x: 13.2 us (exact vs torch modulo the
+  documented x bf16 rounding).
+- But the ASSEMBLED M1 (torch norm prep + GEMVs + Triton clip/V-RMS
+  epilogue) measured **244.5 us vs 56.1 us for the current fused
+  Triton kernel (4.4x slower)**, and the V path mismatched the
+  reference (argmax 508 vs 747).  The projection time is swamped by
+  the surrounding small-op overhead.
+
+Conclusion: replacing the fused kernel piecemeal with CUDA GEMVs does
+not work -- the norm, projection and postprocess must all live INSIDE
+one CUDA kernel (that is the multi-week engineering).  The existing
+fused Triton kernel remains the best T=1 implementation measured.
+
 ## Milestones
 
 | M | Deliverable | Acceptance |
