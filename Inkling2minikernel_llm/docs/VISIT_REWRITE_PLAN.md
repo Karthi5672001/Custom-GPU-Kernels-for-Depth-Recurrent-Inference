@@ -43,6 +43,20 @@ suites stay green; rollback is per stage (flags).
 
 ## Status
 
+- **Same-session A/B (2026-12-18, degraded environment)**: decode
+  19.08 ms/token (52.4 tok/s) default vs 15.20 ms/token (65.8 tok/s)
+  with `INK2_CUDA_GEMV=1` -- the combined CUDA path is certified
+  1.26x faster on decode (clean-session pair: 13.98 vs 11.67 ms =
+  1.20x). Absolute values swing +-25% between sessions with identical
+  code; compare only same-session pairs. llama.cpp baseline on the
+  same workload family: 8.3 ms/token (119-120 tok/s). The goal of
+  meeting it is NOT met.
+- **Stage 1 remainder (stream-norm -> projection -> gate single
+  kernel): not started** -- the norm->projection halves are already
+  fused (`qkv_stream_norm_apply`, `fused_qkv_projection_postprocess`);
+  the remainder is the attention gate and out-projection epilogue.
+  Needs a fresh session with full context.
+
 - **Stage 1 (GEMM-epilogue rounds + fused activation in the decode
   MoE): DONE** (`_moe_decode_static` in `static_decode_adapter.py`,
   `row_weights`/`round_bf16` epilogue on `_q8_static_wide_kernel`).
