@@ -21,6 +21,7 @@ from kernels.q8_grouped_gemm import (
     q8_grouped_expert_gemm_capturable,
     q8_grouped_expert_gemm_capturable_weighted_sum,
 )
+from kernels.q4k_grouped_gemm import q4k_grouped_expert_gemm_capturable
 from kernels.short_conv import short_conv_fused
 from reference.model_reference import (
     ROUTING_EPSILON,
@@ -262,10 +263,36 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         if port._loader.tensor_type_id(
             f"blk.{layer}.ffn_gate_up_exps.weight"
         ) != 8:
-            # Mixed-quant checkpoint: no Q8 grouped GEMM for this layer.
-            # The generic per-expert oracle path is correct but slow;
-            # a Q4_K prefill GEMM is the follow-up optimisation.
-            return port._moe_batched(layer, x)
+            # Mixed-quant checkpoint: Q4_K gate_up from the resident blocks,
+            # Q8-form down (Q5_0 re-expressed exactly) through the existing
+            # weighted-sum kernel.
+            gu = self._q4k_gu_layers.get(layer)
+            dn = self._q8_dn_layers.get(layer)
+            if gu is None or dn is None:
+                raise RuntimeError(
+                    "mixed-quant prefill needs resident expert blocks: "
+                    "build the adapter with q4k_experts=True"
+                )
+            gate_up = port._round(
+                q4k_grouped_expert_gemm_capturable(x, chosen, *gu)
+            )
+            num_tokens, num_slots = chosen.shape
+            flat_activation = moe_activation(
+                gate_up,
+                layout.gate_softcap,
+                layout.up_softcap,
+                round_bf16=(port._rounding_mode == "bf16"),
+            )
+            down_sum = q8_grouped_expert_gemm_capturable_weighted_sum(
+                flat_activation,
+                chosen.reshape(-1, 1),
+                dn[0],
+                dn[1],
+                weights.reshape(-1),
+                out_slots=num_slots,
+                round_bf16=(port._rounding_mode == "bf16"),
+            )
+            return port._round(down_sum)
 
         gu_s, gu_q, dn_s, dn_q = port._q8_expert_blocks(layer)
         gate_up = port._round(
@@ -477,62 +504,6 @@ class GraphedBatchedPrefill:
             pos += count
         return last_row, pos
 
-    def _mixed_quant(self) -> bool:
-        """True when the expert weights are not Q8_0 (no Q8 fast paths)."""
-        return self._port._loader.tensor_type_id(
-            "blk.0.ffn_gate_up_exps.weight"
-        ) != 8
-
-    def _prefill_eager(self, token_ids, last_only: bool) -> torch.Tensor:
-        """Chunked eager prefill for mixed-quant checkpoints.
-
-        The generic MoE oracle does host syncs (``torch.unique``), so it
-        cannot be captured in a CUDA graph; run the schedule eagerly and
-        compute the head exactly like ``_forward_chunk`` does after a
-        replay.  Correct but slow -- a Q4_K prefill GEMM is the
-        follow-up.
-        """
-        port = self._port
-        adapter = self._adapter
-        adapter.reset_sequence()
-        outputs = []
-        for start in range(0, len(token_ids), self._chunk_size):
-            toks = token_ids[start : start + self._chunk_size]
-            count = len(toks)
-            v0 = port.embedding_rows_normed(toks).to(torch.bfloat16)
-            adapter.set_chunk_position(start, count)
-            last_record: list = []
-            prev_callback = self._executor._on_visit
-            self._executor._on_visit = lambda r: last_record.__setitem__(
-                slice(None), [r]
-            )
-            try:
-                bank = self._executor.run_full_schedule(
-                    v0, use_static_bank=True, retain_records=False
-                )[1]
-            finally:
-                self._executor._on_visit = prev_callback
-            is_final = start + count == len(token_ids)
-            if last_only and not is_final:
-                continue
-            final_hidden = (
-                last_record[0].moe.current_sources[:, -1].float()
-                + adapter.last_ffn_out
-            )
-            stack = [bank.v0, *[b for b in bank.completed_blocks[:3]]]
-            final_mix = port._block_mix_batched(
-                stack,
-                final_hidden,
-                port._weight("output_res_query.weight").reshape(1, -1),
-                port.layout.norm_eps,
-            )[:, 0]
-            if last_only:
-                final_mix = final_mix[-1:]
-            outputs.append(port._logits_from_final_batched(final_mix))
-        if last_only:
-            return outputs[-1]
-        return torch.cat(outputs, dim=0)
-
     def prefill(self, token_ids, last_only: bool = False) -> torch.Tensor:
         """Prefill a fresh sequence; returns logits [len, vocab].
 
@@ -553,9 +524,6 @@ class GraphedBatchedPrefill:
         # once cumulative prefill length passes max_len.
         if len(token_ids) > adapter._max_len:
             raise ValueError("sequence exceeds adapter max_len")
-
-        if self._mixed_quant():
-            return self._prefill_eager(token_ids, last_only)
 
         chunks = [
             (start, token_ids[start : start + self._chunk_size])
