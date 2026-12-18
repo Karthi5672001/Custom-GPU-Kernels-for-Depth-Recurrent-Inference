@@ -313,6 +313,31 @@ def _ref_q5_0(block):
     return out
 
 
+def test_q5_0_expert_blocks_as_q8_exact(tmp_path):
+    rng = random.Random(99)
+    rows, blocks, experts = 4, 2, 2
+    data = bytearray()
+    for _ in range(experts * rows * blocks):
+        blk = bytearray(rng.randrange(256) for _ in range(22))
+        blk[0:2] = struct.pack("<e", rng.choice([0.5, 0.25, -0.125]))
+        data += blk
+    path = _write_gguf(
+        tmp_path / "q5_exps.gguf",
+        [("e", (32 * blocks, rows, experts), 6, bytes(data))],
+    )
+    loader = GGUFLoader(path)
+    full = loader.tensor("e")  # [experts, rows, cols] FP32
+
+    for e in range(experts):
+        scales, quants = loader.q5_0_expert_blocks_as_q8("e", e)
+        assert scales.dtype == torch.float16
+        assert quants.dtype == torch.int8
+        manual = quants.float() * scales.float().unsqueeze(-1)
+        torch.testing.assert_close(
+            full[e].reshape(-1), manual.reshape(-1), rtol=0.0, atol=0.0
+        )
+
+
 def test_q5_0_dequant_matches_llama_cpp_reference(tmp_path):
     rng = random.Random(42)
     blocks = []

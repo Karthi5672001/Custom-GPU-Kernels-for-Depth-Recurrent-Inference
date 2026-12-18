@@ -53,7 +53,13 @@ def _make_decoder(loader, port, load_state_from=None, max_len=512,
     params = build_all_layer_params(
         loader, dtype=torch.bfloat16, device="cuda"
     )
-    adapter = StaticDecodeAdapter(port, max_len=max_len)
+    adapter = StaticDecodeAdapter(
+        port,
+        max_len=max_len,
+        q4k_experts=(
+            loader.tensor_type_id("blk.0.ffn_gate_up_exps.weight") == 12
+        ),
+    )
     executor = LoopExecutor(
         params, adapter.attention_fn, adapter.moe_fn, KERNEL_FLAGS
     )

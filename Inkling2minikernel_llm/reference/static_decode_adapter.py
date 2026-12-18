@@ -28,6 +28,7 @@ from kernels.attn_gate import gate_scale_round
 from kernels.decode_attention import decode_attention
 from kernels.kv_q8 import quantize_kv
 from kernels.moe_activation import moe_activation
+from kernels.q4k_grouped_gemm import q4k_grouped_expert_gemm_static
 from kernels.q8_gemv_cuda import bf16_gemv_gated, q8_gemv_cuda
 from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from kernels.q8_head import q8_head_gemv
@@ -59,6 +60,7 @@ class StaticDecodeAdapter:
         max_len: int = 2048,
         layer_params=None,
         kv_q8_full: bool = False,
+        q4k_experts: bool = False,
     ):
         if port._device.type != "cuda":
             raise ValueError("StaticDecodeAdapter requires a CUDA port")
@@ -175,6 +177,13 @@ class StaticDecodeAdapter:
         # GraphedAssembledDecoder per length bucket at capture time;
         # replay does not read this Python attribute.
         self.seq_len = max_len
+        # Mixed-quant expert blocks, indexed by raw expert id (no
+        # per-token gather -> capture-safe).  gate_up stays Q4_K; down is
+        # kept in Q8_0 form (Q8_0 as-is, Q5_0 converted exactly).
+        self._q4k_gu_layers: dict[int, tuple] = {}
+        self._q8_dn_layers: dict[int, tuple] = {}
+        if q4k_experts:
+            self.preload_q4k_expert_blocks()
 
     # -- state management (host-side, outside capture) -------------------
     @property
@@ -594,6 +603,57 @@ class StaticDecodeAdapter:
         )
         return out.unsqueeze(0).to(inputs.current_mix.dtype)
 
+    def preload_q4k_expert_blocks(
+        self, layers: list[int] | None = None
+    ) -> None:
+        """Resident mixed-quant expert blocks for decode (capture-safe).
+
+        ``ffn_gate_up_exps`` stays Q4_K (the dominant weight stream);
+        ``ffn_down_exps`` is put in Q8_0 form -- Q8_0 tensors as-is,
+        Q5_0 converted exactly (``q5 * d`` is ``int8 * fp16``).  Blocks
+        are indexed by the raw expert id, so the decode graph needs no
+        per-token gather or allocation.  ``layers`` limits the preload
+        (default: every layer).
+        """
+        port = self._port
+        loader = port._loader
+        device = port._device
+        num_experts = self._layout.experts
+        for layer in range(self._layout.layers):
+            if layers is not None and layer not in layers:
+                continue
+            gu_name = f"blk.{layer}.ffn_gate_up_exps.weight"
+            if loader.tensor_type_id(gu_name) == 12:
+                parts: list[list[torch.Tensor]] = [[] for _ in range(5)]
+                for e in range(num_experts):
+                    for acc, part in zip(
+                        parts, loader.q4k_expert_blocks(gu_name, e)
+                    ):
+                        acc.append(part)
+                self._q4k_gu_layers[layer] = tuple(
+                    torch.stack(p).to(device) for p in parts
+                )
+            dn_name = f"blk.{layer}.ffn_down_exps.weight"
+            dn_type = loader.tensor_type_id(dn_name)
+            if dn_type == 8:
+                scales, quants = loader.q8_matrix(dn_name, 0, num_experts)
+                _, rows, cols = loader.tensor_shape(dn_name)
+                blocks = cols // 32
+                self._q8_dn_layers[layer] = (
+                    scales.reshape(num_experts, rows, blocks).to(device),
+                    quants.reshape(num_experts, rows, blocks, 32).to(device),
+                )
+            elif dn_type == 6:
+                scale_parts, quant_parts = [], []
+                for e in range(num_experts):
+                    s, q = loader.q5_0_expert_blocks_as_q8(dn_name, e)
+                    scale_parts.append(s)
+                    quant_parts.append(q)
+                self._q8_dn_layers[layer] = (
+                    torch.stack(scale_parts).to(device),
+                    torch.stack(quant_parts).to(device),
+                )
+
     def _moe_decode_static(self, layer: int, x: torch.Tensor) -> torch.Tensor:
         """Single-token MoE with fused activation + weighted down epilogue.
 
@@ -618,44 +678,64 @@ class StaticDecodeAdapter:
             scores, chosen, ROUTING_EPSILON, layout.route_scale
         )
 
-        layer_cached = port._q8_layer_cache.get(layer)
-        if layer_cached is not None:
-            port._q8_layer_cache.move_to_end(layer)
-            port._q8_cache_stats["hits"] += int(chosen.numel())
-            gu_scales, gu_quants, dn_scales, dn_quants = layer_cached
-            gate_up_ids = chosen.unsqueeze(0)
+        gu_type = port._loader.tensor_type_id(
+            f"blk.{layer}.ffn_gate_up_exps.weight"
+        )
+        resident_dn = None
+        if gu_type == 12:
+            # Q4_K gate_up (mixed-quant checkpoint): resident blocks
+            # indexed by raw expert id -- no gather, no allocation,
+            # capture-safe.
+            gu = self._q4k_gu_layers.get(layer)
+            resident_dn = self._q8_dn_layers.get(layer)
+            if gu is None or resident_dn is None:
+                raise RuntimeError(
+                    "Q4_K expert weights need resident blocks: build "
+                    "StaticDecodeAdapter(q4k_experts=True)"
+                )
+            gate_up = q4k_grouped_expert_gemm_static(
+                x.unsqueeze(0), chosen.unsqueeze(0), *gu
+            )[0]
             down_ids = chosen.reshape(-1, 1)
         else:
-            present = torch.unique(chosen, sorted=True)
-            compact_ids = torch.searchsorted(present, chosen)
-            blocks_by_expert = {
-                int(e): port._get_expert_blocks(layer, int(e))
-                for e in present.tolist()
-            }
-            ordered_blocks = [
-                blocks_by_expert[int(e)] for e in present.tolist()
-            ]
-            gu_scales = torch.stack([b[0] for b in ordered_blocks])
-            gu_quants = torch.stack([b[1] for b in ordered_blocks])
-            dn_scales = torch.stack([b[2] for b in ordered_blocks])
-            dn_quants = torch.stack([b[3] for b in ordered_blocks])
-            gate_up_ids = compact_ids.unsqueeze(0)
-            down_ids = compact_ids.reshape(-1, 1)
+            layer_cached = port._q8_layer_cache.get(layer)
+            if layer_cached is not None:
+                port._q8_layer_cache.move_to_end(layer)
+                port._q8_cache_stats["hits"] += int(chosen.numel())
+                gu_scales, gu_quants, dn_scales, dn_quants = layer_cached
+                gate_up_ids = chosen.unsqueeze(0)
+                down_ids = chosen.reshape(-1, 1)
+            else:
+                present = torch.unique(chosen, sorted=True)
+                compact_ids = torch.searchsorted(present, chosen)
+                blocks_by_expert = {
+                    int(e): port._get_expert_blocks(layer, int(e))
+                    for e in present.tolist()
+                }
+                ordered_blocks = [
+                    blocks_by_expert[int(e)] for e in present.tolist()
+                ]
+                gu_scales = torch.stack([b[0] for b in ordered_blocks])
+                gu_quants = torch.stack([b[1] for b in ordered_blocks])
+                dn_scales = torch.stack([b[2] for b in ordered_blocks])
+                dn_quants = torch.stack([b[3] for b in ordered_blocks])
+                gate_up_ids = compact_ids.unsqueeze(0)
+                down_ids = compact_ids.reshape(-1, 1)
 
-        gate_up = None
-        gate_up_cu = q8_gemv_cuda(
-            x.unsqueeze(0),
-            gu_scales,
-            gu_quants,
-            gate_up_ids.reshape(-1),
-            stride_x_row=0,
-        )
-        if gate_up_cu is not None:
-            gate_up = gate_up_cu
-        else:
-            gate_up = q8_grouped_expert_gemm_static(
-                x.unsqueeze(0), gate_up_ids, gu_scales, gu_quants
-            )[0]
+            gate_up = None
+            gate_up_cu = q8_gemv_cuda(
+                x.unsqueeze(0),
+                gu_scales,
+                gu_quants,
+                gate_up_ids.reshape(-1),
+                stride_x_row=0,
+            )
+            if gate_up_cu is not None:
+                gate_up = gate_up_cu
+            else:
+                gate_up = q8_grouped_expert_gemm_static(
+                    x.unsqueeze(0), gate_up_ids, gu_scales, gu_quants
+                )[0]
         gate_up = port._round(gate_up)
         activation = moe_activation(
             gate_up,
@@ -663,27 +743,37 @@ class StaticDecodeAdapter:
             layout.up_softcap,
             round_bf16=(port._rounding_mode == "bf16"),
         )
-        down_out = None
-        down_cu = q8_gemv_cuda(
-            activation,
-            dn_scales,
-            dn_quants,
-            down_ids.reshape(-1),
-            stride_x_row=activation.stride(0),
-            row_weights=weights,
-            round_bf16=(port._rounding_mode == "bf16"),
-        )
-        if down_cu is not None:
-            down_out = down_cu
-        else:
+        if resident_dn is not None:
             down_out = q8_grouped_expert_gemm_static(
                 activation,
                 down_ids,
-                dn_scales,
-                dn_quants,
+                resident_dn[0],
+                resident_dn[1],
                 row_weights=weights,
                 round_bf16=(port._rounding_mode == "bf16"),
             ).reshape(-1, layout.hidden)
+        else:
+            down_out = None
+            down_cu = q8_gemv_cuda(
+                activation,
+                dn_scales,
+                dn_quants,
+                down_ids.reshape(-1),
+                stride_x_row=activation.stride(0),
+                row_weights=weights,
+                round_bf16=(port._rounding_mode == "bf16"),
+            )
+            if down_cu is not None:
+                down_out = down_cu
+            else:
+                down_out = q8_grouped_expert_gemm_static(
+                    activation,
+                    down_ids,
+                    dn_scales,
+                    dn_quants,
+                    row_weights=weights,
+                    round_bf16=(port._rounding_mode == "bf16"),
+                ).reshape(-1, layout.hidden)
         return port._round(down_out.sum(dim=0))
 
     def moe_fn(self, visit, inputs):
@@ -747,6 +837,11 @@ def _load_bf16_head(port: InklingModelReference) -> torch.Tensor:
 _USE_Q8_HEAD = True
 
 
+def _q8_head_available(port: InklingModelReference) -> bool:
+    """Q8 head kernel only when output.weight is Q8_0 (else BF16 head)."""
+    return _USE_Q8_HEAD and port._loader.tensor_type_id("output.weight") == 8
+
+
 def _load_q8_head(port: InklingModelReference):
     """Native Q8_0 head blocks on device (cached on the port)."""
     cached = port._device_cache.get("output.weight.q8")
@@ -767,7 +862,7 @@ def _logits_bf16(port: InklingModelReference, final: torch.Tensor) -> torch.Tens
             final, port._weight("output_norm.weight"), port.layout.norm_eps
         )
     )
-    if _USE_Q8_HEAD:
+    if _q8_head_available(port):
         scales, quants = _load_q8_head(port)
         logits = q8_head_gemv(normed, scales, quants)
     else:
@@ -847,7 +942,7 @@ class GraphedAssembledDecoder:
             port._weight("output_res_query.weight")
             port._weight("output_norm.weight")
             # First-use host->device copies are illegal during capture.
-            if _USE_Q8_HEAD:
+            if _q8_head_available(port):
                 _load_q8_head(port)
             else:
                 _load_bf16_head(port)
