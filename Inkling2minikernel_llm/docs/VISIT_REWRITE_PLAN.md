@@ -118,13 +118,19 @@ single `test_graphed_decode_matches_monolithic_greedy` run:
 | `rel` | capture fails: cudaErrorStreamCaptureUnsupported |
 
 So it is kernel-specific, not site-specific -- and a single-launch
-capture of the SAME kernel in isolation succeeds.  Remaining
-hypotheses for the next session: (a) Triton global-scratch allocation
-in the launcher on first capture-time launch (check
-`global_scratch_size` in the compiled metadata); (b) launcher
-metadata init syncing when the kernel is first launched inside this
-stream; (c) interplay with the surrounding graph pool.  Probe by
-capturing the kernel N times in a loop in isolation (does repetition
-inside one capture fail?), and by checking the compiled kernel's
-scratch requirement.  The gauntlet kernel (`attn_gate.py`) captures
-fine at a nearby site, so a Triton launch per se is legal here.
+capture of the SAME kernel in isolation succeeds.  Follow-up probes
+(2026-12-18): capturing the tau kernel **48 times in one isolated
+capture also succeeds** (gate kernel control likewise), so repetition
+is not the trigger either.  The failure only occurs inside the
+engine's capture region, which points at a launch-time JIT on first
+capture-time launch (e.g. a specialization-key difference between
+the warmup launch and the captured launch -- pointer alignment or a
+scalar-1 specialization -- where the launcher synchronizes to
+compile).  Remaining hypotheses for the next session: (a) dump
+`_tau_round_kernel.device_caches` at capture time to see whether a
+new specialization is compiled exactly then; (b) TRITON_DEBUG=1
+during the failing capture to log the compile; (c) Triton global
+scratch allocation in the launcher (check
+`global_scratch_size` in the compiled metadata).  The gate kernel
+(`attn_gate.py`) captures fine at a nearby site, so a Triton launch
+per se is legal here.
