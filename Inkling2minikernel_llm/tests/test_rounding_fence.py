@@ -136,3 +136,47 @@ def test_fenced_mul_blocks_fma_contraction():
     # The trap is sensitive: an FMA would disagree on most of these inputs.
     fma = torch.addcmul(c, a, b)  # c + a*b, contracted on CUDA
     assert (fma != ref).float().mean().item() > 0.5
+
+
+def test_residual_delta_matches_torch_chain():
+    from kernels.rounding_fence import fenced_residual_delta
+
+    x = _random_f32(1 << 20).to(DEV)
+    r = _random_f32(1 << 20).to(DEV)
+    ref = (r + x.to(torch.bfloat16).float()).to(torch.bfloat16).float() - r
+    _assert_bit_equal(fenced_residual_delta(x, r), ref)
+
+
+def test_residual_delta_adversarial_boundaries():
+    from kernels.rounding_fence import fenced_residual_delta
+
+    x = _bf16_boundary_values().to(DEV)
+    g = torch.Generator().manual_seed(7)
+    r = (
+        torch.randn(x.shape, generator=g)
+        * torch.exp2(torch.randint(-20, 20, x.shape, generator=g).float())
+    ).to(DEV)
+    ref = (r + x.to(torch.bfloat16).float()).to(torch.bfloat16).float() - r
+    _assert_bit_equal(fenced_residual_delta(x, r), ref)
+
+
+def test_residual_delta_consumer_recovers_after_bf16_round():
+    """``round(residual + delta)`` recovers the reference's rounded sum.
+
+    The raw fp32 add ``residual + delta`` is not guaranteed to recover it
+    exactly (measured ~0.4% 1-ulp misses), but the consumer's next bf16
+    rounding point absorbs that: the recovered value is bf16, so a 1-ulp
+    fp32 perturbation cannot cross to another bf16 value.  The only residual
+    difference is the sign of zero (+0.0 vs -0.0), which compares equal.
+    """
+    from kernels.rounding_fence import fenced_residual_delta
+
+    x = _random_f32(1 << 20).to(DEV)
+    r = _random_f32(1 << 20).to(DEV)
+    delta = fenced_residual_delta(x, r)
+    ref = (r + x.to(torch.bfloat16).float()).to(torch.bfloat16).float()
+    recovered = (r + delta).to(torch.bfloat16).float()
+    assert torch.equal(recovered, ref)
+    # The bit-exact statement holds up to the sign of zero.
+    nonzero = ref != 0
+    _assert_bit_equal(recovered[nonzero], ref[nonzero])
