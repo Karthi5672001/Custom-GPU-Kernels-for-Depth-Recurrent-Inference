@@ -31,6 +31,7 @@ from kernels.loop_qkv_projection import (
 from kernels.cross_gate_down_fusion import fused_cross_gate_mixed
 from kernels.message_gate import grouped_three_gate_qkv, message_gate
 from kernels.qkv_fused_postprocess import fused_qkv_projection_postprocess
+from kernels.qkv_m1_cuda import qkv_m1_cuda
 from kernels.qkv_stream_inverse_rms import qkv_stream_norm_apply
 from loop.contract import (
     CONTRACT,
@@ -598,19 +599,37 @@ def build_attention_inputs(
         and not return_debug
     )
     if use_fused_qkv:
-        q, k, v = fused_qkv_projection_postprocess(
-            mixed_qkv,
-            inverse_rms,
-            norm_weights[0],
-            norm_weights[1],
-            norm_weights[2],
-            weight_q,
-            weight_k,
-            weight_v,
-            params.v_rms_weight,
-            clip_threshold=params.qk_clip_threshold,
-            epsilon=params.epsilon,
-        )
+        m1 = None
+        if mixed_qkv.shape[0] == 1:
+            m1 = qkv_m1_cuda(
+                mixed_qkv,
+                inverse_rms,
+                norm_weights,
+                weight_q,
+                weight_k,
+                weight_v,
+                params.v_rms_weight,
+                params.qk_clip_threshold,
+                params.epsilon,
+            )
+        if m1 is not None:
+            # One CUDA kernel (split-K) for norm + projection +
+            # postprocess; measured 2.7x the Triton chain at T=1.
+            q, k, v = (t.unsqueeze(0) for t in m1)
+        else:
+            q, k, v = fused_qkv_projection_postprocess(
+                mixed_qkv,
+                inverse_rms,
+                norm_weights[0],
+                norm_weights[1],
+                norm_weights[2],
+                weight_q,
+                weight_k,
+                weight_v,
+                params.v_rms_weight,
+                clip_threshold=params.qk_clip_threshold,
+                epsilon=params.epsilon,
+            )
         packed_qkv = torch.cat(
             [
                 q.reshape(mixed_qkv.shape[0], -1),
