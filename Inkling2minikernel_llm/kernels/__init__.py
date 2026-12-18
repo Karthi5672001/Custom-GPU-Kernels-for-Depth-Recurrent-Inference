@@ -12,4 +12,5 @@ Each kernel here is validated against an independent PyTorch reference in
 * ``q8_gemv`` / ``q8_grouped_gemm``: Q8_0 expert GEMV and grouped GEMM.
 * ``qkv_fused_postprocess``: fused projection + clip/RMS epilogue.
 * ``decode_attention``: single-token attention with rel bias + sink.
+* ``rounding_fence``: exact inline-PTX rounding points for fusions.
 """
