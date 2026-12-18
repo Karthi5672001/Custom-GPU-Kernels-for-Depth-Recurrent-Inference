@@ -32,6 +32,8 @@ def _short_conv_kernel(
     taps_ptr,
     dyn_ptr,
     out_ptr,
+    res_ptr,
+    delta_ptr,
     stride_x_tok,
     stride_h_row,
     stride_tap_chan,
@@ -39,12 +41,15 @@ def _short_conv_kernel(
     stride_dyn_tok,
     stride_dyn_head,
     stride_out_tok,
+    stride_res_tok,
+    stride_delta_tok,
     CHANNELS: tl.constexpr,
     WIDTH: tl.constexpr,
     HIST_ROWS: tl.constexpr,
     HAS_DYNAMIC: tl.constexpr,
     GROUP: tl.constexpr,
     ROUND_BF16: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
     TERMS_SQRT: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
@@ -100,6 +105,16 @@ def _short_conv_kernel(
     tl.store(
         out_ptr + token * stride_out_tok + cols, result, mask=cmask
     )
+    if HAS_RESIDUAL:
+        # MoE tail: delta = bf16_round(result + residual) - residual,
+        # exactly the caller's round(residual + ffn_out) - residual.
+        res = tl.load(
+            res_ptr + token * stride_res_tok + cols, mask=cmask, other=0.0
+        ).to(tl.float32)
+        delta = (result + res).to(tl.bfloat16).to(tl.float32) - res
+        tl.store(
+            delta_ptr + token * stride_delta_tok + cols, delta, mask=cmask
+        )
 
 
 @triton.jit
@@ -133,13 +148,18 @@ def _short_conv_hist_kernel(
         tl.store(hist_ptr + j * stride_h_row + cols, src, mask=cmask)
 
 
-def short_conv_fused(x, hist, taps, dynamic=None, round_bf16=False):
+def short_conv_fused(x, hist, taps, dynamic=None, round_bf16=False,
+                     residual=None, delta_out=None):
     """Fused short conv over ``x`` [T, C] with history update.
 
     ``hist``: [width-1, C] buffer updated in place to the last
     ``width-1`` window rows.  ``taps``: [C, width] oldest-first.
     ``dynamic``: optional [T, heads, width] per-token tap offsets
     broadcast over channel groups of ``C // heads``.
+    ``residual``/``delta_out``: optional [T, C] FP32 tensors; when
+    given, the kernel also writes
+    ``delta_out = bf16_round(out + residual) - residual`` (the MoE
+    tail's rounding point) in the same launch.
     Returns the rounded output (FP32 when ``round_bf16`` else
     ``x.dtype``), matching the port's ``_round`` epilogue.
     """
@@ -164,6 +184,9 @@ def short_conv_fused(x, hist, taps, dynamic=None, round_bf16=False):
     out = torch.empty((toks, channels), device=x.device, dtype=out_dtype)
     if toks == 0:
         return out
+    has_res = residual is not None
+    if has_res and (delta_out is None or delta_out.shape != residual.shape):
+        raise ValueError("residual needs a matching delta_out [T, C]")
     terms = (2 * width + 1) if dynamic is not None else (width + 1)
     has_dyn = dynamic is not None
     group = channels // dynamic.shape[1] if has_dyn else 1
@@ -174,6 +197,8 @@ def short_conv_fused(x, hist, taps, dynamic=None, round_bf16=False):
         taps,
         dynamic if has_dyn else x,
         out,
+        residual if has_res else x,
+        delta_out if has_res else out,
         x.stride(0),
         hist.stride(0) if hist.ndim == 2 else 1,
         taps.stride(0),
@@ -181,12 +206,15 @@ def short_conv_fused(x, hist, taps, dynamic=None, round_bf16=False):
         dynamic.stride(0) if has_dyn else 0,
         dynamic.stride(1) if has_dyn else 0,
         out.stride(0),
+        residual.stride(0) if has_res else 0,
+        delta_out.stride(0) if has_res else 0,
         CHANNELS=channels,
         WIDTH=width,
         HIST_ROWS=width - 1,
         HAS_DYNAMIC=has_dyn,
         GROUP=group,
         ROUND_BF16=bool(round_bf16),
+        HAS_RESIDUAL=has_res,
         TERMS_SQRT=float(math.sqrt(terms)),
         BLOCK_C=_BLOCK_C,
         num_warps=4,

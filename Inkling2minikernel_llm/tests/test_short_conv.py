@@ -76,6 +76,32 @@ def test_fused_dynamic_taps_and_chaining():
 
 
 @requires_cuda
+def test_fused_residual_delta_exact():
+    # delta_out must equal bf16_round(out + residual) - residual
+    # exactly (the MoE tail's rounding point), in the same launch.
+    channels, width = 2304, 4
+    x = _rand((5, channels), seed=70)
+    hist = _rand((width - 1, channels), seed=71, scale=0.5)
+    taps = _rand((channels, width), seed=72, scale=0.3)
+    residual = _rand((5, channels), seed=73)
+    delta = torch.empty_like(residual)
+    hist_work = hist.clone()
+    out = short_conv_fused(
+        x, hist_work, taps, None, round_bf16=True,
+        residual=residual, delta_out=delta,
+    )
+    expected_delta = (
+        (out + residual).to(torch.bfloat16).float() - residual
+    )
+    torch.testing.assert_close(delta, expected_delta, rtol=0.0, atol=0.0)
+    # And the conv output/history are unchanged vs the no-residual call.
+    hist2 = hist.clone()
+    out_plain = short_conv_fused(x, hist2, taps, None, round_bf16=True)
+    torch.testing.assert_close(out, out_plain, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(hist_work, hist2, rtol=0.0, atol=0.0)
+
+
+@requires_cuda
 def test_fused_single_token_decode_shape():
     channels, width = 2304, 4
     x = _rand((1, channels), seed=50)

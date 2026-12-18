@@ -169,6 +169,7 @@ class StaticDecodeAdapter:
         )
         self._position_counter = 0
         self._proj_stack_cache: dict = {}
+        self._delta_buf: torch.Tensor | None = None
         self.last_ffn_out: torch.Tensor | None = None
         # Visible KV length for decode_attention (<= max_len).  Set by
         # GraphedAssembledDecoder per length bucket at capture time;
@@ -384,7 +385,8 @@ class StaticDecodeAdapter:
             self._proj_stack_cache[(layer, "attn_output_t")] = cached
         return cached
 
-    def _short_conv_static(self, slot, name, x, taps, dynamic=None):
+    def _short_conv_static(self, slot, name, x, taps, dynamic=None,
+                           residual=None, delta_out=None):
         port = self._port
         channels = x.shape[-1]
         hist = self._conv_buf[slot, _CONV_KINDS[name], :, :channels]
@@ -396,6 +398,8 @@ class StaticDecodeAdapter:
             taps,
             dynamic,
             round_bf16=(port._rounding_mode == "bf16"),
+            residual=residual,
+            delta_out=delta_out,
         )
         return out[0]
 
@@ -689,19 +693,27 @@ class StaticDecodeAdapter:
         moe_out = self._moe_decode_static(
             visit.layer_idx, inputs.moe_input[0].float()
         )
+        residual = None
+        if port._rounding_mode == "bf16":
+            residual = inputs.current_sources[:, -1].float()
+            if self._delta_buf is None:
+                self._delta_buf = torch.empty_like(residual)
         ffn_out = self._short_conv_static(
             visit.visit_index,
             "ffn",
             moe_out,
             port._layer_weight(visit.layer_idx, "ffn_post_conv"),
+            residual=residual,
+            delta_out=self._delta_buf,
         )
         self.last_ffn_out = ffn_out
-        ffn_out = ffn_out.unsqueeze(0)
-        if port._rounding_mode == "bf16":
-            residual = inputs.current_sources[:, -1].float()
-            delta = port._round(residual + ffn_out) - residual
+        if residual is not None:
+            # The conv kernel wrote bf16_round(ffn_out + residual)
+            # - residual in the same launch (cached buffer: no
+            # capture-time allocation).
+            delta = self._delta_buf
         else:
-            delta = ffn_out
+            delta = ffn_out.unsqueeze(0)
         if visit.visit_index == self._num_slots - 1:
             self._position_counter += 1
         return delta.to(inputs.moe_input.dtype)
