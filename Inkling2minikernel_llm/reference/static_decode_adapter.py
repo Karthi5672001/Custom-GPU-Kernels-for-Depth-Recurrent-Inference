@@ -28,7 +28,7 @@ from kernels.attn_gate import gate_scale_round
 from kernels.decode_attention import decode_attention
 from kernels.kv_q8 import quantize_kv
 from kernels.moe_activation import moe_activation
-from kernels.q8_gemv_cuda import bf16_gemv_cuda, q8_gemv_cuda
+from kernels.q8_gemv_cuda import q8_gemv_cuda
 from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from kernels.q8_head import q8_head_gemv
 from kernels.router_fusion import router_scores, router_weights
@@ -169,7 +169,6 @@ class StaticDecodeAdapter:
         )
         self._position_counter = 0
         self._proj_stack_cache: dict = {}
-        self._router_bf16_cache: dict = {}
         self.last_ffn_out: torch.Tensor | None = None
         # Visible KV length for decode_attention (<= max_len).  Set by
         # GraphedAssembledDecoder per length bucket at capture time;
@@ -569,17 +568,6 @@ class StaticDecodeAdapter:
         )
         return out.unsqueeze(0).to(inputs.current_mix.dtype)
 
-    def _router_bf16(self, layer: int) -> torch.Tensor:
-        """Cached BF16 router weight (allocated on first use, outside
-        graph capture -- capture warmups run the schedule first)."""
-        cached = self._router_bf16_cache.get(layer)
-        if cached is None:
-            cached = self._port._layer_weight(
-                layer, "ffn_gate_inp"
-            ).to(torch.bfloat16)
-            self._router_bf16_cache[layer] = cached
-        return cached
-
     def _moe_decode_static(self, layer: int, x: torch.Tensor) -> torch.Tensor:
         """Single-token MoE with fused activation + weighted down epilogue.
 
@@ -595,15 +583,10 @@ class StaticDecodeAdapter:
         layout = port.layout
         router = port._layer_weight(layer, "ffn_gate_inp")
         bias = port._weight(f"blk.{layer}.exp_probs_b.bias")
-        router_mm = None
-        router_cu = bf16_gemv_cuda(
-            x.unsqueeze(0), self._router_bf16(layer), stride_x_row=0
-        )
-        if router_cu is not None:
-            router_mm = router_cu[0]
-        else:
-            router_mm = router @ x
-        biased, scores = router_scores(router_mm, bias)
+        # Router stays FP32: its weights are FP32 by design and a
+        # BF16 warp GEMV here changes expert selection (measured
+        # 28-logit divergence), so the bf16 CUDA kernel is NOT used.
+        biased, scores = router_scores(router @ x, bias)
         chosen = torch.topk(biased, layout.experts_per_token).indices
         weights = router_weights(
             scores, chosen, ROUTING_EPSILON, layout.route_scale

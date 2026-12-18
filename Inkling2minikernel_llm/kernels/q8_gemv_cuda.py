@@ -9,10 +9,13 @@ at Triton speed.  ``INK2_CUDA_GEMV=0`` forces it off.
 
 Measured (cold rotating experts, RTX 5090): down-shape 24.0 us vs
 35.4 us Triton (941 vs 637 GB/s); gate-shape par.  Opt-in only
-(``INK2_CUDA_GEMV=1``): exact vs the Triton GEMM (7e-7, reduction
-order) but the different reduction order can flip bf16 near-tie
-greedy tokens vs the oracle, so the oracle-exact decode anchor
-keeps it off by default.
+(``INK2_CUDA_GEMV=1``): its reduction order differs from the Triton
+kernels, and although per call it is exact to one BF16 ulp, that
+amplifies across the 48-visit schedule to ~28 logits end-to-end --
+beyond the project's BF16 tolerance convention -- so it is not the
+default even under the relaxed anchor.  The router must stay FP32
+(its weights are FP32; BF16 rounding there changes expert
+selection, measured 28-logit divergence).
 """
 
 from __future__ import annotations
@@ -35,11 +38,10 @@ _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "q8_gemv_warp.cu
 
 @functools.lru_cache(maxsize=1)
 def _module():
-    # Opt-in: the kernel is exact vs the Triton GEMM (7e-7, reduction
-    # order only) and 1.3-1.65x faster on the GEMV, but its different
-    # reduction order flips bf16 near-tie greedy choices vs the oracle
-    # (measured: 220 vs 68014 at a ~0.06-margin step), so the
-    # oracle-exact decode anchor keeps it off by default.
+    # Opt-in.  Even with the oracle tests relaxed to BF16 tolerance,
+    # this path diverges further end-to-end (one bf16-ulp per visit at
+    # the rounding points amplifies across 48 visits to ~28 logits,
+    # beyond the atol 6.0 convention), so it cannot be the default.
     if os.environ.get("INK2_CUDA_GEMV", "0") != "1":
         return None
     try:
