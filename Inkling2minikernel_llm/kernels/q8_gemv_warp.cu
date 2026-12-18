@@ -146,3 +146,108 @@ torch::Tensor q8_gemv_warp(
         round_bf16 ? 1 : 0);
     return out;
 }
+
+// ---------------------------------------------------------------------
+// BF16 warp-per-row GEMV (projection/router shapes).
+// ---------------------------------------------------------------------
+
+__global__ void bf16_gemv_warp_kernel(
+    const float* __restrict__ x,             // [rows_x, in] fp32
+    const __nv_bfloat16* __restrict__ w,     // [out, in] row-major
+    float* __restrict__ out,                 // [slots, out]
+    int in_dim,
+    int out_dim,
+    int64_t stride_x_row)
+{
+    extern __shared__ float xs[];
+    const int slot = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rows_per_cta = blockDim.x >> 5;
+    const int row = blockIdx.x * rows_per_cta + warp;
+
+    for (int i = threadIdx.x; i < in_dim; i += blockDim.x) {
+        xs[i] = x[slot * stride_x_row + i];
+    }
+    __syncthreads();
+    if (row >= out_dim) {
+        return;
+    }
+
+    const __nv_bfloat16* wrow = w + (int64_t)row * in_dim;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    // 16-byte loads = 8 bf16 values; four chunks in flight.
+    for (int base = lane * 8; base < in_dim; base += 32 * 8 * 4) {
+        const int o0 = base;
+        const int o1 = base + 32 * 8;
+        const int o2 = base + 2 * 32 * 8;
+        const int o3 = base + 3 * 32 * 8;
+        if (o0 + 7 < in_dim) {
+            const int4 v = *reinterpret_cast<const int4*>(wrow + o0);
+            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                a0 += __bfloat162float(p[e].x) * xs[o0 + 2 * e]
+                    + __bfloat162float(p[e].y) * xs[o0 + 2 * e + 1];
+            }
+        }
+        if (o1 + 7 < in_dim) {
+            const int4 v = *reinterpret_cast<const int4*>(wrow + o1);
+            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                a1 += __bfloat162float(p[e].x) * xs[o1 + 2 * e]
+                    + __bfloat162float(p[e].y) * xs[o1 + 2 * e + 1];
+            }
+        }
+        if (o2 + 7 < in_dim) {
+            const int4 v = *reinterpret_cast<const int4*>(wrow + o2);
+            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                a2 += __bfloat162float(p[e].x) * xs[o2 + 2 * e]
+                    + __bfloat162float(p[e].y) * xs[o2 + 2 * e + 1];
+            }
+        }
+        if (o3 + 7 < in_dim) {
+            const int4 v = *reinterpret_cast<const int4*>(wrow + o3);
+            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                a3 += __bfloat162float(p[e].x) * xs[o3 + 2 * e]
+                    + __bfloat162float(p[e].y) * xs[o3 + 2 * e + 1];
+            }
+        }
+    }
+    float acc = (a0 + a1) + (a2 + a3);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    if (lane == 0) {
+        out[slot * out_dim + row] = acc;
+    }
+}
+
+torch::Tensor bf16_gemv_warp(
+    torch::Tensor x,
+    torch::Tensor w,
+    int64_t stride_x_row)
+{
+    const int in_dim = x.size(-1);
+    const int slots = x.size(0);
+    const int out_dim = w.size(0);
+    auto out = torch::empty(
+        {slots, out_dim}, x.options().dtype(torch::kFloat32));
+    const int warps_per_cta = 8;
+    dim3 grid((out_dim + warps_per_cta - 1) / warps_per_cta, slots);
+    const size_t smem = in_dim * sizeof(float);
+    bf16_gemv_warp_kernel<<<grid, 32 * warps_per_cta, smem>>>(
+        x.data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16*>(
+            w.data_ptr<at::BFloat16>()),
+        out.data_ptr<float>(),
+        in_dim,
+        out_dim,
+        stride_x_row);
+    return out;
+}
