@@ -44,7 +44,11 @@ _WARPS8_MAX_TOKENS = 256
 
 
 def _num_warps_for_tokens(num_tokens: int) -> int:
-    return 8 if num_tokens <= _WARPS8_MAX_TOKENS else 4
+    # Nsight: the T=1 kernel is latency-bound (2% SM duty); 16 warps put
+    # more loads in flight (52.8 vs 58.2 us, bit-identical output).
+    if num_tokens <= _WARPS8_MAX_TOKENS:
+        return 16
+    return 4
 
 
 @triton.jit

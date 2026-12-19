@@ -34,7 +34,8 @@ _GATE_DOWN_WIDTH = CONTRACT.gate_down_width
 _MAX_STREAMS = 8
 _BLOCK_CHUNK = 1024
 _BLOCK_K = 256  # Nsight: latency-bound kernel (2% SM duty); wider tiles shorten the dependent-load chain (34.7 vs 39.2 us)
-_NUM_WARPS = 8
+_NUM_WARPS = 16  # Nsight: latency-bound; more warps = more loads in flight (28.5 vs 34.0 us at 8)
+_NUM_STAGES = 3
 
 
 @triton.jit
@@ -201,6 +202,7 @@ def _launch_down(
         EPSILON=float(epsilon),
         RETURN_DEBUG=return_debug,
         num_warps=_NUM_WARPS,
+        num_stages=_NUM_STAGES,
     )
     return z, inv_x, inv_m
 
