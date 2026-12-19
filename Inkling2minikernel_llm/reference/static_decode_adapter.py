@@ -24,7 +24,7 @@ import os
 
 import torch
 
-from kernels.attn_gate import gate_scale_round
+from kernels.attn_out_proj import gate_out_projection
 from kernels.attn_scale import l2_clip, rms_norm
 from kernels.decode_attention import decode_attention
 from kernels.kv_q8 import quantize_kv
@@ -580,9 +580,6 @@ class StaticDecodeAdapter:
             value_scales=kv_value_scales,
         )[0]
 
-        gated = gate_scale_round(
-            context.reshape(heads * dim), gate, dim
-        )
         gated_cu = None
         if cuda_gemv_available():
             # The CUDA kernel wants FP32 operands; skip the casts (two
@@ -595,10 +592,14 @@ class StaticDecodeAdapter:
         if gated_cu is not None:
             attn_projected = gated_cu[0]
         else:
-            # gated is BF16; _proj_r's to(bf16) is then a no-op and the
-            # matmul matches the previous path exactly.
-            attn_projected = self._proj_r(
-                gated, port._layer_weight(layer, "attn_output")
+            # Gate + output projection in one kernel: the sigmoid and the
+            # bf16 rounding point are applied while the projection loads
+            # its input, so the gated vector never round-trips through
+            # HBM (bit-identical to gate_scale_round + bf16 matmul).
+            attn_projected = gate_out_projection(
+                context.reshape(-1),
+                gate.reshape(-1),
+                port._layer_weight(layer, "attn_output"),
             )
         return self._short_conv_static(
             slot,
