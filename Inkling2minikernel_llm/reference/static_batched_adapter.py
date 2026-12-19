@@ -15,6 +15,7 @@ from __future__ import annotations
 import torch
 
 from kernels.decode_attention import decode_attention
+from kernels.kv_q8 import quantize_kv
 from kernels.moe_activation import moe_activation
 from kernels.prefill_attention import prefill_attention
 from kernels.q8_grouped_gemm import (
