@@ -78,6 +78,7 @@ def _q4k_static_kernel(
     NUM_BLOCKS: tl.constexpr,
     NUM_SLOTS: tl.constexpr,
     BLOCK_OUT: tl.constexpr,
+    USE_DOT: tl.constexpr,  # unused: the narrow path stays FP32 FMA
 ):
     pid_slot = tl.program_id(axis=0)
     pid_o = tl.program_id(axis=1)
@@ -188,6 +189,7 @@ def _q4k_static_wide_kernel(
     NUM_BLOCKS: tl.constexpr,
     NUM_SLOTS: tl.constexpr,
     BLOCK_OUT: tl.constexpr,
+    USE_DOT: tl.constexpr,
 ):
     # Wide-tile variant: one 128-byte load per row per super-block (the
     # whole packed nibble span) and one 8-entry load for scales/mins.
@@ -209,6 +211,8 @@ def _q4k_static_wide_kernel(
     chunk = tl.arange(0, 4)
 
     acc = tl.zeros([BLOCK_OUT], dtype=tl.float32)
+    m_offsets = tl.arange(0, 16)
+    acc_dot = tl.zeros([16, BLOCK_OUT], dtype=tl.float32)
     for blk in range(NUM_BLOCKS):
         d = tl.load(
             d_ptr
@@ -269,8 +273,37 @@ def _q4k_static_wide_kernel(
         x_odd = tl.load(
             x_base + chunk[:, None] * 64 + 32 + lane[None, :]
         ).to(tl.float32)
-        acc += tl.sum(tl.sum(w_low * x_even[None, :, :], axis=2), axis=1)
-        acc += tl.sum(tl.sum(w_high * x_odd[None, :, :], axis=2), axis=1)
+        if USE_DOT:
+            # Tensor-core accumulation (M=16 padded): the [BLOCK_OUT, 128]
+            # FP32 product tile never materialises and the MMA replaces
+            # the two dependent tl.sum trees per sub-block pair.
+            m_mask = m_offsets[:, None] == 0
+            x_even_flat = tl.reshape(x_even, (128,)).to(tl.bfloat16)
+            x_odd_flat = tl.reshape(x_odd, (128,)).to(tl.bfloat16)
+            xe = tl.where(m_mask, x_even_flat[None, :], 0.0)
+            xo = tl.where(m_mask, x_odd_flat[None, :], 0.0)
+            acc_dot = tl.dot(
+                xe,
+                tl.trans(
+                    tl.reshape(w_low, (BLOCK_OUT, 128)).to(tl.bfloat16)
+                ),
+                acc_dot,
+            )
+            acc_dot = tl.dot(
+                xo,
+                tl.trans(
+                    tl.reshape(w_high, (BLOCK_OUT, 128)).to(tl.bfloat16)
+                ),
+                acc_dot,
+            )
+        else:
+            acc += tl.sum(tl.sum(w_low * x_even[None, :, :], axis=2), axis=1)
+            acc += tl.sum(tl.sum(w_high * x_odd[None, :, :], axis=2), axis=1)
+
+    if USE_DOT:
+        acc = tl.sum(
+            tl.where(m_offsets[:, None] == 0, acc_dot, 0.0), axis=0
+        )
 
     tl.store(
         out_ptr
@@ -292,12 +325,19 @@ def q4k_grouped_expert_gemm_static(
     dmin: torch.Tensor,
     block_out: int | None = None,
     wide: bool = True,
+    use_dot: bool = False,
 ) -> torch.Tensor:
     """Static-launch grouped Q4_K expert GEMV (see module docstring).
 
     ``x: [T, in]``, ``expert_ids: [T, S]``, ``qs: [E, out, in/256, 128]``
     uint8, ``sc``/``mn``: ``[E, out, in/256, 8]`` uint8, ``d``/``dmin``:
     ``[E, out, in/256]`` FP16.  Returns FP32 ``[T, S, out]``.
+
+    ``use_dot`` swaps the FP32 FMA reduction for a tensor-core MMA
+    (BF16 operands, M=16 padded).  Measured at the decode shape
+    (E=128, 2304x2304, T=1, S=8, rotating experts): 26.1 vs 26.5 us --
+    within noise, so the default stays the FP32 FMA path (bit-closer
+    to the reference).  The dot path is kept for re-measurement.
     """
     _validate_inputs(x, expert_ids, qs, sc, mn, d, dmin)
     num_tokens, in_dim = x.shape
@@ -347,6 +387,7 @@ def q4k_grouped_expert_gemm_static(
         NUM_BLOCKS=num_blocks,
         NUM_SLOTS=num_slots,
         BLOCK_OUT=wide_block_out,
+        USE_DOT=bool(use_dot),
         num_warps=_NUM_WARPS,
     )
     return output

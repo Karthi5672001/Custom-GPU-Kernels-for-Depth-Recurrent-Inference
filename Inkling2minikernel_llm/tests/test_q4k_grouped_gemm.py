@@ -108,6 +108,49 @@ def test_grouped_gemv_bf16_input():
     torch.testing.assert_close(got[0], expected, rtol=1e-4, atol=1e-4)
 
 
+@requires_cuda
+def test_grouped_gemv_dot_path_matches_reference():
+    experts, out, in_dim = 3, 64, 512
+    qs, sc, mn, d, dmin = _rand_blocks(experts, out, in_dim, seed=0)
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(2, in_dim, generator=g).to("cuda")
+    ids = torch.tensor([[0, 2, 1, 2], [1, 1, 0, 2]], dtype=torch.int32).to(
+        "cuda"
+    )
+
+    got = q4k_grouped_expert_gemm_static(
+        x,
+        ids,
+        qs.cuda(),
+        sc.cuda(),
+        mn.cuda(),
+        d.cuda(),
+        dmin.cuda(),
+        use_dot=True,
+    )
+
+    weights = [
+        _dequant_reference(qs[e], sc[e], mn[e], d[e], dmin[e])
+        for e in range(experts)
+    ]
+    x_cpu = x.cpu()
+    # Reference for the MMA path: the same BF16-rounded operands, FP32
+    # accumulation -- isolates accumulation order from operand rounding.
+    expected = torch.stack(
+        [
+            torch.stack(
+                [
+                    weights[int(ids[t, s])].bfloat16().float()
+                    @ x_cpu[t].bfloat16().float()
+                    for s in range(ids.shape[1])
+                ]
+            )
+            for t in range(x.shape[0])
+        ]
+    )
+    torch.testing.assert_close(got.cpu(), expected, rtol=1e-3, atol=1e-3)
+
+
 @pytest.mark.skipif(
     not os.environ.get("INKLING_GGUF_PATH"),
     reason="set INKLING_GGUF_PATH to the real Q4_K_M GGUF to run",
