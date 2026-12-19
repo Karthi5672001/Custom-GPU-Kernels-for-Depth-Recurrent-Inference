@@ -30,7 +30,11 @@ from kernels.kv_q8 import quantize_kv
 from kernels.moe_activation import moe_activation
 from kernels.q4k_grouped_gemm import q4k_grouped_expert_gemm_static
 from kernels.q6k_head import q6k_head_gemv
-from kernels.q8_gemv_cuda import bf16_gemv_gated, q8_gemv_cuda
+from kernels.q8_gemv_cuda import (
+    bf16_gemv_gated,
+    cuda_gemv_available,
+    q8_gemv_cuda,
+)
 from kernels.q8_grouped_gemm_static import q8_grouped_expert_gemm_static
 from kernels.q8_head import q8_head_gemv
 from kernels.router_fusion import router_scores, router_weights
@@ -496,8 +500,9 @@ class StaticDecodeAdapter:
             )
         if "q" in _TAU_SITES:
             q = tau_round(q, tau, out=q)
+            q = q.to(self._kv_dtype)
         else:
-            q = port._round(q * tau)
+            q = self._round_bf16(q * tau)
 
         rel = port._round(
             _l2_clip(
@@ -508,10 +513,13 @@ class StaticDecodeAdapter:
         )
         if "rel" in _TAU_SITES:
             rel = tau_round(rel, tau, out=rel)
+            rel = rel.to(self._kv_dtype)
         else:
-            rel = port._round(rel * tau)
+            rel = self._round_bf16(rel * tau)
 
-        sink = port._round(port._layer_weight(layer, "attn_sink_proj") @ q_in)
+        sink = self._round_bf16(
+            port._layer_weight(layer, "attn_sink_proj") @ q_in
+        )
         gate = segments["attn_gate"]
 
         convolved = []
@@ -530,8 +538,8 @@ class StaticDecodeAdapter:
                 dynamic,
             )
             convolved.append(conv_out.view(kv_heads, dim))
-        k = port._round(_l2_clip(convolved[0], layout.qk_clip))
-        v = port._round(_unweighted_norm(convolved[1], eps))
+        k = self._round_bf16(_l2_clip(convolved[0], layout.qk_clip))
+        v = self._round_bf16(_unweighted_norm(convolved[1], eps))
 
         # Static KV write at the current position (tensor-indexed).
         self._kv_write(slot, k.unsqueeze(1), v.unsqueeze(1), self._pos_buf)
@@ -563,11 +571,15 @@ class StaticDecodeAdapter:
         gated = gate_scale_round(
             context.reshape(heads * dim), gate, dim
         )
-        gated_cu = bf16_gemv_gated(
-            context.reshape(heads * dim).float(),
-            gate.float(),
-            self._out_proj_t(layer),
-        )
+        gated_cu = None
+        if cuda_gemv_available():
+            # The CUDA kernel wants FP32 operands; skip the casts (two
+            # extra kernels per visit) when it is not built.
+            gated_cu = bf16_gemv_gated(
+                context.reshape(heads * dim).float(),
+                gate.float(),
+                self._out_proj_t(layer),
+            )
         if gated_cu is not None:
             attn_projected = gated_cu[0]
         else:
@@ -603,6 +615,16 @@ class StaticDecodeAdapter:
             visit.visit_index, visit.layer_idx, stream_inputs, exec_q=exec_q
         )
         return out.unsqueeze(0).to(inputs.current_mix.dtype)
+
+    def _round_bf16(self, x: torch.Tensor) -> torch.Tensor:
+        """The bf16 rounding point, returning bf16 directly (one cast).
+
+        ``port._round`` materialises bf16 values in FP32; when the next
+        consumer is a bf16 kernel the FP32 copy is a wasted kernel.
+        """
+        if self._port._rounding_mode == "bf16":
+            return x.to(torch.bfloat16)
+        return x
 
     def preload_q4k_expert_blocks(
         self, layers: list[int] | None = None
