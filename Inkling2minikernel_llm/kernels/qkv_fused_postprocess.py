@@ -565,13 +565,18 @@ def fused_qkv_projection_postprocess(
     clip_threshold: float = 22.627416610717773,
     epsilon: float = 1e-6,
     qkv_q4k: tuple[torch.Tensor, ...] | None = None,
+    q_out: torch.Tensor | None = None,
+    k_out: torch.Tensor | None = None,
+    v_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Project the three gated streams and apply packed post-processing.
 
     ``mixed_qkv: [T, 3, 2304]``, ``inverse_rms: [T, 3]`` FP32, per-stream
     norm weights ``[2304]``, weights in mathematical layout
     ``[2304, 3072]`` / ``[2304, 1024]``.  Returns Q ``[T,24,128]``,
-    K ``[T,8,128]``, V ``[T,8,128]`` in the input dtype.
+    K ``[T,8,128]``, V ``[T,8,128]`` in the input dtype.  ``q_out``/
+    ``k_out``/``v_out`` may be preallocated (e.g. views of one packed
+    buffer, which removes the caller's concatenation).
     """
     _validate_inputs(
         mixed_qkv,
@@ -588,17 +593,36 @@ def fused_qkv_projection_postprocess(
     )
 
     num_tokens = mixed_qkv.shape[0]
-    q_out = torch.empty(
+    expected = (
         (num_tokens, _NUM_Q_HEADS, _HEAD_DIM),
-        device=mixed_qkv.device,
-        dtype=mixed_qkv.dtype,
-    )
-    k_out = torch.empty(
         (num_tokens, _NUM_KV_HEADS, _HEAD_DIM),
-        device=mixed_qkv.device,
-        dtype=mixed_qkv.dtype,
+        (num_tokens, _NUM_KV_HEADS, _HEAD_DIM),
     )
-    v_out = torch.empty_like(k_out)
+    for name, given, shape in (
+        ("q_out", q_out, expected[0]),
+        ("k_out", k_out, expected[1]),
+        ("v_out", v_out, expected[2]),
+    ):
+        if given is None:
+            continue
+        if tuple(given.shape) != shape:
+            raise ValueError(f"{name} must have shape {shape}")
+        if given.dtype != mixed_qkv.dtype:
+            raise TypeError(f"{name} must match mixed_qkv dtype")
+        if given.device != mixed_qkv.device:
+            raise ValueError(f"{name} must be on mixed_qkv device")
+    if q_out is None:
+        q_out = torch.empty(
+            expected[0], device=mixed_qkv.device, dtype=mixed_qkv.dtype
+        )
+    if k_out is None:
+        k_out = torch.empty(
+            expected[1], device=mixed_qkv.device, dtype=mixed_qkv.dtype
+        )
+    if v_out is None:
+        v_out = torch.empty(
+            expected[2], device=mixed_qkv.device, dtype=mixed_qkv.dtype
+        )
 
     if v_rms_weight is not None:
         kernel_v_weight = v_rms_weight.contiguous()

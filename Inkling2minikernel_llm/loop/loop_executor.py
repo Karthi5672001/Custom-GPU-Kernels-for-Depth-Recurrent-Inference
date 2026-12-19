@@ -649,8 +649,52 @@ def build_attention_inputs(
             # One CUDA kernel (split-K) for norm + projection +
             # postprocess; measured 2.7x the Triton chain at T=1.
             q, k, v = (t.unsqueeze(0) for t in m1)
+            packed_qkv = torch.cat(
+                [
+                    q.reshape(mixed_qkv.shape[0], -1),
+                    k.reshape(mixed_qkv.shape[0], -1),
+                    v.reshape(mixed_qkv.shape[0], -1),
+                ],
+                dim=1,
+            )
         else:
-            q, k, v = fused_qkv_projection_postprocess(
+            # Write Q/K/V straight into one packed buffer: the kernel
+            # stores through strided views, so the per-visit cat (and its
+            # three temporaries) disappears.
+            num_tokens = mixed_qkv.shape[0]
+            packed_qkv = torch.empty(
+                (
+                    num_tokens,
+                    CONTRACT.q_width + CONTRACT.k_width + CONTRACT.v_width,
+                ),
+                device=mixed_qkv.device,
+                dtype=mixed_qkv.dtype,
+            )
+            packed_width = packed_qkv.shape[1]
+            q = packed_qkv.as_strided(
+                (num_tokens, CONTRACT.num_query_heads, CONTRACT.head_dimension),
+                (packed_width, CONTRACT.head_dimension, 1),
+                0,
+            )
+            k = packed_qkv.as_strided(
+                (
+                    num_tokens,
+                    CONTRACT.num_key_value_heads,
+                    CONTRACT.head_dimension,
+                ),
+                (packed_width, CONTRACT.head_dimension, 1),
+                CONTRACT.q_width,
+            )
+            v = packed_qkv.as_strided(
+                (
+                    num_tokens,
+                    CONTRACT.num_key_value_heads,
+                    CONTRACT.head_dimension,
+                ),
+                (packed_width, CONTRACT.head_dimension, 1),
+                CONTRACT.q_width + CONTRACT.k_width,
+            )
+            fused_qkv_projection_postprocess(
                 mixed_qkv,
                 inverse_rms,
                 norm_weights[0],
@@ -663,15 +707,10 @@ def build_attention_inputs(
                 clip_threshold=params.qk_clip_threshold,
                 epsilon=params.epsilon,
                 qkv_q4k=params.qkv_q4k,
+                q_out=q,
+                k_out=k,
+                v_out=v,
             )
-        packed_qkv = torch.cat(
-            [
-                q.reshape(mixed_qkv.shape[0], -1),
-                k.reshape(mixed_qkv.shape[0], -1),
-                v.reshape(mixed_qkv.shape[0], -1),
-            ],
-            dim=1,
-        )
     else:
         if flags.use_custom_loop_qkv and mixed_qkv.is_cuda:
             packed_qkv = loop_qkv_projection(*qkv_args)
