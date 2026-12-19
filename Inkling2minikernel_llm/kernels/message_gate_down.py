@@ -33,7 +33,7 @@ _GATE_RANK = CONTRACT.gate_rank
 _GATE_DOWN_WIDTH = CONTRACT.gate_down_width
 _MAX_STREAMS = 8
 _BLOCK_CHUNK = 1024
-_BLOCK_K = 128
+_BLOCK_K = 256  # Nsight: latency-bound kernel (2% SM duty); wider tiles shorten the dependent-load chain (34.7 vs 39.2 us)
 _NUM_WARPS = 8
 
 
