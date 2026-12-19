@@ -484,38 +484,42 @@ class StaticDecodeAdapter:
             # here.  Note the fused epilogue already clipped once; when
             # neither clip is active (head norms typically ~11 < 22.6)
             # this is exact.
-            q = port._round(
-                _l2_clip(
-                    exec_q * port._layer_weight(layer, "attn_q_clip"),
-                    layout.qk_clip,
-                )
+            q_raw = _l2_clip(
+                exec_q * port._layer_weight(layer, "attn_q_clip"),
+                layout.qk_clip,
             )
         else:
-            q = port._round(
-                _l2_clip(
-                    segments["attn_q"].view(heads, dim)
-                    * port._layer_weight(layer, "attn_q_clip"),
-                    layout.qk_clip,
-                )
+            q_raw = _l2_clip(
+                segments["attn_q"].view(heads, dim)
+                * port._layer_weight(layer, "attn_q_clip"),
+                layout.qk_clip,
             )
-        if "q" in _TAU_SITES:
-            q = tau_round(q, tau, out=q)
-            q = q.to(self._kv_dtype)
+        if sliding:
+            # Sliding layers: tau is exactly 1, so the rounding point
+            # and the consumer's bf16 cast collapse into one cast.
+            q = self._round_bf16(q_raw)
         else:
-            q = self._round_bf16(q * tau)
+            q = port._round(q_raw)
+            if "q" in _TAU_SITES:
+                q = tau_round(q, tau, out=q)
+                q = q.to(self._kv_dtype)
+            else:
+                q = self._round_bf16(q * tau)
 
-        rel = port._round(
-            _l2_clip(
-                segments["attn_rel"].view(heads, layout.relative_length)
-                * port._layer_weight(layer, "attn_rel_clip"),
-                layout.relative_clip,
-            )
+        rel_raw = _l2_clip(
+            segments["attn_rel"].view(heads, layout.relative_length)
+            * port._layer_weight(layer, "attn_rel_clip"),
+            layout.relative_clip,
         )
-        if "rel" in _TAU_SITES:
-            rel = tau_round(rel, tau, out=rel)
-            rel = rel.to(self._kv_dtype)
+        if sliding:
+            rel = self._round_bf16(rel_raw)
         else:
-            rel = self._round_bf16(rel * tau)
+            rel = port._round(rel_raw)
+            if "rel" in _TAU_SITES:
+                rel = tau_round(rel, tau, out=rel)
+                rel = rel.to(self._kv_dtype)
+            else:
+                rel = self._round_bf16(rel * tau)
 
         sink = self._round_bf16(
             port._layer_weight(layer, "attn_sink_proj") @ q_in
