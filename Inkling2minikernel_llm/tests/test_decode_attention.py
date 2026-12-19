@@ -114,3 +114,51 @@ def test_decode_attention_requires_cuda():
             torch.tensor([3]),
             torch.arange(4),
         )
+
+
+@requires_cuda
+@pytest.mark.parametrize("kv_splits", [1, 4])
+def test_kv_offsets_match_per_sequence_calls(kv_splits):
+    """Batched decode: each token reads only its own KV region."""
+    torch.manual_seed(0)
+    kv_heads, heads, dim, rel_len = 8, 24, 128, 16
+    len_a, len_b = 40, 24
+    block_d = dim
+    keys_a = torch.randn(
+        kv_heads, len_a, dim, device="cuda", dtype=torch.bfloat16
+    )
+    values_a = torch.randn_like(keys_a)
+    keys_b = torch.randn(
+        kv_heads, len_b, dim, device="cuda", dtype=torch.bfloat16
+    )
+    values_b = torch.randn_like(keys_b)
+    keys = torch.cat([keys_a, keys_b], dim=1)
+    values = torch.cat([values_a, values_b], dim=1)
+    key_positions = torch.cat(
+        [torch.arange(len_a), torch.arange(len_b)]
+    ).cuda()
+    q = torch.randn(2, heads, dim, device="cuda", dtype=torch.bfloat16)
+    rel = torch.randn(2, heads, rel_len, device="cuda", dtype=torch.bfloat16)
+    sink = torch.randn(2, heads, device="cuda", dtype=torch.bfloat16)
+    table = torch.randn(1024, rel_len, device="cuda", dtype=torch.bfloat16)
+    qpos = torch.tensor([len_a - 1, len_b - 1], device="cuda")
+    offsets = torch.tensor([0, len_a], dtype=torch.int64, device="cuda")
+    lens = torch.tensor([len_a, len_b], dtype=torch.int64, device="cuda")
+
+    got = decode_attention(
+        q, keys, values, rel, table, sink, qpos, key_positions,
+        sliding=False, window=1024, rounding="bf16", window_skip=False,
+        kv_splits=kv_splits, kv_offsets=offsets, kv_lens=lens,
+    )
+    ref_a = decode_attention(
+        q[0:1], keys_a, values_a, rel[0:1], table, sink[0:1], qpos[0:1],
+        torch.arange(len_a, device="cuda"), sliding=False, window=1024,
+        rounding="bf16", window_skip=False, kv_splits=kv_splits,
+    )
+    ref_b = decode_attention(
+        q[1:2], keys_b, values_b, rel[1:2], table, sink[1:2], qpos[1:2],
+        torch.arange(len_b, device="cuda"), sliding=False, window=1024,
+        rounding="bf16", window_skip=False, kv_splits=kv_splits,
+    )
+    torch.testing.assert_close(got[0], ref_a[0], rtol=0.0, atol=0.0)
+    torch.testing.assert_close(got[1], ref_b[0], rtol=0.0, atol=0.0)

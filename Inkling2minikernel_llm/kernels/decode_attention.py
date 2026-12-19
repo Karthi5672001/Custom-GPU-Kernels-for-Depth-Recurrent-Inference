@@ -40,6 +40,8 @@ def _decode_attention_kernel(
     query_pos_ptr,
     key_pos_ptr,
     out_ptr,
+    kv_offsets_ptr,
+    kv_lens_ptr,
     stride_q_token,
     stride_q_head,
     stride_k_kv,
@@ -71,6 +73,7 @@ def _decode_attention_kernel(
     WINDOW: tl.constexpr,
     WINDOW_SKIP: tl.constexpr,
     ROUND_BF16: tl.constexpr,
+    HAS_KV_OFFSETS: tl.constexpr,
 ):
     token = tl.program_id(axis=0)
     head = tl.program_id(axis=1)
@@ -80,6 +83,20 @@ def _decode_attention_kernel(
     dim_mask = dim_offsets < HEAD_DIM
     q_pos = tl.load(query_pos_ptr + token)
     sink = tl.load(sink_ptr + token * stride_sink_token + head).to(tl.float32)
+
+    # Batched decode: each token reads its own KV region (per-sequence
+    # contiguous slots).  Shifting the base pointers once keeps the rest
+    # of the kernel unchanged; masks still use the in-region index.
+    kv_base = 0
+    kv_len = SEQ_LEN
+    if HAS_KV_OFFSETS:
+        kv_base = tl.load(kv_offsets_ptr + token)
+        kv_len = tl.load(kv_lens_ptr + token)
+    k_ptr = k_ptr + kv_base * stride_k_seq
+    v_ptr = v_ptr + kv_base * stride_v_seq
+    ks_ptr = ks_ptr + kv_base * stride_ks_seq
+    vs_ptr = vs_ptr + kv_base * stride_vs_seq
+    key_pos_ptr = key_pos_ptr + kv_base
 
     q_values = tl.load(
         q_ptr
@@ -117,11 +134,11 @@ def _decode_attention_kernel(
     # Causal end: blocks past the query position are fully masked
     # (distance < 0), so stop there.  Safe for linear and ring buffers
     # (capped at SEQ_LEN).
-    seq_end = tl.minimum(SEQ_LEN, ((q_pos + BLOCK_S) // BLOCK_S) * BLOCK_S)
+    seq_end = tl.minimum(kv_len, ((q_pos + BLOCK_S) // BLOCK_S) * BLOCK_S)
 
     for seq_start in range(first_seq, seq_end, BLOCK_S):
         seq_offsets = seq_start + tl.arange(0, BLOCK_S)
-        seq_mask = seq_offsets < SEQ_LEN
+        seq_mask = seq_offsets < kv_len
         key_pos = tl.load(
             key_pos_ptr + seq_offsets, mask=seq_mask, other=0
         )
@@ -267,6 +284,8 @@ def _decode_attn_split_kernel(
     part_acc_ptr,
     part_m_ptr,
     part_l_ptr,
+    kv_offsets_ptr,
+    kv_lens_ptr,
     stride_q_token,
     stride_q_head,
     stride_k_kv,
@@ -301,6 +320,7 @@ def _decode_attn_split_kernel(
     KV_Q8: tl.constexpr,
     NB: tl.constexpr,
     NB_STORE: tl.constexpr,
+    HAS_KV_OFFSETS: tl.constexpr,
 ):
     # One program per (token, kv_head, split): the GROUP query heads of
     # this kv_head share each loaded K/V tile.  Partials carry no sink
@@ -317,6 +337,18 @@ def _decode_attn_split_kernel(
     grp_offsets = tl.arange(0, BLOCK_G)
     grp_mask = grp_offsets < GROUP
     head_offsets = kv_head * GROUP + grp_offsets
+
+    # Batched decode: shift the KV/position base to this token's region.
+    kv_base = 0
+    kv_len = SEQ_LEN
+    if HAS_KV_OFFSETS:
+        kv_base = tl.load(kv_offsets_ptr + token)
+        kv_len = tl.load(kv_lens_ptr + token)
+    k_ptr = k_ptr + kv_base * stride_k_seq
+    v_ptr = v_ptr + kv_base * stride_v_seq
+    ks_ptr = ks_ptr + kv_base * stride_ks_seq
+    vs_ptr = vs_ptr + kv_base * stride_vs_seq
+    key_pos_ptr = key_pos_ptr + kv_base
 
     q_pos = tl.load(query_pos_ptr + token)
     q_values = tl.load(
@@ -337,11 +369,11 @@ def _decode_attn_split_kernel(
         other=0.0,
     ).to(tl.float32)  # [BLOCK_G, BLOCK_R]
 
-    split_len = (SEQ_LEN + SPLITS - 1) // SPLITS
+    split_len = (kv_len + SPLITS - 1) // SPLITS
     slice_start = split * split_len
-    slice_end = tl.minimum(slice_start + split_len, SEQ_LEN)
+    slice_end = tl.minimum(slice_start + split_len, kv_len)
     causal_end = tl.minimum(
-        SEQ_LEN, ((q_pos + BLOCK_S) // BLOCK_S) * BLOCK_S
+        kv_len, ((q_pos + BLOCK_S) // BLOCK_S) * BLOCK_S
     )
     seq_end = tl.minimum(slice_end, causal_end)
     first_seq = slice_start
@@ -358,7 +390,7 @@ def _decode_attn_split_kernel(
     for seq_start in range(first_seq, seq_end, BLOCK_S):
         seq_offsets = seq_start + tl.arange(0, BLOCK_S)
         seq_mask = (
-            (seq_offsets < SEQ_LEN)
+            (seq_offsets < kv_len)
             & (seq_offsets < slice_end)
             & (seq_offsets >= slice_start)
         )
@@ -602,6 +634,8 @@ def decode_attention(
     key_scales: torch.Tensor | None = None,
     value_scales: torch.Tensor | None = None,
     kv_splits: int | None = None,
+    kv_offsets: torch.Tensor | None = None,
+    kv_lens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Attention for query rows against a KV cache (one slot).
 
@@ -613,6 +647,10 @@ def decode_attention(
     With ``key_scales``/``value_scales`` ([kv_heads, S, ceil(dim/32)]),
     ``keys``/``values`` are int8 Q8_0 quants dequantized in-kernel
     (see ``kernels.kv_q8``); head_dim must be >= 32.
+
+    ``kv_offsets`` (int64 ``[T]``): per-token row offset into the KV
+    storage -- batched decode where each sequence owns a contiguous
+    region (``key_positions`` is then indexed by the same offset).
 
     ``kv_splits=None`` (default) auto-selects split-KV (Flash-Decoding
     style, GQA-packed) for long sequences; ``kv_splits=1`` forces the
@@ -638,6 +676,15 @@ def decode_attention(
     num_tokens, num_heads, head_dim = q.shape
     seq_len = keys.shape[1]
     block_d = triton.next_power_of_2(head_dim)
+    if kv_offsets is not None:
+        if kv_offsets.dtype != torch.int64 or tuple(
+            kv_offsets.shape
+        ) != (num_tokens,):
+            raise ValueError("kv_offsets must be int64 [num_tokens]")
+        if kv_offsets.device != q.device:
+            raise ValueError("kv_offsets must be on q's device")
+        if kv_lens is None or tuple(kv_lens.shape) != (num_tokens,):
+            raise ValueError("kv_lens [num_tokens] is required with kv_offsets")
 
     splits = _resolve_splits(kv_splits, seq_len, sliding=sliding)
     if splits > 1:
@@ -647,7 +694,8 @@ def decode_attention(
             sliding=sliding, window=window, rounding=rounding,
             window_skip=window_skip,
             key_scales=key_scales, value_scales=value_scales,
-            splits=splits, kv_q8=kv_q8,
+            splits=splits, kv_q8=kv_q8, kv_offsets=kv_offsets,
+            kv_lens=kv_lens,
         )
 
     output = torch.empty_like(q)
@@ -664,6 +712,8 @@ def decode_attention(
         query_positions,
         key_positions,
         output,
+        kv_offsets if kv_offsets is not None else keys,
+        kv_lens if kv_lens is not None else keys,
         q.stride(0),
         q.stride(1),
         keys.stride(0),
@@ -695,6 +745,7 @@ def decode_attention(
         WINDOW=int(window),
         WINDOW_SKIP=bool(window_skip),
         ROUND_BF16=rounding == "bf16",
+        HAS_KV_OFFSETS=kv_offsets is not None,
         num_warps=_NUM_WARPS,
     )
     return output
@@ -734,7 +785,8 @@ def _decode_attention_split(
     q, keys, values, rel, rel_table, sink,
     query_positions, key_positions,
     *, sliding, window, rounding, window_skip,
-    key_scales, value_scales, splits, kv_q8,
+    key_scales, value_scales, splits, kv_q8, kv_offsets=None,
+    kv_lens=None,
 ):
     """GQA-packed split-KV decode attention (see kernel docstrings)."""
     num_tokens, num_heads, head_dim = q.shape
@@ -758,6 +810,8 @@ def _decode_attention_split(
         value_scales if kv_q8 else values,
         rel, rel_table, query_positions, key_positions,
         part_acc, part_m, part_l,
+        kv_offsets if kv_offsets is not None else keys,
+        kv_lens if kv_lens is not None else keys,
         q.stride(0), q.stride(1),
         keys.stride(0), keys.stride(1),
         values.stride(0), values.stride(1),
@@ -777,6 +831,7 @@ def _decode_attention_split(
         WINDOW_SKIP=bool(window_skip),
         ROUND_BF16=rounding == "bf16",
         KV_Q8=kv_q8, NB=block_d // 32, NB_STORE=(head_dim + 31) // 32,
+        HAS_KV_OFFSETS=kv_offsets is not None,
         num_warps=_NUM_WARPS,
     )
     output = torch.empty_like(q)
