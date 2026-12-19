@@ -35,7 +35,7 @@ KERNEL_FLAGS = LoopFeatureFlags(
     use_custom_loop_qkv=True,
     use_packed_qkv_postprocess=True,
 )
-GGUF_PATH = r"K:\LM Studio\lmstudio-community\Inkling-2-Mini-GGUF\Inkling-2-Mini-Q8_0.gguf"
+GGUF_PATH = r"K:\LM Studio\lmstudio-community\Inkling-2-Mini-GGUF\Inkling-2-Mini-Q4_K_M.gguf"
 WARM_TOKENS = 128
 MEASURE_TOKENS = 64
 
@@ -61,7 +61,14 @@ def main():
     params = build_all_layer_params(
         loader, dtype=torch.bfloat16, device="cuda"
     )
-    adapter = StaticBatchedAdapter(port, max_len=1024, max_chunk=8)
+    adapter = StaticBatchedAdapter(
+        port,
+        max_len=1024,
+        max_chunk=8,
+        q4k_experts=(loader.tensor_type_id(
+            "blk.0.ffn_gate_up_exps.weight"
+        ) == 12),
+    )
     executor = LoopExecutor(
         params, adapter.attention_fn, adapter.moe_fn, KERNEL_FLAGS
     )
