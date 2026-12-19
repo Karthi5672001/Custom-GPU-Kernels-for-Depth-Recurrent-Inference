@@ -25,6 +25,7 @@ import os
 import torch
 
 from kernels.attn_gate import gate_scale_round
+from kernels.attn_scale import l2_clip, rms_norm
 from kernels.decode_attention import decode_attention
 from kernels.kv_q8 import quantize_kv
 from kernels.moe_activation import moe_activation
@@ -41,12 +42,11 @@ from kernels.router_fusion import router_scores, router_weights
 from kernels.short_conv import short_conv_fused
 from kernels.tau_round import tau_round
 from reference.model_reference import (
+    CLIP_EPSILON,
     ROUTING_EPSILON,
     InklingModelReference,
     _block_mix,
-    _l2_clip,
     _rms_norm,
-    _unweighted_norm,
 )
 
 _CONV_KINDS = {"k": 0, "v": 1, "attn": 2, "ffn": 3}
@@ -477,6 +477,7 @@ class StaticDecodeAdapter:
             ).squeeze(1)
             projected_by_kind = {"k": kv_out[0], "v": kv_out[1]}
 
+        out_bf16 = self._kv_dtype == torch.bfloat16
         if exec_q is not None:
             # Reuse the executor's fused-QKV q projection (identical to
             # the port's _proj output pre-attn_q_clip; verified maxdiff
@@ -484,20 +485,23 @@ class StaticDecodeAdapter:
             # here.  Note the fused epilogue already clipped once; when
             # neither clip is active (head norms typically ~11 < 22.6)
             # this is exact.
-            q_raw = _l2_clip(
-                exec_q * port._layer_weight(layer, "attn_q_clip"),
-                layout.qk_clip,
-            )
+            q_src = exec_q * port._layer_weight(layer, "attn_q_clip")
         else:
-            q_raw = _l2_clip(
+            q_src = (
                 segments["attn_q"].view(heads, dim)
-                * port._layer_weight(layer, "attn_q_clip"),
-                layout.qk_clip,
+                * port._layer_weight(layer, "attn_q_clip")
             )
+        q_raw = l2_clip(
+            q_src,
+            layout.qk_clip,
+            CLIP_EPSILON,
+            out_bf16=sliding and out_bf16,
+        )
         if sliding:
             # Sliding layers: tau is exactly 1, so the rounding point
-            # and the consumer's bf16 cast collapse into one cast.
-            q = self._round_bf16(q_raw)
+            # and the consumer's bf16 cast collapse into one cast
+            # (already done by the fused clip kernel when out_bf16).
+            q = q_raw if out_bf16 else self._round_bf16(q_raw)
         else:
             q = port._round(q_raw)
             if "q" in _TAU_SITES:
@@ -506,13 +510,15 @@ class StaticDecodeAdapter:
             else:
                 q = self._round_bf16(q * tau)
 
-        rel_raw = _l2_clip(
+        rel_raw = l2_clip(
             segments["attn_rel"].view(heads, layout.relative_length)
             * port._layer_weight(layer, "attn_rel_clip"),
             layout.relative_clip,
+            CLIP_EPSILON,
+            out_bf16=sliding and out_bf16,
         )
         if sliding:
-            rel = self._round_bf16(rel_raw)
+            rel = rel_raw if out_bf16 else self._round_bf16(rel_raw)
         else:
             rel = port._round(rel_raw)
             if "rel" in _TAU_SITES:
@@ -542,8 +548,10 @@ class StaticDecodeAdapter:
                 dynamic,
             )
             convolved.append(conv_out.view(kv_heads, dim))
-        k = self._round_bf16(_l2_clip(convolved[0], layout.qk_clip))
-        v = self._round_bf16(_unweighted_norm(convolved[1], eps))
+        k = l2_clip(
+            convolved[0], layout.qk_clip, CLIP_EPSILON, out_bf16=out_bf16
+        )
+        v = rms_norm(convolved[1], eps, out_bf16=out_bf16)
 
         # Static KV write at the current position (tensor-indexed).
         self._kv_write(slot, k.unsqueeze(1), v.unsqueeze(1), self._pos_buf)
