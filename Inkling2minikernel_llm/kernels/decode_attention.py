@@ -24,6 +24,9 @@ _ALLOWED_DTYPES = (
 )
 
 _BLOCK_S = 256  # Nsight: latency-bound sliding kernel; 2x keys per iteration (45.7 vs 51.6 us)
+# Split-KV kernel: 128 keys per iteration (200k: 128/4 warps 0.682 ms vs 256/4
+# warps 3.36 ms; wider tiles spill at long depth).
+_BLOCK_S_SPLIT = 128
 _NUM_WARPS = 4
 
 
@@ -824,7 +827,7 @@ def _decode_attention_split(
         part_m.stride(0), part_m.stride(1),
         HEAD_DIM=head_dim, SEQ_LEN=seq_len, SPLITS=splits,
         GROUP=group, REL_LEN=rel.shape[2], EXTENT=rel_table.shape[0],
-        BLOCK_S=_BLOCK_S, BLOCK_D=block_d,
+        BLOCK_S=_BLOCK_S_SPLIT, BLOCK_D=block_d,
         BLOCK_R=triton.next_power_of_2(rel.shape[2]),
         BLOCK_G=block_g,
         IS_SLIDING=sliding, WINDOW=int(window),
