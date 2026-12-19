@@ -634,26 +634,42 @@ class GGUFLoader:
         blocked = np.asarray(raw).reshape(rows, blocks_per_outer, 144)
         return _split_q4k_blocks(blocked)
 
-    def q5_0_expert_blocks_as_q8(
+    def q5_0_expert_blocks(
         self, name: str, expert: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Q5_0 expert blocks re-expressed as Q8_0, exactly.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Raw Q5_0 blocks for one expert of a 3-D tensor (CPU).
 
-        A Q5_0 value is ``q5 * d`` with ``q5`` an integer in [-16, 15] and
-        ``d`` the fp16 block scale -- so the same block is Q8_0 with
-        ``scale = d`` and ``quant = q5`` (int8), no rounding added.  Lets
-        the Q8 expert kernels consume Q5_0 tensors unchanged.
-
-        Returns ``(scales [out, blocks] FP16, quants [out, blocks, 32]
-        int8)`` on CPU.
+        Returns ``(qs [out, blocks, 16] uint8, qh [out, blocks] uint32,
+        d [out, blocks] float16)``.  Value ``j`` of a 32-block is
+        ``(((qs[j % 16] >> (4 * (j // 16))) & 0xF) | high_bit(j)) - 16) * d``
+        with ``high_bit`` from ``qh`` bit ``j``.
         """
+        blocked = self._q5_0_blocked(name, expert)
+        rows = blocked.shape[0]
+        blocks = blocked.shape[1]
+        return (
+            torch.from_numpy(np.ascontiguousarray(blocked[:, :, 6:22])),
+            torch.from_numpy(
+                np.frombuffer(blocked[:, :, 2:6].tobytes(), dtype=np.uint32)
+                .reshape(rows, blocks)
+                .copy()
+            ),
+            torch.from_numpy(
+                np.ascontiguousarray(blocked[:, :, 0:2])
+                .view(np.float16)
+                .reshape(rows, blocks)
+                .copy()
+            ),
+        )
+
+    def _q5_0_blocked(self, name: str, expert: int) -> np.ndarray:
         record = self._record(name)
         if record.type_id != 6:
             raise ValueError(f"tensor {name!r} is not Q5_0")
         shape = record.shape
         if len(shape) != 3:
             raise ValueError(
-                f"q5_0_expert_blocks_as_q8 requires a 3-D tensor, got {shape}"
+                f"Q5_0 expert access requires a 3-D tensor, got {shape}"
             )
         if not (0 <= expert < shape[0]):
             raise ValueError(
@@ -668,23 +684,39 @@ class GGUFLoader:
         )
         byte_count = shape[1] * blocks_per_outer * 22
         raw = self._get_memmap()[byte_start : byte_start + byte_count]
-        blocked = np.asarray(raw).reshape(shape[1], blocks_per_outer, 22)
+        return np.asarray(raw).reshape(shape[1], blocks_per_outer, 22)
+
+    def q5_0_expert_blocks_as_q8(
+        self, name: str, expert: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Q5_0 expert blocks re-expressed as Q8_0, exactly.
+
+        A Q5_0 value is ``q5 * d`` with ``q5`` an integer in [-16, 15] and
+        ``d`` the fp16 block scale -- so the same block is Q8_0 with
+        ``scale = d`` and ``quant = q5`` (int8), no rounding added.  Lets
+        the Q8 expert kernels consume Q5_0 tensors unchanged.
+
+        Returns ``(scales [out, blocks] FP16, quants [out, blocks, 32]
+        int8)`` on CPU.
+        """
+        blocked = self._q5_0_blocked(name, expert)
+        rows, blocks = blocked.shape[0], blocked.shape[1]
 
         scales = (
             np.ascontiguousarray(blocked[:, :, :2])
             .view(np.float16)
-            .reshape(shape[1], blocks_per_outer)
+            .reshape(rows, blocks)
             .copy()
         )
         high = np.ascontiguousarray(blocked[:, :, 2:6]).view(np.uint32)
-        high = high.reshape(shape[1], blocks_per_outer)
+        high = high.reshape(rows, blocks)
         quants = blocked[:, :, 6:22].astype(np.int32)
         j = np.arange(16, dtype=np.uint32)
         xh0 = (((high[:, :, None] >> j) & 1) << 4).astype(np.int32)
         xh1 = (((high[:, :, None] >> (j + 16)) & 1) << 4).astype(np.int32)
         low = ((quants & 0x0F) | xh0) - 16
         upp = ((quants >> 4) | xh1) - 16
-        values = np.empty((shape[1], blocks_per_outer, 32), dtype=np.int8)
+        values = np.empty((rows, blocks, 32), dtype=np.int8)
         values[:, :, :16] = low
         values[:, :, 16:] = upp
         return (
