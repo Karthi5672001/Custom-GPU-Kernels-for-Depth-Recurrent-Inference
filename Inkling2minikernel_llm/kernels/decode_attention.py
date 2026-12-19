@@ -719,7 +719,11 @@ def _resolve_splits(kv_splits, seq_len: int, sliding: bool = False) -> int:
         return 1
     if seq_len < int(os.environ.get("INK2_SPLIT_MIN_SEQ", "16385")):
         return 1
-    needed = (seq_len + 8191) // 8192
+    # One 4096-key slice per split measured 1.4-1.8x faster than the
+    # old 8192 at every depth (RTX 5090, Q8 KV, BLOCK_S=128, 4 warps):
+    # 20k 4->8 splits 0.332 -> 0.182 ms, 50k 8->16 0.411 -> 0.233,
+    # 100k 16->32 0.412 -> 0.289.
+    needed = (seq_len + 4095) // 4096
     splits = int(os.environ.get("INK2_SPLIT_BASE", "1"))
     while splits < needed:
         splits *= 2
