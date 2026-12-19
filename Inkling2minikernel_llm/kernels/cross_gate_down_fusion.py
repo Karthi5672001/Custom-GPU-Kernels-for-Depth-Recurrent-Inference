@@ -36,7 +36,7 @@ _HIDDEN_SIZE = CONTRACT.hidden_size
 _GATE_RANK = CONTRACT.gate_rank
 _NUM_QKV_STREAMS = 3
 _BLOCK_CHUNK = 256
-_BLOCK_K = 128
+_BLOCK_K = 256  # Nsight: latency-bound (3 CTAs, ~1 us of work in 60 us); wider tiles shorten the dependent-load chain (58.0 vs 61.6 us, bit-identical)
 # Measured crossover (direct kernel timing, RTX 5090): num_warps=8 is
 # faster for T <= 256 (and spill-free, 88 regs) but slower at T >= 384;
 # num_warps=4 (128 regs, 2 minor spills) wins at large T.
