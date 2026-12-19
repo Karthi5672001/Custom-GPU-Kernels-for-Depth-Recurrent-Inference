@@ -199,3 +199,54 @@ def test_prefix_cache_resume_matches_cold():
         del engine
         gc.collect()
         torch.cuda.empty_cache()
+
+
+@requires_cuda
+@requires_gguf
+def test_openai_server_concurrent_requests_batched():
+    """Two simultaneous HTTP requests share batched decode steps."""
+    from scripts.serve_openai import Engine, Handler, serve
+
+    engine = Engine(
+        os.environ["INKLING_GGUF_PATH"], max_len=256, num_sequences=2
+    )
+    server = serve(engine, "127.0.0.1", 0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    results: list = [None, None]
+
+    def post(prompt, index):
+        req = urllib.request.Request(
+            base + "/v1/completions",
+            data=json.dumps(
+                {"prompt": prompt, "max_tokens": 4, "temperature": 0}
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            results[index] = json.loads(resp.read().decode())
+
+    try:
+        workers = [
+            threading.Thread(
+                target=post, args=("The capital of France is", 0)
+            ),
+            threading.Thread(target=post, args=("Once upon a time", 1)),
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=600)
+        assert all(not worker.is_alive() for worker in workers)
+        for obj in results:
+            assert obj is not None
+            assert obj["usage"]["completion_tokens"] == 4
+    finally:
+        server.shutdown()
+        Handler.engine = None
+        del engine
+        gc.collect()
+        torch.cuda.empty_cache()
