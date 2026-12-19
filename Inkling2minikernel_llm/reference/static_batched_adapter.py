@@ -43,6 +43,7 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         layer_params=None,
         kv_q8_full: bool = False,
         q4k_experts: bool = False,
+        num_sequences: int = 1,
     ):
         super().__init__(
             port,
@@ -50,12 +51,28 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
             layer_params=layer_params,
             kv_q8_full=kv_q8_full,
             q4k_experts=q4k_experts,
+            num_sequences=num_sequences,
         )
         if max_chunk <= 0:
             raise ValueError("max_chunk must be positive")
         self._max_chunk = max_chunk
         self._pos_chunk_buf = torch.zeros(
             max_chunk, device=port._device, dtype=torch.int64
+        )
+        self._batch_count = None
+        # Per-region key positions for batched decode (region b owns rows
+        # [b*max_len, (b+1)*max_len) with positions 0..max_len-1).
+        self._key_pos_batched = (
+            torch.arange(self._num_sequences * max_len, device=port._device)
+            % max_len
+        )
+        self._kv_lens_full = torch.full(
+            (self._num_sequences,), max_len, device=port._device,
+            dtype=torch.int64,
+        )
+        self._kv_lens_slide = torch.full(
+            (self._num_sequences,), self._slide_len, device=port._device,
+            dtype=torch.int64,
         )
 
     def set_chunk_position(self, start: int, count: int) -> None:
@@ -71,8 +88,116 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         self._position_counter = start + count
         self._pos_buf.fill_(start + count)
 
+    def set_batch_positions(self, positions: torch.Tensor) -> None:
+        """Per-token positions for the next batched call (decode: [B])."""
+        count = positions.numel()
+        if count > self._max_chunk:
+            raise ValueError(
+                f"batch of {count} exceeds max_chunk {self._max_chunk}"
+            )
+        self._pos_chunk_buf[:count].copy_(positions.to(torch.int64))
+
+    def set_batched_decode(self, count: int | None) -> None:
+        """Enable batched decode for the next call: token i is sequence i.
+
+        Needs ``num_sequences >= count`` and per-token positions
+        (``set_batch_positions``).  ``None`` restores the prefill path.
+        """
+        if count is not None:
+            count = int(count)
+            if not 1 <= count <= self._num_sequences:
+                raise ValueError(
+                    f"batch of {count} needs num_sequences >= {count}"
+                )
+        self._batch_count = count
+
+    def _batch_offsets(self, sliding: bool) -> torch.Tensor:
+        step = self._slide_len if sliding else self._max_len
+        return (
+            torch.arange(self._batch_count, dtype=torch.int64, device=self._port._device)
+            * step
+        )
+
+    def _kv_write_batched(self, slot, keys, values, positions) -> None:
+        """One region per token: keys/values [kv_heads, T, dim], T positions."""
+        sub = self._slot_subidx[slot]
+        count = positions.numel()
+        if self._slot_is_sliding[slot]:
+            for t in range(count):
+                region = slice(t * self._slide_len, (t + 1) * self._slide_len)
+                idx = positions[t : t + 1] % self._slide_len
+                self._keys_slide[sub][:, region].index_copy_(
+                    1, idx, keys[:, t : t + 1].to(self._kv_dtype)
+                )
+                self._values_slide[sub][:, region].index_copy_(
+                    1, idx, values[:, t : t + 1].to(self._kv_dtype)
+                )
+                self._key_pos_slide[sub][region].index_copy_(
+                    0, idx, positions[t : t + 1]
+                )
+        elif self._kv_q8_full:
+            quantize_kv(
+                keys, positions,
+                self._keys_q8_full[sub], self._keys_q8_scale_full[sub],
+                kv_offsets=self._batch_offsets(sliding=False),
+            )
+            quantize_kv(
+                values, positions,
+                self._values_q8_full[sub], self._values_q8_scale_full[sub],
+                kv_offsets=self._batch_offsets(sliding=False),
+            )
+        else:
+            for t in range(count):
+                base = t * self._max_len
+                self._keys_full[sub][:, base + positions[t] : base + positions[t] + 1].copy_(
+                    keys[:, t : t + 1].to(self._kv_dtype)
+                )
+                self._values_full[sub][:, base + positions[t] : base + positions[t] + 1].copy_(
+                    values[:, t : t + 1].to(self._kv_dtype)
+                )
+
+    def _kv_views_batched(self, slot):
+        """Full region storage for a batched-decode attention call."""
+        sub = self._slot_subidx[slot]
+        if self._slot_is_sliding[slot]:
+            return (
+                self._keys_slide[sub],
+                self._values_slide[sub],
+                self._key_pos_slide[sub],
+                None,
+                None,
+            )
+        if self._kv_q8_full:
+            return (
+                self._keys_q8_full[sub],
+                self._values_q8_full[sub],
+                self._key_pos_batched,
+                self._keys_q8_scale_full[sub],
+                self._values_q8_scale_full[sub],
+            )
+        return (
+            self._keys_full[sub],
+            self._values_full[sub],
+            self._key_pos_batched,
+            None,
+            None,
+        )
+
     # -- batched short convolution (mirrors port._short_conv_batched) --
     def _short_conv_batched_static(self, slot, name, x, taps, dynamic=None):
+        port = self._port
+        if self._batch_count is not None:
+            hist = self._conv_buf[
+                slot, _CONV_KINDS[name], :, : x.shape[-1]
+            ]
+            return short_conv_fused(
+                x,
+                hist,
+                taps,
+                dynamic,
+                round_bf16=(port._rounding_mode == "bf16"),
+                hist_seq_stride=self._layout.conv_taps - 1,
+            )
         port = self._port
         hist = self._conv_buf[slot, _CONV_KINDS[name], :, : x.shape[-1]]
         return short_conv_fused(
@@ -194,43 +319,77 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         k = port._round(_l2_clip(convolved[0], layout.qk_clip))
         v = port._round(_unweighted_norm(convolved[1], eps))
 
-        self._kv_write(
-            slot, k.transpose(0, 1), v.transpose(0, 1), positions_row
-        )
-        (
-            kv_keys,
-            kv_values,
-            kv_positions,
-            kv_key_scales,
-            kv_value_scales,
-        ) = self._kv_views(slot)
+        if self._batch_count is not None:
+            # Batched decode: token i is sequence i, each with its own KV
+            # region, conv history region and position.
+            self._kv_write_batched(
+                slot, k.transpose(0, 1), v.transpose(0, 1), positions_row
+            )
+            (
+                kv_keys,
+                kv_values,
+                kv_positions,
+                kv_key_scales,
+                kv_value_scales,
+            ) = self._kv_views_batched(slot)
+            context = decode_attention(
+                q.to(self._kv_dtype),
+                kv_keys,
+                kv_values,
+                rel.to(self._kv_dtype),
+                self._rel_table(layer),
+                sink.to(self._kv_dtype),
+                positions_row,
+                kv_positions,
+                sliding=sliding,
+                window=layout.window,
+                rounding=port._rounding_mode,
+                window_skip=False,
+                key_scales=kv_key_scales,
+                value_scales=kv_value_scales,
+                kv_offsets=self._batch_offsets(sliding),
+                kv_lens=(
+                    self._kv_lens_slide if sliding else self._kv_lens_full
+                )[:count],
+            )
+        else:
+            self._kv_write(
+                slot, k.transpose(0, 1), v.transpose(0, 1), positions_row
+            )
+            (
+                kv_keys,
+                kv_values,
+                kv_positions,
+                kv_key_scales,
+                kv_value_scales,
+            ) = self._kv_views(slot)
 
-        attn_kernel = (
-            prefill_attention if count >= 64 else decode_attention
-        )
-        # Ring readers must not use the in-kernel window skip (seq
-        # indices are modulo window, not absolute positions).
-        extra_kwargs = (
-            {"window_skip": not sliding}
-            if attn_kernel is decode_attention
-            else {}
-        )
-        context = attn_kernel(
-            q.to(self._kv_dtype),
-            kv_keys,
-            kv_values,
-            rel.to(self._kv_dtype),
-            self._rel_table(layer),
-            sink.to(self._kv_dtype),
-            positions_row,
-            kv_positions,
-            sliding=sliding,
-            window=layout.window,
-            rounding=port._rounding_mode,
-            key_scales=kv_key_scales,
-            value_scales=kv_value_scales,
-            **extra_kwargs,
-        )
+            attn_kernel = (
+                prefill_attention if count >= 64 else decode_attention
+            )
+            # Ring readers must not use the in-kernel window skip (seq
+            # indices are modulo window, not absolute positions).
+            extra_kwargs = (
+                {"window_skip": not sliding}
+                if attn_kernel is decode_attention
+                else {}
+            )
+            context = attn_kernel(
+                q.to(self._kv_dtype),
+                kv_keys,
+                kv_values,
+                rel.to(self._kv_dtype),
+                self._rel_table(layer),
+                sink.to(self._kv_dtype),
+                positions_row,
+                kv_positions,
+                sliding=sliding,
+                window=layout.window,
+                rounding=port._rounding_mode,
+                key_scales=kv_key_scales,
+                value_scales=kv_value_scales,
+                **extra_kwargs,
+            )
 
         gated = port._round(
             context.reshape(count, heads * dim) * torch.sigmoid(gate)

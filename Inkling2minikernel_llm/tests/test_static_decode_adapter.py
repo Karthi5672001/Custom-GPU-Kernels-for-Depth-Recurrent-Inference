@@ -289,3 +289,72 @@ def test_multi_sequence_regions_match_solo_runs():
         ):
             torch.testing.assert_close(got[0], ref[0], rtol=0.0, atol=0.0)
             torch.testing.assert_close(got[1], ref[1], rtol=0.0, atol=0.0)
+
+
+@requires_cuda
+@requires_gguf
+def test_batched_decode_row_independence():
+    """B tokens in one call: each row equals its own solo batched call.
+
+    The batched-decode path (per-token KV regions, conv regions and
+    positions) must be row-independent: token 0's result cannot change
+    when token 1 changes, and vice versa.
+    """
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    port = InklingModelReference(loader, device="cuda", rounding="bf16")
+    params = build_all_layer_params(
+        loader, dtype=torch.bfloat16, device="cuda"
+    )
+    from reference.static_batched_adapter import StaticBatchedAdapter
+
+    adapter = StaticBatchedAdapter(
+        port, max_len=256, max_chunk=8, q4k_experts=True, num_sequences=2
+    )
+    adapter.seq_len = 256
+    executor = LoopExecutor(
+        params, adapter.attention_fn, adapter.moe_fn, KERNEL_FLAGS
+    )
+
+    def call(tokens, positions):
+        adapter.reset_sequence()
+        adapter.set_batched_decode(len(tokens))
+        adapter.set_batch_positions(
+            torch.tensor(positions, device="cuda")
+        )
+        v0 = torch.stack(
+            [port.embedding_row_normed(t) for t in tokens]
+        ).to(torch.bfloat16)
+        records, _ = executor.run_full_schedule(
+            v0, use_static_bank=True, retain_records=True
+        )
+        adapter.set_batched_decode(None)
+        return (
+            (
+                records[0].moe.moe_input.clone(),
+                records[0].attention.packed_qkv.clone(),
+            ),
+            (
+                records[-1].moe.moe_input.clone(),
+                records[-1].attention.packed_qkv.clone(),
+            ),
+        )
+
+    # B=2 vs B=1 changes kernel tilings, so exact equality is not the
+    # contract; the bit-exact region proof is
+    # test_multi_sequence_regions_match_solo_runs.  Visit 0 is tight
+    # (measured 1-2 ulp); the 48-visit chain is the documented BF16
+    # chaos class, so the final visit is only checked for direction.
+    pair = call([9707, 13], [5, 9])
+    solo0 = call([9707], [5])
+    solo1_changed = call([1879, 13], [5, 9])
+    for step, cos_min in ((0, 0.9999), (1, 0.99)):
+        for got, ref in (
+            (solo0[step][0][0], pair[step][0][0]),
+            (solo0[step][1][0], pair[step][1][0]),
+            (solo1_changed[step][0][1], pair[step][0][1]),
+            (solo1_changed[step][1][1], pair[step][1][1]),
+        ):
+            cos = torch.nn.functional.cosine_similarity(
+                got.reshape(1, -1), ref.reshape(1, -1)
+            ).item()
+            assert cos > cos_min, (step, cos)
