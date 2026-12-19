@@ -31,7 +31,6 @@ from kernels.kv_q8 import quantize_kv
 from kernels.moe_activation import moe_activation
 from kernels.q4k_grouped_gemm import q4k_grouped_expert_gemm_static
 from kernels.q6k_head import q6k_head_gemv
-from kernels.q50_grouped_gemm import q5_0_grouped_expert_gemm_static
 from kernels.q8_gemv_cuda import (
     bf16_gemv_gated,
     cuda_gemv_available,
@@ -188,7 +187,6 @@ class StaticDecodeAdapter:
         # kept in Q8_0 form (Q8_0 as-is, Q5_0 converted exactly).
         self._q4k_gu_layers: dict[int, tuple] = {}
         self._q8_dn_layers: dict[int, tuple] = {}
-        self._q5_dn_layers: dict[int, tuple] = {}
         if q4k_experts:
             self.preload_q4k_expert_blocks()
 
@@ -646,11 +644,11 @@ class StaticDecodeAdapter:
         """Resident mixed-quant expert blocks for decode (capture-safe).
 
         ``ffn_gate_up_exps`` stays Q4_K (the dominant weight stream);
-        ``ffn_down_exps`` stays native: Q8_0 through the Q8 kernel, Q5_0
-        through the Q5_0 kernel (22/34 of the bytes of the Q8
-        re-expression).  Blocks are indexed by the raw expert id, so the
-        decode graph needs no per-token gather or allocation.  ``layers``
-        limits the preload (default: every layer).
+        ``ffn_down_exps`` is put in Q8_0 form -- Q8_0 tensors as-is,
+        Q5_0 converted exactly (``q5 * d`` is ``int8 * fp16``).  Blocks
+        are indexed by the raw expert id, so the decode graph needs no
+        per-token gather or allocation.  ``layers`` limits the preload
+        (default: every layer).
         """
         port = self._port
         loader = port._loader
@@ -681,14 +679,14 @@ class StaticDecodeAdapter:
                     quants.reshape(num_experts, rows, blocks, 32).to(device),
                 )
             elif dn_type == 6:
-                parts: list[list[torch.Tensor]] = [[] for _ in range(3)]
+                scale_parts, quant_parts = [], []
                 for e in range(num_experts):
-                    for acc, part in zip(
-                        parts, loader.q5_0_expert_blocks(dn_name, e)
-                    ):
-                        acc.append(part)
-                self._q5_dn_layers[layer] = tuple(
-                    torch.stack(p).to(device) for p in parts
+                    s, q = loader.q5_0_expert_blocks_as_q8(dn_name, e)
+                    scale_parts.append(s)
+                    quant_parts.append(q)
+                self._q8_dn_layers[layer] = (
+                    torch.stack(scale_parts).to(device),
+                    torch.stack(quant_parts).to(device),
                 )
 
     def _moe_decode_static(self, layer: int, x: torch.Tensor) -> torch.Tensor:
@@ -719,15 +717,13 @@ class StaticDecodeAdapter:
             f"blk.{layer}.ffn_gate_up_exps.weight"
         )
         resident_dn = None
-        resident_q5 = None
         if gu_type == 12:
             # Q4_K gate_up (mixed-quant checkpoint): resident blocks
             # indexed by raw expert id -- no gather, no allocation,
             # capture-safe.
             gu = self._q4k_gu_layers.get(layer)
             resident_dn = self._q8_dn_layers.get(layer)
-            resident_q5 = self._q5_dn_layers.get(layer)
-            if gu is None or (resident_dn is None and resident_q5 is None):
+            if gu is None or resident_dn is None:
                 raise RuntimeError(
                     "Q4_K expert weights need resident blocks: build "
                     "StaticDecodeAdapter(q4k_experts=True)"
@@ -788,17 +784,6 @@ class StaticDecodeAdapter:
                 down_ids,
                 resident_dn[0],
                 resident_dn[1],
-                row_weights=weights,
-                round_bf16=(port._rounding_mode == "bf16"),
-            ).reshape(-1, layout.hidden)
-        elif resident_q5 is not None:
-            # Native Q5_0 blocks: 22/34 of the Q8 re-expression's bytes.
-            down_out = q5_0_grouped_expert_gemm_static(
-                activation,
-                down_ids,
-                resident_q5[0],
-                resident_q5[1],
-                resident_q5[2],
                 row_weights=weights,
                 round_bf16=(port._rounding_mode == "bf16"),
             ).reshape(-1, layout.hidden)
