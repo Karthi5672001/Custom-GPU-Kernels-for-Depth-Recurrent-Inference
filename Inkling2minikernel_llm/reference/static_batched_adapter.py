@@ -189,7 +189,10 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
         port = self._port
         if self._batch_count is not None:
             hist = self._conv_buf[
-                slot, _CONV_KINDS[name], :, : x.shape[-1]
+                slot,
+                _CONV_KINDS[name],
+                : self._batch_count * (self._layout.conv_taps - 1),
+                : x.shape[-1],
             ]
             return short_conv_fused(
                 x,
