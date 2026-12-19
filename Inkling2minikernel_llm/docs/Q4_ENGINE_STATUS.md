@@ -26,7 +26,8 @@ The Q8_0 checkpoint was deleted; the engine now targets the Q4_K_M GGUF.
   opt-in CUDA kernels rebuilt (item 5): **10.70 ms (93.4 tok/s)**.
   After the item-1 consolidation slices (cast cleanup, identity-tau
   skip, fused L2-clip/RMS kernel): **11.66 ms median (85.7 tok/s)**
-  default, kernel time 11.01 ms/step (down from 13.66, -19%).
+  default, kernel time 11.01 ms/step (down from 13.66, -19%); with the
+  opt-in CUDA kernels on top: **9.93 ms (100.7 tok/s)**.
   llama.cpp on the same Q4 file measures 128 tok/s at ~4.7k but 95.3
   at 100k (its KV grows), while ours stays flat (~12.9 ms at 100k), so
   at long context the two are at parity and at short context
