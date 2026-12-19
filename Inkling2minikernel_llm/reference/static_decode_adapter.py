@@ -1047,7 +1047,7 @@ class GraphedAssembledDecoder:
         graph, ffn_ref, records, bank = self._graphs[bucket]
         self._adapter.last_ffn_out = ffn_ref
         v0 = (
-            port.embedding_row_normed(token_id)
+            port.embedding_row_normed_device(token_id)
             .unsqueeze(0)
             .to(dtype=torch.bfloat16)
         )
