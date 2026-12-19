@@ -235,6 +235,47 @@ class StaticDecodeAdapter:
         self._seq_index = int(index)
         self.set_position(self._seq_positions[index])
 
+    def reset_region(self, index: int) -> None:
+        """Zero one sequence's KV/ring/conv region and its position."""
+        if not 0 <= index < self._num_sequences:
+            raise ValueError(
+                f"sequence {index} out of range for {self._num_sequences}"
+            )
+        base = index * self._max_len
+        slide = index * self._slide_len
+        taps = self._layout.conv_taps - 1
+        conv = index * taps
+        span = slice(base, base + self._max_len)
+        if self._kv_q8_full:
+            self._keys_q8_full[:, :, span].zero_()
+            self._values_q8_full[:, :, span].zero_()
+            self._keys_q8_scale_full[:, :, span].zero_()
+            self._values_q8_scale_full[:, :, span].zero_()
+        else:
+            self._keys_full[:, :, span].zero_()
+            self._values_full[:, :, span].zero_()
+        ring = slice(slide, slide + self._slide_len)
+        self._keys_slide[:, :, ring].zero_()
+        self._values_slide[:, :, ring].zero_()
+        self._key_pos_slide[:, ring].fill_(-1_000_000_000)
+        self._conv_buf[:, :, conv : conv + taps].zero_()
+        self._seq_positions[index] = 0
+
+    def sequence_positions(self) -> list[int]:
+        """Per-sequence next positions (the active one is atomic)."""
+        positions = list(self._seq_positions)
+        positions[self._seq_index] = self._position_counter
+        return positions
+
+    def set_sequence_positions(self, positions) -> None:
+        """Overwrite all per-sequence positions (scheduler bookkeeping)."""
+        if len(positions) != self._num_sequences:
+            raise ValueError(
+                f"need {self._num_sequences} positions, got {len(positions)}"
+            )
+        self._seq_positions = [int(p) for p in positions]
+        self.set_position(self._seq_positions[self._seq_index])
+
     def reset_sequence(self) -> None:
         if self._kv_q8_full:
             self._keys_q8_full.zero_()

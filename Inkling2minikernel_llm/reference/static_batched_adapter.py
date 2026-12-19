@@ -199,7 +199,13 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
                 hist_seq_stride=self._layout.conv_taps - 1,
             )
         port = self._port
-        hist = self._conv_buf[slot, _CONV_KINDS[name], :, : x.shape[-1]]
+        hist = self._conv_buf[
+            slot,
+            _CONV_KINDS[name],
+            self._conv_base : self._conv_base
+            + (self._layout.conv_taps - 1),
+            : x.shape[-1],
+        ]
         return short_conv_fused(
             x,
             hist,
