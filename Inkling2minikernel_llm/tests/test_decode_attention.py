@@ -162,3 +162,66 @@ def test_kv_offsets_match_per_sequence_calls(kv_splits):
     )
     torch.testing.assert_close(got[0], ref_a[0], rtol=0.0, atol=0.0)
     torch.testing.assert_close(got[1], ref_b[0], rtol=0.0, atol=0.0)
+
+
+@requires_cuda
+@pytest.mark.parametrize("kv_splits", [1, 4])
+def test_kv_offsets_match_per_sequence_calls_q8(kv_splits):
+    """Batched decode regions are exact for Q8_0 KV as well."""
+    from kernels.kv_q8 import quantize_kv
+
+    torch.manual_seed(0)
+    kv_heads, heads, dim, rel_len = 8, 24, 128, 16
+    len_a, len_b = 40, 24
+    keys_a = torch.randn(
+        kv_heads, len_a, dim, device="cuda", dtype=torch.bfloat16
+    )
+    values_a = torch.randn_like(keys_a)
+    keys_b = torch.randn(
+        kv_heads, len_b, dim, device="cuda", dtype=torch.bfloat16
+    )
+    values_b = torch.randn_like(keys_b)
+    keys = torch.cat([keys_a, keys_b], dim=1)
+    values = torch.cat([values_a, values_b], dim=1)
+    kq = torch.zeros(keys.shape, dtype=torch.int8, device="cuda")
+    vq = torch.zeros_like(kq)
+    ks = torch.zeros(kv_heads, keys.shape[1], dim // 32, device="cuda")
+    vs = torch.zeros_like(ks)
+    pos_all = torch.arange(keys.shape[1], device="cuda")
+    quantize_kv(keys, pos_all, kq, ks)
+    quantize_kv(values, pos_all, vq, vs)
+    key_positions = torch.cat(
+        [torch.arange(len_a), torch.arange(len_b)]
+    ).cuda()
+    q = torch.randn(2, heads, dim, device="cuda", dtype=torch.bfloat16)
+    rel = torch.randn(2, heads, rel_len, device="cuda", dtype=torch.bfloat16)
+    sink = torch.randn(2, heads, device="cuda", dtype=torch.bfloat16)
+    table = torch.randn(1024, rel_len, device="cuda", dtype=torch.bfloat16)
+    qpos = torch.tensor([len_a - 1, len_b - 1], device="cuda")
+    offsets = torch.tensor([0, len_a], dtype=torch.int64, device="cuda")
+    lens = torch.tensor([len_a, len_b], dtype=torch.int64, device="cuda")
+
+    got = decode_attention(
+        q, kq, vq, rel, table, sink, qpos, key_positions,
+        sliding=False, window=1024, rounding="bf16", window_skip=False,
+        key_scales=ks, value_scales=vs, kv_splits=kv_splits,
+        kv_offsets=offsets, kv_lens=lens,
+    )
+    for row, (kt, vt, ktgt) in enumerate(
+        ((keys_a, values_a, kq[:, :len_a]), (keys_b, values_b, kq[:, len_a:]))
+    ):
+        kq_s = torch.zeros(kt.shape, dtype=torch.int8, device="cuda")
+        vq_s = torch.zeros_like(kq_s)
+        ks_s = torch.zeros(kv_heads, kt.shape[1], dim // 32, device="cuda")
+        vs_s = torch.zeros_like(ks_s)
+        pos_s = torch.arange(kt.shape[1], device="cuda")
+        quantize_kv(kt, pos_s, kq_s, ks_s)
+        quantize_kv(vt, pos_s, vq_s, vs_s)
+        ref = decode_attention(
+            q[row : row + 1], kq_s, vq_s, rel[row : row + 1], table,
+            sink[row : row + 1], qpos[row : row + 1],
+            torch.arange(kt.shape[1], device="cuda"),
+            sliding=False, window=1024, rounding="bf16", window_skip=False,
+            key_scales=ks_s, value_scales=vs_s, kv_splits=kv_splits,
+        )
+        torch.testing.assert_close(got[row], ref[0], rtol=0.0, atol=0.0)
