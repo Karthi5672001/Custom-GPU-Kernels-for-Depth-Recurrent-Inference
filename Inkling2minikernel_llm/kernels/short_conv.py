@@ -43,6 +43,7 @@ def _short_conv_kernel(
     stride_out_tok,
     stride_res_tok,
     stride_delta_tok,
+    hist_seq_stride,
     CHANNELS: tl.constexpr,
     WIDTH: tl.constexpr,
     HIST_ROWS: tl.constexpr,
@@ -52,6 +53,7 @@ def _short_conv_kernel(
     HAS_RESIDUAL: tl.constexpr,
     TERMS_SQRT: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    BATCHED_SEQ: tl.constexpr,
 ):
     token = tl.program_id(axis=0)
     c_block = tl.program_id(axis=1)
@@ -64,17 +66,26 @@ def _short_conv_kernel(
     acc = tl.zeros([BLOCK_C], dtype=tl.float32)
 
     for lag in tl.static_range(WIDTH):
-        w = (WIDTH - 1 - lag) + token
+        if BATCHED_SEQ:
+            # Each token owns a full history region: its window is
+            # [own history rows][own x row], so the token does not shift w.
+            w = WIDTH - 1 - lag
+        else:
+            w = (WIDTH - 1 - lag) + token
         if lag == 0:
             src = x_vals
         else:
             hist_vals = tl.load(
-                hist_ptr + w * stride_h_row + cols,
+                hist_ptr + (token * hist_seq_stride + w) * stride_h_row + cols,
                 mask=cmask & (w < HIST_ROWS),
                 other=0.0,
             ).to(tl.float32)
+            if BATCHED_SEQ:
+                x_row = token
+            else:
+                x_row = w - HIST_ROWS
             x_src = tl.load(
-                x_ptr + (w - HIST_ROWS) * stride_x_tok + cols,
+                x_ptr + x_row * stride_x_tok + cols,
                 mask=cmask & (w >= HIST_ROWS),
                 other=0.0,
             ).to(tl.float32)
@@ -118,6 +129,32 @@ def _short_conv_kernel(
 
 
 @triton.jit
+def _short_conv_hist_seq_kernel(
+    hist_ptr,
+    x_ptr,
+    stride_h_row,
+    stride_x_tok,
+    hist_seq_stride,
+    CHANNELS: tl.constexpr,
+    HIST_ROWS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    # Batched decode: one token per sequence, so each sequence's history
+    # region shifts by exactly one row (the existing kernel shifts a whole
+    # multi-token window of one sequence).
+    token = tl.program_id(axis=0)
+    c_block = tl.program_id(axis=1)
+    cols = c_block * BLOCK_C + tl.arange(0, BLOCK_C)
+    cmask = cols < CHANNELS
+    base = hist_ptr + token * hist_seq_stride * stride_h_row
+    for j in tl.static_range(HIST_ROWS - 1):
+        value = tl.load(base + (j + 1) * stride_h_row + cols, mask=cmask)
+        tl.store(base + j * stride_h_row + cols, value, mask=cmask)
+    last = tl.load(x_ptr + token * stride_x_tok + cols, mask=cmask)
+    tl.store(base + (HIST_ROWS - 1) * stride_h_row + cols, last, mask=cmask)
+
+
+@triton.jit
 def _short_conv_hist_kernel(
     hist_ptr,
     x_ptr,
@@ -149,7 +186,7 @@ def _short_conv_hist_kernel(
 
 
 def short_conv_fused(x, hist, taps, dynamic=None, round_bf16=False,
-                     residual=None, delta_out=None):
+                     residual=None, delta_out=None, hist_seq_stride=0):
     """Fused short conv over ``x`` [T, C] with history update.
 
     ``hist``: [width-1, C] buffer updated in place to the last
@@ -160,6 +197,9 @@ def short_conv_fused(x, hist, taps, dynamic=None, round_bf16=False,
     given, the kernel also writes
     ``delta_out = bf16_round(out + residual) - residual`` (the MoE
     tail's rounding point) in the same launch.
+    ``hist_seq_stride``: rows of history per token (> 0 = batched decode:
+    each token owns its own history region and the update shifts each
+    region by one row).
     Returns the rounded output (FP32 when ``round_bf16`` else
     ``x.dtype``), matching the port's ``_round`` epilogue.
     """
@@ -169,7 +209,13 @@ def short_conv_fused(x, hist, taps, dynamic=None, round_bf16=False,
     if taps.ndim != 2 or taps.shape[0] != channels:
         raise ValueError("taps must have shape [channels, width]")
     width = taps.shape[-1]
-    if hist.shape != (width - 1, channels):
+    if hist_seq_stride > 0:
+        if hist.shape != (toks * (width - 1), channels):
+            raise ValueError(
+                f"batched hist must have shape "
+                f"[{toks * (width - 1)}, {channels}], got {tuple(hist.shape)}"
+            )
+    elif hist.shape != (width - 1, channels):
         raise ValueError(
             f"hist must have shape [{width - 1}, {channels}], "
             f"got {tuple(hist.shape)}"
@@ -208,6 +254,7 @@ def short_conv_fused(x, hist, taps, dynamic=None, round_bf16=False,
         out.stride(0),
         residual.stride(0) if has_res else 0,
         delta_out.stride(0) if has_res else 0,
+        int(hist_seq_stride),
         CHANNELS=channels,
         WIDTH=width,
         HIST_ROWS=width - 1,
@@ -217,20 +264,36 @@ def short_conv_fused(x, hist, taps, dynamic=None, round_bf16=False,
         HAS_RESIDUAL=has_res,
         TERMS_SQRT=float(math.sqrt(terms)),
         BLOCK_C=_BLOCK_C,
+        BATCHED_SEQ=hist_seq_stride > 0,
         num_warps=4,
     )
     if width > 1:
-        _short_conv_hist_kernel[(triton.cdiv(channels, _BLOCK_C),)](
-            hist,
-            x,
-            hist.stride(0),
-            x.stride(0),
-            toks,
-            CHANNELS=channels,
-            HIST_ROWS=width - 1,
-            BLOCK_C=_BLOCK_C,
-            num_warps=4,
-        )
+        if hist_seq_stride > 0:
+            _short_conv_hist_seq_kernel[
+                (toks, triton.cdiv(channels, _BLOCK_C))
+            ](
+                hist,
+                x,
+                hist.stride(0),
+                x.stride(0),
+                int(hist_seq_stride),
+                CHANNELS=channels,
+                HIST_ROWS=width - 1,
+                BLOCK_C=_BLOCK_C,
+                num_warps=4,
+            )
+        else:
+            _short_conv_hist_kernel[(triton.cdiv(channels, _BLOCK_C),)](
+                hist,
+                x,
+                hist.stride(0),
+                x.stride(0),
+                toks,
+                CHANNELS=channels,
+                HIST_ROWS=width - 1,
+                BLOCK_C=_BLOCK_C,
+                num_warps=4,
+            )
     return out
 
 

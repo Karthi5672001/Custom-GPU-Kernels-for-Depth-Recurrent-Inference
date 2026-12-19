@@ -153,3 +153,38 @@ def test_fused_is_graph_capturable():
     torch.testing.assert_close(static_out, expected2, rtol=0.0, atol=0.0)
     torch.testing.assert_close(hist_static, exp_hist2, rtol=0.0, atol=0.0)
     del expected, exp_hist
+
+
+@requires_cuda
+@pytest.mark.parametrize("round_bf16", [False, True])
+def test_batched_seq_history_matches_per_sequence(round_bf16):
+    """hist_seq_stride: each token owns its history region, exactly."""
+    torch.manual_seed(0)
+    batch, channels, width = 3, 128, 4
+    hist_rows = width - 1
+    x = torch.randn(batch, channels, device="cuda")
+    taps = torch.randn(channels, width, device="cuda")
+    hist_all = torch.randn(batch * hist_rows, channels, device="cuda")
+
+    refs = []
+    ref_hists = []
+    for b in range(batch):
+        hist_ref = hist_all[b * hist_rows:(b + 1) * hist_rows].clone()
+        refs.append(
+            short_conv_fused(
+                x[b:b + 1], hist_ref, taps, round_bf16=round_bf16
+            )
+        )
+        ref_hists.append(hist_ref)
+
+    out = short_conv_fused(
+        x, hist_all, taps, round_bf16=round_bf16, hist_seq_stride=hist_rows
+    )
+    for b in range(batch):
+        torch.testing.assert_close(out[b], refs[b][0], rtol=0.0, atol=0.0)
+        torch.testing.assert_close(
+            hist_all[b * hist_rows:(b + 1) * hist_rows],
+            ref_hists[b],
+            rtol=0.0,
+            atol=0.0,
+        )
