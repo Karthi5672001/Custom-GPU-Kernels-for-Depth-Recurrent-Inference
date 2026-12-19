@@ -218,11 +218,21 @@ def _fused_qkv_postprocess_split_kernel(
     weight_q_ptr,
     weight_k_ptr,
     weight_v_ptr,
+    qs_ptr,
+    sc_ptr,
+    mn_ptr,
+    d_ptr,
+    dmin_ptr,
     part_ptr,
     stride_mixed_stream,
     stride_wq_row,
     stride_wk_row,
     stride_wv_row,
+    stride_qs_row,
+    stride_sc_row,
+    stride_mn_row,
+    stride_d_row,
+    stride_dmin_row,
     stride_part_split,
     stride_part_vec,
     HIDDEN_SIZE: tl.constexpr,
@@ -232,6 +242,7 @@ def _fused_qkv_postprocess_split_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_D: tl.constexpr,
     SPLITS: tl.constexpr,
+    WEIGHTS_Q4K: tl.constexpr,
 ):
     # T=1 split-K GEMV: at T=1 the dense kernel launches only
     # NUM_VECTORS programs (32) on 170 SMs with a 31/32-masked dot.
@@ -268,60 +279,187 @@ def _fused_qkv_postprocess_split_kernel(
 
     m_offsets = tl.arange(0, 16)
     acc = tl.zeros([16, BLOCK_D], dtype=tl.float32)
-    for kk in range(k_start, k_end, BLOCK_K):
-        k_offsets = kk + tl.arange(0, BLOCK_K)
-        k_mask = k_offsets < k_end
-        x_tile = tl.load(
-            mixed_ptr
-            + stream * stride_mixed_stream
-            + k_offsets,
-            mask=k_mask,
-            other=0.0,
-        ).to(tl.float32)
-        if is_q:
-            norm_values = tl.load(
-                norm_q_ptr + k_offsets, mask=k_mask, other=0.0
-            ).to(tl.float32)
-            w = tl.load(
-                weight_q_ptr
-                + k_offsets[:, None] * stride_wq_row
-                + out_offsets[None, :],
-                mask=k_mask[:, None] & out_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-        elif is_k:
-            norm_values = tl.load(
-                norm_k_ptr + k_offsets, mask=k_mask, other=0.0
-            ).to(tl.float32)
-            w = tl.load(
-                weight_k_ptr
-                + k_offsets[:, None] * stride_wk_row
-                + out_offsets[None, :],
-                mask=k_mask[:, None] & out_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-        else:
-            norm_values = tl.load(
-                norm_v_ptr + k_offsets, mask=k_mask, other=0.0
-            ).to(tl.float32)
-            w = tl.load(
-                weight_v_ptr
-                + k_offsets[:, None] * stride_wv_row
-                + out_offsets[None, :],
-                mask=k_mask[:, None] & out_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-        normalised = x_tile * norm_values * inv_rms
-        # Row 0 carries the single token; the M=16 tile feeds tensor
-        # cores (the 16x redundant compute is free -- memory-bound).
-        x_rows = tl.where(
-            m_offsets[:, None] == 0, normalised[None, :], 0.0
+    acc_t = tl.zeros([BLOCK_D, 16], dtype=tl.float32)
+    if WEIGHTS_Q4K:
+        # Q4_K weight stream: stacked rows are q, k, v in output order,
+        # so the stream base selects the slice.  One 256-value
+        # super-block spans two BLOCK_K=128 steps (half 0/1); within a
+        # half, chunk c holds sub-block 2c in its low nibble and 2c+1 in
+        # its high nibble, so low/high are accumulated as two K=64 dots
+        # against x gathered at c*64 + l / c*64 + 32 + l.
+        stream_base = tl.where(
+            is_q,
+            0,
+            tl.where(
+                is_k,
+                NUM_Q_HEADS * HEAD_DIM,
+                (NUM_Q_HEADS + NUM_KV_HEADS) * HEAD_DIM,
+            ),
         )
-        acc = tl.dot(x_rows.to(w.dtype), w, acc)
+        rows = stream_base + out_offsets
+        chunk2 = tl.arange(0, 2)
+        lane = tl.arange(0, 32)
+        for kk in range(k_start, k_end, BLOCK_K):
+            blk = kk // 256
+            half = (kk % 256) // BLOCK_K
+            if is_q:
+                norm_even = tl.load(
+                    norm_q_ptr + kk + chunk2[:, None] * 64 + lane[None, :]
+                ).to(tl.float32)
+                norm_odd = tl.load(
+                    norm_q_ptr + kk + chunk2[:, None] * 64 + 32 + lane[None, :]
+                ).to(tl.float32)
+            elif is_k:
+                norm_even = tl.load(
+                    norm_k_ptr + kk + chunk2[:, None] * 64 + lane[None, :]
+                ).to(tl.float32)
+                norm_odd = tl.load(
+                    norm_k_ptr + kk + chunk2[:, None] * 64 + 32 + lane[None, :]
+                ).to(tl.float32)
+            else:
+                norm_even = tl.load(
+                    norm_v_ptr + kk + chunk2[:, None] * 64 + lane[None, :]
+                ).to(tl.float32)
+                norm_odd = tl.load(
+                    norm_v_ptr + kk + chunk2[:, None] * 64 + 32 + lane[None, :]
+                ).to(tl.float32)
+            db = tl.load(
+                d_ptr + rows * stride_d_row + blk, mask=out_mask, other=0.0
+            ).to(tl.float32)
+            dmb = tl.load(
+                dmin_ptr + rows * stride_dmin_row + blk,
+                mask=out_mask,
+                other=0.0,
+            ).to(tl.float32)
+            sc4 = tl.load(
+                sc_ptr
+                + rows[:, None] * stride_sc_row
+                + blk * 8
+                + half * 4
+                + tl.arange(0, 4)[None, :],
+                mask=out_mask[:, None],
+                other=0,
+            ).to(tl.float32)
+            mn4 = tl.load(
+                mn_ptr
+                + rows[:, None] * stride_mn_row
+                + blk * 8
+                + half * 4
+                + tl.arange(0, 4)[None, :],
+                mask=out_mask[:, None],
+                other=0,
+            ).to(tl.float32)
+            sc_lo, sc_hi = tl.split(tl.reshape(sc4, (BLOCK_D, 2, 2)))
+            mn_lo, mn_hi = tl.split(tl.reshape(mn4, (BLOCK_D, 2, 2)))
+            q = tl.load(
+                qs_ptr
+                + rows[:, None] * stride_qs_row
+                + blk * 128
+                + half * 64
+                + tl.arange(0, 64)[None, :],
+                mask=out_mask[:, None],
+                other=0,
+            )
+            q2 = tl.reshape(q, (BLOCK_D, 2, 32))
+            w_lo = (q2 & 0xF).to(tl.float32) * (
+                db[:, None] * sc_lo
+            )[:, :, None] - (dmb[:, None] * mn_lo)[:, :, None]
+            w_hi = (q2 >> 4).to(tl.float32) * (
+                db[:, None] * sc_hi
+            )[:, :, None] - (dmb[:, None] * mn_hi)[:, :, None]
 
-    row0 = tl.sum(
-        tl.where(m_offsets[:, None] == 0, acc, 0.0), axis=0
-    )
+            x_even = tl.load(
+                mixed_ptr
+                + stream * stride_mixed_stream
+                + kk
+                + chunk2[:, None] * 64
+                + lane[None, :]
+            ).to(tl.float32)
+            x_odd = tl.load(
+                mixed_ptr
+                + stream * stride_mixed_stream
+                + kk
+                + chunk2[:, None] * 64
+                + 32
+                + lane[None, :]
+            ).to(tl.float32)
+            xe = tl.reshape(x_even * norm_even * inv_rms, (64,))
+            xo = tl.reshape(x_odd * norm_odd * inv_rms, (64,))
+            xe_tile = tl.where(
+                m_offsets[None, :] == 0, xe[:, None], 0.0
+            ).to(tl.bfloat16)
+            xo_tile = tl.where(
+                m_offsets[None, :] == 0, xo[:, None], 0.0
+            ).to(tl.bfloat16)
+            acc_t = tl.dot(
+                tl.reshape(w_lo, (BLOCK_D, 64)).to(tl.bfloat16),
+                xe_tile,
+                acc_t,
+            )
+            acc_t = tl.dot(
+                tl.reshape(w_hi, (BLOCK_D, 64)).to(tl.bfloat16),
+                xo_tile,
+                acc_t,
+            )
+    else:
+        for kk in range(k_start, k_end, BLOCK_K):
+            k_offsets = kk + tl.arange(0, BLOCK_K)
+            k_mask = k_offsets < k_end
+            x_tile = tl.load(
+                mixed_ptr
+                + stream * stride_mixed_stream
+                + k_offsets,
+                mask=k_mask,
+                other=0.0,
+            ).to(tl.float32)
+            if is_q:
+                norm_values = tl.load(
+                    norm_q_ptr + k_offsets, mask=k_mask, other=0.0
+                ).to(tl.float32)
+                w = tl.load(
+                    weight_q_ptr
+                    + k_offsets[:, None] * stride_wq_row
+                    + out_offsets[None, :],
+                    mask=k_mask[:, None] & out_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+            elif is_k:
+                norm_values = tl.load(
+                    norm_k_ptr + k_offsets, mask=k_mask, other=0.0
+                ).to(tl.float32)
+                w = tl.load(
+                    weight_k_ptr
+                    + k_offsets[:, None] * stride_wk_row
+                    + out_offsets[None, :],
+                    mask=k_mask[:, None] & out_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+            else:
+                norm_values = tl.load(
+                    norm_v_ptr + k_offsets, mask=k_mask, other=0.0
+                ).to(tl.float32)
+                w = tl.load(
+                    weight_v_ptr
+                    + k_offsets[:, None] * stride_wv_row
+                    + out_offsets[None, :],
+                    mask=k_mask[:, None] & out_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+            normalised = x_tile * norm_values * inv_rms
+            # Row 0 carries the single token; the M=16 tile feeds tensor
+            # cores (the 16x redundant compute is free -- memory-bound).
+            x_rows = tl.where(
+                m_offsets[:, None] == 0, normalised[None, :], 0.0
+            )
+            acc = tl.dot(x_rows.to(w.dtype), w, acc)
+
+        row0 = tl.sum(
+            tl.where(m_offsets[:, None] == 0, acc, 0.0), axis=0
+        )
+    if WEIGHTS_Q4K:
+        row0 = tl.sum(
+            tl.where(m_offsets[None, :] == 0, acc_t, 0.0), axis=1
+        )
     tl.store(
         part_ptr
         + k_split * stride_part_split
@@ -426,6 +564,7 @@ def fused_qkv_projection_postprocess(
     v_rms_weight: torch.Tensor | None = None,
     clip_threshold: float = 22.627416610717773,
     epsilon: float = 1e-6,
+    qkv_q4k: tuple[torch.Tensor, ...] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Project the three gated streams and apply packed post-processing.
 
@@ -477,6 +616,11 @@ def fused_qkv_projection_postprocess(
             device=mixed_qkv.device,
             dtype=torch.float32,
         )
+        use_q4k = qkv_q4k is not None
+        if use_q4k:
+            qs_w, sc_w, mn_w, d_w, dmin_w = qkv_q4k
+        else:
+            qs_w = sc_w = mn_w = d_w = dmin_w = weight_q
         _fused_qkv_postprocess_split_kernel[(_NUM_VECTORS, _T1_SPLITS)](
             mixed_qkv,
             inverse_rms,
@@ -486,11 +630,21 @@ def fused_qkv_projection_postprocess(
             weight_q,
             weight_k,
             weight_v,
+            qs_w,
+            sc_w,
+            mn_w,
+            d_w,
+            dmin_w,
             partials,
             mixed_qkv.stride(1),
             weight_q.stride(0),
             weight_k.stride(0),
             weight_v.stride(0),
+            qs_w.stride(0) if use_q4k else 0,
+            sc_w.stride(0) if use_q4k else 0,
+            mn_w.stride(0) if use_q4k else 0,
+            d_w.stride(0) if use_q4k else 0,
+            dmin_w.stride(0) if use_q4k else 0,
             partials.stride(0),
             partials.stride(1),
             HIDDEN_SIZE=_HIDDEN_SIZE,
@@ -500,6 +654,7 @@ def fused_qkv_projection_postprocess(
             BLOCK_K=_T1_BLOCK_K,
             BLOCK_D=block_d,
             SPLITS=_T1_SPLITS,
+            WEIGHTS_Q4K=use_q4k,
             num_warps=_T1_WARPS,
         )
         _fused_qkv_postprocess_epilogue_kernel[(_NUM_VECTORS,)](

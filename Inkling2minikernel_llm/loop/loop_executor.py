@@ -73,6 +73,11 @@ class LayerParams:
     qkv_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     stream_norm_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     post_attention_norm_weight: torch.Tensor
+    # Q4_K blocks for q/k/v stacked along the output axis (q, k, v in
+    # order): (qs, sc, mn, d, dmin) as GGUFLoader.q4k_matrix returns
+    # them.  When present the T=1 postprocess streams these instead of
+    # the bf16 qkv_weights.
+    qkv_q4k: tuple[torch.Tensor, ...] | None = None
     v_rms_weight: torch.Tensor | None = None
     qk_clip_threshold: float = 100.0
     epsilon: float = 1e-6
@@ -345,6 +350,20 @@ def build_layer_params(
     clip = float(
         loader.metadata.get("inkling2_loop.attention.qk_clip", 22.627416610717773)
     )
+
+    qkv_q4k = None
+    if all(
+        loader.tensor_type_id(f"blk.{layer_idx}.attn_{kind}.weight") == 12
+        for kind in ("q", "k", "v")
+    ):
+        parts = [
+            loader.q4k_matrix(f"blk.{layer_idx}.attn_{kind}.weight")
+            for kind in ("q", "k", "v")
+        ]
+        qkv_q4k = tuple(
+            torch.cat([p[i] for p in parts], dim=0).to(device)
+            for i in range(5)
+        )
     return LayerParams(
         attn_reader_query=attn_query,
         moe_reader_query=w("ffn_res_query"),
@@ -352,6 +371,7 @@ def build_layer_params(
         qkv_weights=tuple(
             w(f"attn_{kind}", transpose=True) for kind in ("q", "k", "v")
         ),
+        qkv_q4k=qkv_q4k,
         stream_norm_weights=stream_norms,
         post_attention_norm_weight=w("ffn_norm"),
         v_rms_weight=None,
@@ -600,7 +620,7 @@ def build_attention_inputs(
     )
     if use_fused_qkv:
         m1 = None
-        if mixed_qkv.shape[0] == 1:
+        if mixed_qkv.shape[0] == 1 and params.qkv_q4k is None:
             m1 = qkv_m1_cuda(
                 mixed_qkv,
                 inverse_rms,
@@ -629,6 +649,7 @@ def build_attention_inputs(
                 params.v_rms_weight,
                 clip_threshold=params.qk_clip_threshold,
                 epsilon=params.epsilon,
+                qkv_q4k=params.qkv_q4k,
             )
         packed_qkv = torch.cat(
             [

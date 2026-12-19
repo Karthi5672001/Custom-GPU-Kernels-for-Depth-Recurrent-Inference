@@ -101,6 +101,53 @@ def test_fused_matches_unfused_reference(num_tokens, dtype, use_v_weight):
     torch.testing.assert_close(v, exp_v, rtol=rtol, atol=atol)
 
 
+def _rand_q4k(rows, in_dim, seed):
+    g = torch.Generator().manual_seed(seed)
+    blocks = in_dim // 256
+    return (
+        torch.randint(0, 256, (rows, blocks, 128), dtype=torch.uint8, generator=g),
+        torch.randint(0, 64, (rows, blocks, 8), dtype=torch.uint8, generator=g),
+        torch.randint(0, 64, (rows, blocks, 8), dtype=torch.uint8, generator=g),
+        (torch.rand(rows, blocks, generator=g) * 0.01 + 0.001).half(),
+        (torch.rand(rows, blocks, generator=g) * 0.01).half(),
+    )
+
+
+def _dequant_q4k(qs, sc, mn, d, dmin):
+    out, blocks = qs.shape[0], qs.shape[1]
+    lo = (qs & 0xF).float().reshape(out, blocks, 4, 32)
+    hi = (qs >> 4).float().reshape(out, blocks, 4, 32)
+    vals = torch.stack([lo, hi], dim=3).reshape(out, blocks, 8, 32)
+    s = d.float()[:, :, None] * sc.float()
+    m = dmin.float()[:, :, None] * mn.float()
+    return (vals * s[:, :, :, None] - m[:, :, :, None]).reshape(out, -1)
+
+
+@requires_cuda
+def test_t1_q4k_weight_stream_matches_bf16():
+    streams, inv, norm_weights, _, v_weight = _case(
+        1, torch.bfloat16, seed=300
+    )
+    widths = (CONTRACT.q_width, CONTRACT.k_width, CONTRACT.v_width)
+    parts = [_rand_q4k(w, D, seed=400 + i) for i, w in enumerate(widths)]
+    qkv_q4k = tuple(
+        torch.cat([p[i] for p in parts], dim=0).cuda() for i in range(5)
+    )
+    # Same values as bf16 weights [in, out] for the reference path.
+    weights = [
+        _dequant_q4k(*p).T.contiguous().bfloat16().cuda() for p in parts
+    ]
+
+    ref = fused_qkv_projection_postprocess(
+        streams, inv, *norm_weights, *weights, v_weight
+    )
+    got = fused_qkv_projection_postprocess(
+        streams, inv, *norm_weights, *weights, v_weight, qkv_q4k=qkv_q4k
+    )
+    for a, b in zip(got, ref):
+        torch.testing.assert_close(a, b, rtol=2e-2, atol=2e-2)
+
+
 def test_fused_requires_cuda():
     streams = torch.randn((1, 3, D))
     inv = torch.ones((1, 3))

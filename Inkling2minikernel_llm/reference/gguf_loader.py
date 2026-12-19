@@ -168,6 +168,31 @@ def _k_quant_sub_blocks(qs: np.ndarray) -> np.ndarray:
     return np.stack([low, high], axis=2).reshape(num_blocks, 8, 32)
 
 
+def _split_q4k_blocks(
+    blocked: np.ndarray,
+) -> tuple[torch.Tensor, ...]:
+    """[rows, blocks, 144] raw Q4_K -> (qs, sc, mn, d, dmin) split form."""
+    rows, blocks = blocked.shape[0], blocked.shape[1]
+    sc, mn = _k_quant_scales_min(blocked[:, :, 4:16].reshape(-1, 12))
+    return (
+        torch.from_numpy(np.ascontiguousarray(blocked[:, :, 16:144])),
+        torch.from_numpy(sc.reshape(rows, blocks, 8)),
+        torch.from_numpy(mn.reshape(rows, blocks, 8)),
+        torch.from_numpy(
+            np.ascontiguousarray(blocked[:, :, 0:2])
+            .view(np.float16)
+            .reshape(rows, blocks)
+            .copy()
+        ),
+        torch.from_numpy(
+            np.ascontiguousarray(blocked[:, :, 2:4])
+            .view(np.float16)
+            .reshape(rows, blocks)
+            .copy()
+        ),
+    )
+
+
 def _dequantize_q4_k(raw: bytes, shape: tuple[int, ...]) -> torch.Tensor:
     blocks = _k_quant_blocks(raw, shape, 144)
     d = _f16_columns(blocks, 0)
@@ -563,26 +588,51 @@ class GGUFLoader:
         byte_count = shape[1] * blocks_per_outer * 144
         raw = self._get_memmap()[byte_start : byte_start + byte_count]
         blocked = np.asarray(raw).reshape(shape[1], blocks_per_outer, 144)
-        scales = blocked[:, :, 4:16].reshape(-1, 12)
-        sc, mn = _k_quant_scales_min(scales)
-        rows, blocks = shape[1], blocks_per_outer
-        return (
-            torch.from_numpy(np.ascontiguousarray(blocked[:, :, 16:144])),
-            torch.from_numpy(sc.reshape(rows, blocks, 8)),
-            torch.from_numpy(mn.reshape(rows, blocks, 8)),
-            torch.from_numpy(
-                np.ascontiguousarray(blocked[:, :, 0:2])
-                .view(np.float16)
-                .reshape(rows, blocks)
-                .copy()
-            ),
-            torch.from_numpy(
-                np.ascontiguousarray(blocked[:, :, 2:4])
-                .view(np.float16)
-                .reshape(rows, blocks)
-                .copy()
-            ),
+        return _split_q4k_blocks(blocked)
+
+    def q4k_matrix(
+        self, name: str, outer_start: int = 0, outer_stop: int | None = None
+    ) -> tuple[torch.Tensor, ...]:
+        """Decoded Q4_K blocks for rows [outer_start, outer_stop).
+
+        Returns ``(qs, sc, mn, d, dmin)`` in the same split form as
+        ``q4k_expert_blocks`` but with ``rows`` in place of experts:
+        ``qs`` [rows, blocks, 128] uint8, ``sc``/``mn`` [rows, blocks, 8]
+        uint8, ``d``/``dmin`` [rows, blocks] float16, where
+        ``blocks = (elements per row) // 256``.
+        """
+        record = self._record(name)
+        if record.type_id != 12:
+            raise ValueError(f"tensor {name!r} is not Q4_K")
+        shape = record.shape
+        if len(shape) < 2:
+            raise ValueError(f"tensor {name!r} must be at least 2-D")
+        per_outer = 1
+        for dim in shape[1:]:
+            per_outer *= dim
+        if per_outer % _QK_K != 0:
+            raise ValueError(
+                f"Q4_K inner size {per_outer} for {name!r} is not "
+                f"divisible by {_QK_K}"
+            )
+        if outer_stop is None:
+            outer_stop = shape[0]
+        if not (0 <= outer_start < outer_stop <= shape[0]):
+            raise ValueError(
+                f"outer range [{outer_start}, {outer_stop}) invalid for "
+                f"{name!r} with {shape[0]} outer entries"
+            )
+        blocks_per_outer = per_outer // _QK_K
+        rows = outer_stop - outer_start
+        byte_start = (
+            self._data_start
+            + record.offset
+            + outer_start * blocks_per_outer * 144
         )
+        byte_count = rows * blocks_per_outer * 144
+        raw = self._get_memmap()[byte_start : byte_start + byte_count]
+        blocked = np.asarray(raw).reshape(rows, blocks_per_outer, 144)
+        return _split_q4k_blocks(blocked)
 
     def q5_0_expert_blocks_as_q8(
         self, name: str, expert: int
