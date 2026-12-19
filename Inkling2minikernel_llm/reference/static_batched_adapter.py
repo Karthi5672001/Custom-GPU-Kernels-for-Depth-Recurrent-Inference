@@ -22,6 +22,7 @@ from kernels.q8_grouped_gemm import (
     q8_grouped_expert_gemm_capturable_weighted_sum,
 )
 from kernels.q4k_grouped_gemm import q4k_grouped_expert_gemm_capturable
+from kernels.q50_grouped_gemm import q5_0_grouped_expert_gemm_static
 from kernels.short_conv import short_conv_fused
 from reference.model_reference import (
     ROUTING_EPSILON,
@@ -264,11 +265,11 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
             f"blk.{layer}.ffn_gate_up_exps.weight"
         ) != 8:
             # Mixed-quant checkpoint: Q4_K gate_up from the resident blocks,
-            # Q8-form down (Q5_0 re-expressed exactly) through the existing
-            # weighted-sum kernel.
+            # down native (Q8_0 kernel or Q5_0 kernel per layer).
             gu = self._q4k_gu_layers.get(layer)
             dn = self._q8_dn_layers.get(layer)
-            if gu is None or dn is None:
+            q5 = self._q5_dn_layers.get(layer)
+            if gu is None or (dn is None and q5 is None):
                 raise RuntimeError(
                     "mixed-quant prefill needs resident expert blocks: "
                     "build the adapter with q4k_experts=True"
@@ -283,16 +284,30 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
                 layout.up_softcap,
                 round_bf16=(port._rounding_mode == "bf16"),
             )
-            down_sum = q8_grouped_expert_gemm_capturable_weighted_sum(
+            if dn is not None:
+                down_sum = q8_grouped_expert_gemm_capturable_weighted_sum(
+                    flat_activation,
+                    chosen.reshape(-1, 1),
+                    dn[0],
+                    dn[1],
+                    weights.reshape(-1),
+                    out_slots=num_slots,
+                    round_bf16=(port._rounding_mode == "bf16"),
+                )
+                return port._round(down_sum)
+            # Native Q5_0 down: per-slot weighted round, then slot sum.
+            down = q5_0_grouped_expert_gemm_static(
                 flat_activation,
                 chosen.reshape(-1, 1),
-                dn[0],
-                dn[1],
-                weights.reshape(-1),
-                out_slots=num_slots,
+                q5[0],
+                q5[1],
+                q5[2],
+                row_weights=weights.reshape(-1),
                 round_bf16=(port._rounding_mode == "bf16"),
             )
-            return port._round(down_sum)
+            return port._round(
+                down.reshape(num_tokens, num_slots, -1).sum(dim=1)
+            )
 
         gu_s, gu_q, dn_s, dn_q = port._q8_expert_blocks(layer)
         gate_up = port._round(
