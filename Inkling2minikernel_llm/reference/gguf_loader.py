@@ -756,9 +756,17 @@ class GGUFLoader:
                 qv[
                     :, :, half * 128 + k * 32 : half * 128 + (k + 1) * 32
                 ] = q
+        # Exact 6-bit packing, 4 values in 3 bytes (values are 0..63, so
+        # two cannot share one byte).  Group g of 4 consecutive values has a
+        # single 16-value scale group ([g // 4]), which the GEMV uses.
+        v = qv.reshape(rows, blocks_per_outer, _QK_K // 4, 4).astype(np.int32)
+        packed = np.empty((rows, blocks_per_outer, _QK_K // 4, 3), dtype=np.uint8)
+        packed[:, :, :, 0] = (v[:, :, :, 0] | ((v[:, :, :, 1] & 0x3) << 6))
+        packed[:, :, :, 1] = ((v[:, :, :, 1] >> 2) | ((v[:, :, :, 2] & 0xF) << 4))
+        packed[:, :, :, 2] = ((v[:, :, :, 2] >> 4) | (v[:, :, :, 3] << 2))
         scales = d[:, :, None] * sc
         return (
-            torch.from_numpy(qv),
+            torch.from_numpy(packed.reshape(rows, blocks_per_outer, 192)),
             torch.from_numpy(scales),
         )
 

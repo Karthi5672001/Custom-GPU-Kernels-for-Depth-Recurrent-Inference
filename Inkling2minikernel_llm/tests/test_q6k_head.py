@@ -80,7 +80,20 @@ def test_q6k_head_blocks_match_dequant(tmp_path):
     loader = GGUFLoader(_q6k_tensor(tmp_path, rows, blocks, seed=2))
     qv, s = loader.q6k_head_blocks("w")
     weight = loader.tensor("w")
-    rebuilt = (qv.float() - 32.0) * s.repeat_interleave(16, dim=-1)
+    b = qv.int().reshape(rows, blocks, 64, 3)
+    b0, b1, b2 = b[..., 0], b[..., 1], b[..., 2]
+    v0 = b0 & 0x3F
+    v1 = ((b0 >> 6) | (b1 << 2)) & 0x3F
+    v2 = ((b1 >> 4) | (b2 << 4)) & 0x3F
+    v3 = b2 >> 2
+    vals = (
+        torch.stack([v0, v1, v2, v3], dim=-1)
+        .reshape(rows, blocks, 256)
+        .float()
+        - 32.0
+    )
+    s_exp = s.repeat_interleave(4, dim=-1)
+    rebuilt = vals * s_exp.repeat_interleave(4, dim=-1)
     torch.testing.assert_close(
         rebuilt.reshape(rows, -1), weight, rtol=1e-6, atol=0.0
     )

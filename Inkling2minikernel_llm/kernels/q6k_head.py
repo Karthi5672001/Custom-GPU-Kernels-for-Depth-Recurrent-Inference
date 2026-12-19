@@ -46,33 +46,69 @@ def _q6k_head_kernel(
 
     m_offsets = tl.arange(0, 16)
     k_offsets = tl.arange(0, 256)
-    groups = tl.arange(0, 16)
+    group_offsets = tl.arange(0, 64)
+    scale_offsets = tl.arange(0, 16)
 
     acc = tl.zeros([16, BLOCK_OUT], dtype=tl.float32)
     for blk in range(it_start, it_end):
-        qv = tl.load(
-            qv_ptr
-            + out_offsets[:, None] * stride_qv_out
-            + blk * 256
-            + k_offsets[None, :],
-            mask=out_mask[:, None],
-            other=32,
+        # 192 bytes per super-block: 4 six-bit values in 3 bytes.
+        byte_base = (
+            qv_ptr + out_offsets[:, None] * stride_qv_out + blk * 192
         )
+        b0 = tl.load(
+            byte_base + 3 * group_offsets[None, :],
+            mask=out_mask[:, None], other=0,
+        ).to(tl.int32)
+        b1 = tl.load(
+            byte_base + 3 * group_offsets[None, :] + 1,
+            mask=out_mask[:, None], other=0,
+        ).to(tl.int32)
+        b2 = tl.load(
+            byte_base + 3 * group_offsets[None, :] + 2,
+            mask=out_mask[:, None], other=0,
+        ).to(tl.int32)
         s = tl.load(
             s_ptr
             + out_offsets[:, None] * stride_s_out
             + blk * 16
-            + groups[None, :],
+            + scale_offsets[None, :],
             mask=out_mask[:, None],
             other=0.0,
         )
-        weight = (
-            tl.reshape(qv, (BLOCK_OUT, 16, 16)).to(tl.float32) - 32.0
-        ) * s[:, :, None]
-        weight = tl.reshape(weight, (BLOCK_OUT, 256)).to(tl.bfloat16)
+        # Every 4 consecutive values share one 16-value scale group.
+        s_exp = tl.reshape(
+            tl.broadcast_to(s[:, :, None], (BLOCK_OUT, 16, 4)),
+            (BLOCK_OUT, 64),
+        )
+        v0 = b0 & 0x3F
+        v1 = ((b0 >> 6) | (b1 << 2)) & 0x3F
+        v2 = ((b1 >> 4) | (b2 << 4)) & 0x3F
+        v3 = b2 >> 2
 
-        x_vals = tl.load(x_ptr + blk * 256 + k_offsets).to(tl.bfloat16)
-        x_tile = tl.where(m_offsets[:, None] == 0, x_vals[None, :], 0.0)
+        x_all = tl.load(x_ptr + blk * 256 + k_offsets).to(tl.float32)
+        x_even, x_odd = tl.split(tl.reshape(x_all, (64, 2, 2)))
+        x0, x2 = tl.split(x_even)
+        x1, x3 = tl.split(x_odd)
+
+        weight = ((v0.to(tl.float32) - 32.0) * s_exp).to(tl.bfloat16)
+        x_tile = tl.where(
+            m_offsets[:, None] == 0, x0[None, :].to(tl.bfloat16), 0.0
+        )
+        acc = tl.dot(x_tile, tl.trans(weight), acc)
+        weight = ((v1.to(tl.float32) - 32.0) * s_exp).to(tl.bfloat16)
+        x_tile = tl.where(
+            m_offsets[:, None] == 0, x1[None, :].to(tl.bfloat16), 0.0
+        )
+        acc = tl.dot(x_tile, tl.trans(weight), acc)
+        weight = ((v2.to(tl.float32) - 32.0) * s_exp).to(tl.bfloat16)
+        x_tile = tl.where(
+            m_offsets[:, None] == 0, x2[None, :].to(tl.bfloat16), 0.0
+        )
+        acc = tl.dot(x_tile, tl.trans(weight), acc)
+        weight = ((v3.to(tl.float32) - 32.0) * s_exp).to(tl.bfloat16)
+        x_tile = tl.where(
+            m_offsets[:, None] == 0, x3[None, :].to(tl.bfloat16), 0.0
+        )
         acc = tl.dot(x_tile, tl.trans(weight), acc)
 
     row0 = tl.sum(tl.where(m_offsets[:, None] == 0, acc, 0.0), axis=0)
@@ -108,7 +144,7 @@ def q6k_head_gemv(
     """``out = dequant(qv, s) @ x`` for one row.
 
     ``x``: ``[in]`` or ``[1, in]`` FP32/BF16/FP16 CUDA; ``qv``:
-    ``[out, in/256, 256]`` uint8; ``s``: ``[out, in/256, 16]`` FP32.
+    ``[out, in/256, 192]`` uint8 (4 six-bit values per 3 bytes); ``s``: ``[out, in/256, 16]`` FP32.
     Returns FP32 ``[out]`` (the softcap epilogue is the caller's).
     """
     if not isinstance(x, torch.Tensor) or not x.is_cuda:
@@ -121,12 +157,12 @@ def q6k_head_gemv(
     if in_dim % 256 != 0:
         raise ValueError("in_dim must be divisible by 256")
     if qv.ndim != 3 or qv.dtype != torch.uint8:
-        raise ValueError("qv must be uint8 [out, in/256, 256]")
+        raise ValueError("qv must be uint8 [out, in/256, 192] (6-bit packed)")
     if s.ndim != 3 or s.dtype != torch.float32:
         raise ValueError("s must be FP32 [out, in/256, 16]")
     if qv.shape[1] != in_dim // 256 or s.shape[1] != in_dim // 256:
         raise ValueError("block count must equal in_dim / 256")
-    if tuple(qv.shape[:2]) != tuple(s.shape[:2]) or qv.shape[2] != 256 \
+    if tuple(qv.shape[:2]) != tuple(s.shape[:2]) or qv.shape[2] != 192 \
             or s.shape[2] != 16:
         raise ValueError("qv/s block layout mismatch")
     if qv.device != x.device or s.device != x.device:
