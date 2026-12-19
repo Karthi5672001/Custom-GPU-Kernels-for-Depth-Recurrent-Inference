@@ -38,6 +38,17 @@ The Q8_0 checkpoint was deleted; the engine now targets the Q4_K_M GGUF.
 - **Head:** the Q8 head kernel falls back to the BF16 head for Q6_K
   `output.weight`.
 
+## Next session (2026-12-19)
+
+- **Read the literature first** for new ideas before more kernel work:
+  rounding-fence exact fusion (arXiv:2611.05150 / ExactLoop), MoE
+  decode kernels and expert-resident streaming, quantized GEMV block
+  formats, long-context attention kernels (paged/split-KV flash
+  decode), CUDA-graph capture pitfalls, and micro-batching for
+  serving.
+- Remaining list items with headroom: decode attention at depth
+  (item 6) and batched serving (item 7); the rest measured flat.
+
 Open items: rebuild the opt-in CUDA extensions (INK2_CUDA_GEMV /
 INK2_QKV_M1) in the proper VS+CUDA env and re-measure at Q4; a proper
 same-workload llama.cpp Q4 comparison; re-run the quality protocol
