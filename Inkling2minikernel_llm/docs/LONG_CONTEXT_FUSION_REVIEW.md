@@ -162,12 +162,32 @@ Our default-quality decode at 100k is 84.1 tok/s vs llama.cpp's 95.3
 this pays most: llama.cpp's decode degrades with KV length while ours does
 not, so any fixed-cost reduction widens the gap with depth.
 
+## Measured record (updated 2026-12-19, after implementation attempts)
+
+| Attempt | Result |
+|---|---|
+| Split-KV attention: 4096-key slices instead of 8192 | **Win**: 1.4-1.8x per call at 20k/50k/100k (launch-config, not a fusion) |
+| F4a: MOE gate down + up/mix in one kernel | **Rejected**: bit-identical but 67.5 vs 37.0 us (serializes, loses chunk parallelism) |
+| Activation fused into the down GEMM input | **Rejected**: 5x slower (81 vs 16.5 us/call) |
+| Gate-down tensor-core dot | Flat: 32.1 vs 32.9 us |
+| Split-K on the gate-down GEMV | Flat: 43-80 us vs 30.8 baseline |
+| CUDA warp-per-row Q4_K GEMV | Slower: 33.5 vs 28.0 us |
+| 4-stream fused gate | **Structurally blocked**: MOE gate reads post-attention state |
+| W2: KV append + quantize | Already fused in `quantize_kv` |
+| Gate-weight stacking per visit | Hoisted to load time (76fc406), speed pending |
+
+Pattern: every fusion that merges a *serial* chain into one CTA loses, and
+every byte-reduction trick is flat because the small kernels are
+latency-bound. The only class that has won is collapsing a torch
+elementwise chain into one Triton kernel (the L2-clip/RMS fusion: 5
+kernels -> 1, 0.94 ms/step). Further gains should target that class.
+
 ## Honest limits of "guarantee"
 
 - Guaranteed: launch-count reduction and (for F2/F3) HBM round-trip
   removal, with unchanged or increased parallelism.
 - Measured elsewhere, not here: F1, F3, F4 speedups on other GPUs and
   engines. F5 has in-repo measurements.
-- Our own counter-evidence: naive Triton chain merges that serialize a
-  CTA measured 1.0x-0.2x. Each idea therefore has a validation gate
-  (oracle suite + profiled CUDA total at 100k) before it is kept.
+- Our own counter-evidence (table above): most chain merges measured
+  1.0x or worse. Each idea therefore has a validation gate (oracle suite
+  + profiled CUDA total at 100k) before it is kept.
