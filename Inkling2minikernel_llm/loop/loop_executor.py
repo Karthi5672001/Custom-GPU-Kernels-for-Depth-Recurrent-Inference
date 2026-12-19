@@ -86,6 +86,10 @@ class LayerParams:
     gate_weights: (
         dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None
     ) = None
+    # Pre-stacked [Q,K,V] gate weights (down, forget, gain) for the grouped
+    # gate kernels -- constant per layer, so they are built once instead
+    # of re-stacked on every one of the 48 visits.
+    gate_stacks: tuple[torch.Tensor, ...] | None = None
 
 
 @dataclass(slots=True)
@@ -324,6 +328,7 @@ def build_layer_params(
     )
 
     gates = None
+    gate_stacks = None
     cross_queries = None
     if CONTRACT.core_start <= layer_idx < CONTRACT.core_end:
         if msg_queries is None:
@@ -337,6 +342,10 @@ def build_layer_params(
             )
             for name, triple in load_gate_weights(loader, layer_idx).items()
         }
+        gate_stacks = tuple(
+            torch.stack([gates[s.name][i] for s in _QKV_STREAMS]).contiguous()
+            for i in range(3)
+        )
         local_idx = layer_idx - CONTRACT.core_start
         cross_queries = msg_queries[local_idx].to(
             device=device, dtype=dtype
@@ -379,6 +388,7 @@ def build_layer_params(
         epsilon=eps,
         cross_pass_queries=cross_queries,
         gate_weights=gates,
+        gate_stacks=gate_stacks,
     )
 
 
@@ -499,15 +509,18 @@ def build_attention_inputs(
             and stream_inputs[1] is stream_inputs[2]
         )
         if use_grouped_gates:
-            down_stack = torch.stack(
-                [params.gate_weights[s.name][0] for s in _QKV_STREAMS]
-            ).contiguous()
-            forget_stack = torch.stack(
-                [params.gate_weights[s.name][1] for s in _QKV_STREAMS]
-            ).contiguous()
-            gain_stack = torch.stack(
-                [params.gate_weights[s.name][2] for s in _QKV_STREAMS]
-            ).contiguous()
+            if params.gate_stacks is not None:
+                down_stack, forget_stack, gain_stack = params.gate_stacks
+            else:
+                down_stack = torch.stack(
+                    [params.gate_weights[s.name][0] for s in _QKV_STREAMS]
+                ).contiguous()
+                forget_stack = torch.stack(
+                    [params.gate_weights[s.name][1] for s in _QKV_STREAMS]
+                ).contiguous()
+                gain_stack = torch.stack(
+                    [params.gate_weights[s.name][2] for s in _QKV_STREAMS]
+                ).contiguous()
             if stream_inputs[0].shape[0] <= 128:
                 # Fused cross+gate kernel (one launch; messages still
                 # computed above for AttentionInputs/MoE stream):
