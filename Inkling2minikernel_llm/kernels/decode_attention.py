@@ -23,7 +23,7 @@ _ALLOWED_DTYPES = (
     torch.float32,
 )
 
-_BLOCK_S = 128
+_BLOCK_S = 256  # Nsight: latency-bound sliding kernel; 2x keys per iteration (45.7 vs 51.6 us)
 _NUM_WARPS = 4
 
 
