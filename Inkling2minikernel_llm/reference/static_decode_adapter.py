@@ -972,6 +972,11 @@ class GraphedAssembledDecoder:
         # moe_fn does not re-run on replay, so these pool tensors are
         # the per-graph replay outputs.
         self._graphs: dict[int, tuple] = {}
+        # Device token feedback: the embedding gather, the argmax and the
+        # position increment are captured in the graph, so a greedy loop can
+        # replay without a host sync per token.
+        self._tok_buf = torch.zeros(1, dtype=torch.int64, device=port._device)
+        port._embedding_matrix_device()  # load before capture (1.9 s, 1.85 GB)
         for bucket in chosen:
             self._graphs[bucket] = self._capture_bucket(bucket)
         adapter.seq_len = max_len
@@ -991,6 +996,7 @@ class GraphedAssembledDecoder:
                 retain_records=False,
             )
         torch.cuda.synchronize()
+        port._weight("token_embd_norm.weight")
         if self._include_logits:
             # Pre-cache logits weights on device (first-use CPU->GPU
             # copies are illegal during capture).  The head is the
@@ -1006,6 +1012,18 @@ class GraphedAssembledDecoder:
                 _load_bf16_head(port)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
+            # Embedding for the token in _tok_buf (device gather + norm +
+            # bf16 round), exactly embedding_row_normed_device.
+            embed_row = port._embedding_matrix_device()[self._tok_buf]
+            self._v0_static.copy_(
+                port._round(
+                    _rms_norm(
+                        embed_row,
+                        port._weight("token_embd_norm.weight"),
+                        port.layout.norm_eps,
+                    )
+                ).to(torch.bfloat16)
+            )
             records, bank = self._executor.run_full_schedule(
                 self._v0_static, use_static_bank=True, retain_records=True
             )
@@ -1025,6 +1043,9 @@ class GraphedAssembledDecoder:
                     port.layout.norm_eps,
                 )[0]
                 self._logits_buf.copy_(_logits_bf16(port, final_mix))
+                # Greedy token feedback and position advance, both on device.
+                self._tok_buf.copy_(self._logits_buf.argmax().to(torch.int64))
+                adapter._pos_buf += 1
         return graph, adapter.last_ffn_out, records, bank
 
     def sync_to_adapter(self) -> None:
@@ -1041,17 +1062,11 @@ class GraphedAssembledDecoder:
         )
 
     def decode_token(self, token_id: int) -> torch.Tensor:
-        port = self._port
         bucket = self._bucket_for(self._next_position)
         self._adapter.set_position(self._next_position)
         graph, ffn_ref, records, bank = self._graphs[bucket]
         self._adapter.last_ffn_out = ffn_ref
-        v0 = (
-            port.embedding_row_normed_device(token_id)
-            .unsqueeze(0)
-            .to(dtype=torch.bfloat16)
-        )
-        self._v0_static.copy_(v0)
+        self._tok_buf.fill_(token_id)
         graph.replay()
         self._next_position += 1
         if self._include_logits:
@@ -1064,10 +1079,29 @@ class GraphedAssembledDecoder:
         final_mix = _block_mix(
             stack,
             final_hidden,
-            port._weight("output_res_query.weight").reshape(1, -1),
-            port.layout.norm_eps,
+            self._port._weight("output_res_query.weight").reshape(1, -1),
+            self._port.layout.norm_eps,
         )[0]
-        return port._logits_from_final(final_mix)
+        return self._port._logits_from_final(final_mix)
+
+    def decode_greedy_steps(self, num_steps: int) -> int:
+        """Replay ``num_steps`` greedy steps with no per-token host sync.
+
+        The graph carries the token feedback (argmax -> embedding gather)
+        and the position advance, so the host only synchronises once at
+        the end.  Returns the final token.
+        """
+        if not self._include_logits:
+            raise ValueError("greedy steps require include_logits")
+        if num_steps < 1:
+            raise ValueError("num_steps must be >= 1")
+        self._adapter.set_position(self._next_position)
+        for i in range(num_steps):
+            bucket = self._bucket_for(self._next_position + i)
+            self._graphs[bucket][0].replay()
+        self._next_position += num_steps
+        self._adapter._position_counter = self._next_position
+        return int(self._tok_buf.item())
 
 
 __all__ = ["StaticDecodeAdapter", "GraphedAssembledDecoder"]
