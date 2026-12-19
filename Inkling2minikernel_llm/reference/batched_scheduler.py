@@ -220,5 +220,18 @@ class BatchedScheduler:
                 raise RuntimeError(f"scheduler did not drain in {max_steps}")
         return self._finished
 
+    def has_work(self) -> bool:
+        """True while requests are pending or active."""
+        return bool(self._pending) or any(
+            request is not None for request in self._slots
+        )
+
+    def cancel(self, request: _Request) -> None:
+        """Retire a request early (e.g. the client hit a stop string)."""
+        request.finished = True
+        for slot, occupant in enumerate(self._slots):
+            if occupant is request:
+                self._slots[slot] = None
+
 
 __all__ = ["BatchedScheduler"]

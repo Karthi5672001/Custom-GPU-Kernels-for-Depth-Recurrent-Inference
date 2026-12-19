@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import contextlib
 import json
 import os
 import sys
@@ -37,6 +38,7 @@ from loop.loop_executor import (
 from reference.gguf_loader import GGUFLoader
 from reference.model_reference import InklingModelReference
 from reference.sampling import SamplerConfig, sample_token
+from reference.batched_scheduler import BatchedScheduler
 from reference.static_batched_adapter import (
     GraphedBatchedPrefill,
     StaticBatchedAdapter,
@@ -55,6 +57,59 @@ KERNEL_FLAGS = LoopFeatureFlags(
 MODEL_ID = "inkling-2-mini"
 
 
+class _Batcher:
+    """Runs a BatchedScheduler on a background thread.
+
+    Handler threads submit requests and wait for tokens; the thread steps
+    the scheduler (one CUDA-graph replay per batch size) and publishes
+    tokens under one condition variable, so concurrent requests share each
+    decode step instead of serializing on a GPU lock.
+    """
+
+    def __init__(self, scheduler):
+        self._scheduler = scheduler
+        self._cond = threading.Condition()
+        self._stop = False
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def submit(self, prompt_ids, max_tokens):
+        with self._cond:
+            request = self._scheduler.submit(prompt_ids, max_tokens)
+            self._cond.notify_all()
+        return request
+
+    def cancel(self, request):
+        with self._cond:
+            self._scheduler.cancel(request)
+            self._cond.notify_all()
+
+    def wait_token(self, request, index):
+        """Token ``index`` of ``request``, or None once it is exhausted."""
+        with self._cond:
+            while len(request.generated) <= index and not request.finished:
+                self._cond.wait()
+            if len(request.generated) > index:
+                return request.generated[index]
+            return None
+
+    def shutdown(self):
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+
+    def _loop(self):
+        while True:
+            with self._cond:
+                if self._stop:
+                    return
+                if not self._scheduler.has_work():
+                    self._cond.wait(timeout=0.05)
+                    continue
+                self._scheduler.step()
+                self._cond.notify_all()
+
+
 class Engine:
     """Single-sequence graphed prefill+decode engine."""
 
@@ -65,6 +120,7 @@ class Engine:
         kv_q8_full: bool = False,
         speculative_ngram: int = 0,
         prefix_cache: bool = False,
+        num_sequences: int = 1,
     ):
         loader = GGUFLoader(gguf_path)
         self.tokenizer = GGUFTokenizer.from_loader(loader)
@@ -75,6 +131,7 @@ class Engine:
         params = build_all_layer_params(
             loader, dtype=torch.bfloat16, device="cuda"
         )
+        self.num_sequences = int(num_sequences)
         self.adapter = StaticBatchedAdapter(
             port=self.port,
             max_len=max_len,
@@ -84,6 +141,7 @@ class Engine:
             q4k_experts=(
                 loader.tensor_type_id("blk.0.ffn_gate_up_exps.weight") == 12
             ),
+            num_sequences=self.num_sequences,
         )
         executor = LoopExecutor(
             params,
@@ -91,23 +149,40 @@ class Engine:
             self.adapter.moe_fn,
             KERNEL_FLAGS,
         )
-        self.graphed_prefill = GraphedBatchedPrefill(
-            executor, self.adapter, self.port, chunk_size=512
-        )
-        v0 = torch.zeros(
-            (1, self.port.layout.hidden),
-            device="cuda",
-            dtype=torch.bfloat16,
-        )
-        self.decoder = GraphedAssembledDecoder(
-            executor, self.adapter, self.port, v0, buckets=(max_len,)
-        )
+        self.batcher = None
+        self.graphed_prefill = None
+        self.decoder = None
+        if self.num_sequences > 1:
+            # Continuous batching: a background thread owns the GPU and
+            # requests share each decode step (see _Batcher).
+            scheduler = BatchedScheduler(
+                executor, self.adapter, self.port
+            )
+            scheduler.set_eos_token(self.tokenizer.eos_token_id)
+            scheduler.capture_graphs()
+            self.batcher = _Batcher(scheduler)
+        else:
+            self.graphed_prefill = GraphedBatchedPrefill(
+                executor, self.adapter, self.port, chunk_size=512
+            )
+            v0 = torch.zeros(
+                (1, self.port.layout.hidden),
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            self.decoder = GraphedAssembledDecoder(
+                executor, self.adapter, self.port, v0, buckets=(max_len,)
+            )
         # N-gram speculative decoding (non-streaming requests only;
         # see generate).  max_draft=0 (default) disables it.
         self._speculative = None
         if not 0 <= speculative_ngram <= 32:
             raise ValueError("speculative_ngram must be in [0, 32]")
         if speculative_ngram > 0:
+            if self.num_sequences > 1:
+                raise ValueError(
+                    "speculative decoding is not available in batched mode"
+                )
             self._speculative = NGramSpeculativeDecoder(
                 self.graphed_prefill,
                 self.adapter,
@@ -125,6 +200,56 @@ class Engine:
         self._cache_last_logits = None
         self.last_prefix_matched = 0
         self.lock = threading.Lock()
+
+    def request_context(self):
+        """Lock for single-request mode; nothing in batched mode.
+
+        With batching the background batcher owns the GPU and handlers only
+        publish/consume tokens, so holding a lock across ``generate`` would
+        serialize requests and defeat the batching.
+        """
+        if self.batcher is not None:
+            return contextlib.nullcontext()
+        return self.lock
+
+    def _generate_batched(
+        self, prompt_ids, max_tokens, config, seed, stop_strings
+    ):
+        """Batched-mode generation: shares decode steps with other requests."""
+        if config is not None and not config.is_greedy:
+            raise ValueError("batched mode supports greedy sampling only")
+        if len(prompt_ids) + max_tokens > self.max_len:
+            raise ValueError(
+                f"prompt+max_tokens exceeds max_len {self.max_len}"
+            )
+        request = self.batcher.submit(prompt_ids, max_tokens)
+        decoder_utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        text_so_far = ""
+        emitted = 0
+        finish = "length"
+        index = 0
+        while True:
+            token = self.batcher.wait_token(request, index)
+            if token is None:
+                break
+            index += 1
+            if token == self.tokenizer.eos_token_id:
+                finish = "stop"
+                break
+            text_so_far += decoder_utf8.decode(self.tokenizer.token_bytes(token))
+            stop_at = None
+            for s in stop_strings:
+                if s and s in text_so_far:
+                    idx = text_so_far.index(s)
+                    stop_at = idx if stop_at is None else min(stop_at, idx)
+            if stop_at is not None:
+                yield token, text_so_far[emitted:stop_at]
+                self.batcher.cancel(request)
+                finish = "stop"
+                break
+            yield token, text_so_far[emitted:]
+            emitted = len(text_so_far)
+        yield None, finish
 
     def _generate_speculative(self, prompt_ids, max_tokens, config,
                               seed, stop_strings):
@@ -174,6 +299,11 @@ class Engine:
             raise ValueError(
                 f"prompt+max_tokens exceeds max_len {self.max_len} (reduce max_tokens or restart server with larger --max-len)"
             )
+        if self.batcher is not None:
+            yield from self._generate_batched(
+                prompt_ids, max_tokens, config, seed, stop_strings
+            )
+            return
         # Take (and clear) the prefix cache up front: any failure or
         # non-sequential path below leaves it empty, so a later
         # request can never resume from a half-advanced state.
@@ -374,7 +504,7 @@ class Handler(BaseHTTPRequestHandler):
         include_usage = bool(
             (body.get("stream_options") or {}).get("include_usage", False)
         )
-        with engine.lock:
+        with engine.request_context():
             responded = False
             try:
                 if stream:
@@ -576,6 +706,15 @@ def main():
         help="reuse resident KV/conv state when a prompt extends the "
         "previous request's full token sequence (single-entry cache)",
     )
+    parser.add_argument(
+        "--num-sequences",
+        type=int,
+        default=1,
+        help="continuous-batching slots (1 = single-request mode). "
+        "Above 1, requests share each decode step via the batched "
+        "scheduler (greedy only; speculative and prefix-cache paths "
+        "are bypassed).",
+    )
     args = parser.parse_args()
     if not args.gguf:
         parser.error("set INKLING_GGUF_PATH or pass --gguf")
@@ -586,6 +725,7 @@ def main():
         kv_q8_full=args.kv_q8_full,
         speculative_ngram=args.speculative_ngram,
         prefix_cache=args.prefix_cache,
+        num_sequences=args.num_sequences,
     )
     print("engine ready", flush=True)
     server = serve(engine, args.host, args.port)
