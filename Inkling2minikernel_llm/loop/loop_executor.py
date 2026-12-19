@@ -51,6 +51,18 @@ from reference.message_gate_reference import message_gate_reference
 HIDDEN_SIZE = CONTRACT.hidden_size
 _QKV_STREAMS = (CrossPassStream.Q, CrossPassStream.K, CrossPassStream.V)
 
+# Side stream for overlapping independent kernels (see build_attention_inputs).
+# Created lazily on first use, which happens in eager warmups, never inside
+# graph capture.
+_SIDE_STREAM: "torch.cuda.Stream | None" = None
+
+
+def _side_stream() -> "torch.cuda.Stream":
+    global _SIDE_STREAM
+    if _SIDE_STREAM is None:
+        _SIDE_STREAM = torch.cuda.Stream()
+    return _SIDE_STREAM
+
 
 @dataclass(frozen=True, slots=True)
 class LoopFeatureFlags:
@@ -425,6 +437,34 @@ def build_attention_inputs(
 
     sources = bank.visible_sources(layer_idx)
 
+    # The cross-pass read is independent of the current-mix read: launch it
+    # on a side stream and join before its results are used.  Under graph
+    # capture this becomes a fork/join pair (capture mode is global).
+    gated = pass_idx > 0
+    cross_pending = None
+    side = None
+    if gated and sources.is_cuda:
+        if params.cross_pass_queries is None or params.gate_weights is None:
+            raise ValueError(
+                "core passes 2-3 require cross_pass_queries and gate_weights"
+            )
+        previous = bank.previous_messages
+        if previous is None:
+            raise RuntimeError(
+                "core pass > 0 requires a frozen previous-pass bank"
+            )
+        side = _side_stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            cross_pending = _read_cross(
+                previous.b2,
+                previous.b3,
+                params.cross_pass_queries,
+                params,
+                flags,
+                return_debug,
+            )
+
     # Real-model reads (llama.cpp/splash): layer 0 has no attention mix
     # (its input is the normed embedding itself); full-attention layers
     # carry three query rows, one current mix per Q/K/V stream; sliding
@@ -469,34 +509,46 @@ def build_attention_inputs(
         )
         stream_inputs = [current_mix, current_mix, current_mix]
 
-    gated = pass_idx > 0
     messages = None
     normalised_prev = cross_scores = cross_weights = None
     gate_debug = None
 
     if gated:
-        if params.cross_pass_queries is None or params.gate_weights is None:
-            raise ValueError(
-                "core passes 2-3 require cross_pass_queries and gate_weights"
+        if cross_pending is not None:
+            torch.cuda.current_stream().wait_stream(side)
+            (
+                normalised_prev,
+                cross_scores,
+                cross_weights,
+                messages,
+            ) = cross_pending
+        else:
+            if (
+                params.cross_pass_queries is None
+                or params.gate_weights is None
+            ):
+                raise ValueError(
+                    "core passes 2-3 require cross_pass_queries and "
+                    "gate_weights"
+                )
+            previous = bank.previous_messages
+            if previous is None:
+                raise RuntimeError(
+                    "core pass > 0 requires a frozen previous-pass bank"
+                )
+            (
+                normalised_prev,
+                cross_scores,
+                cross_weights,
+                messages,
+            ) = _read_cross(
+                previous.b2,
+                previous.b3,
+                params.cross_pass_queries,
+                params,
+                flags,
+                return_debug,
             )
-        previous = bank.previous_messages
-        if previous is None:
-            raise RuntimeError(
-                "core pass > 0 requires a frozen previous-pass bank"
-            )
-        (
-            normalised_prev,
-            cross_scores,
-            cross_weights,
-            messages,
-        ) = _read_cross(
-            previous.b2,
-            previous.b3,
-            params.cross_pass_queries,
-            params,
-            flags,
-            return_debug,
-        )
 
         # Measured dispatch: grouped kernels win at T<=256 on a shared
         # (sliding-layer) current mix; full layers keep per-stream gates.
