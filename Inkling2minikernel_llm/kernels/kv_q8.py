@@ -21,6 +21,7 @@ def _kv_q8_quantize_kernel(
     q_ptr,
     s_ptr,
     pos_ptr,
+    kv_offsets_ptr,
     stride_x_head,
     stride_x_tok,
     stride_q_head,
@@ -32,11 +33,15 @@ def _kv_q8_quantize_kernel(
     BLOCK_D: tl.constexpr,
     NB: tl.constexpr,
     NB_STORE: tl.constexpr,
+    HAS_KV_OFFSETS: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     head = pid // num_tokens
     tok = pid % num_tokens
     pos = tl.load(pos_ptr + tok)
+    if HAS_KV_OFFSETS:
+        # Batched decode: each token writes into its own KV region.
+        pos = pos + tl.load(kv_offsets_ptr + tok)
     cols = tl.arange(0, BLOCK_D)
     mask = cols < D
     vals = tl.load(
@@ -68,12 +73,14 @@ def _kv_q8_quantize_kernel(
     )
 
 
-def quantize_kv(x, positions, quants, scales):
+def quantize_kv(x, positions, quants, scales, kv_offsets=None):
     """Quantize rows of ``x`` [heads, T, dim] into Q8 buffers.
 
     ``quants``: int8 [heads, L, dim]; ``scales``: FP32
     [heads, L, ceil(dim/32)]; ``positions``: int64 [T] absolute
-    positions to write.  Graph-capturable (static shapes only).
+    positions to write.  ``kv_offsets`` (int64 [T], optional): per-token
+    region offset added to the position (batched decode, each sequence
+    owns a contiguous region).  Graph-capturable (static shapes only).
     """
     if x.ndim != 3:
         raise ValueError("x must have shape [heads, tokens, dim]")
@@ -95,6 +102,7 @@ def quantize_kv(x, positions, quants, scales):
         quants,
         scales,
         positions,
+        kv_offsets if kv_offsets is not None else positions,
         x.stride(0),
         x.stride(1),
         quants.stride(0),
@@ -106,6 +114,7 @@ def quantize_kv(x, positions, quants, scales):
         BLOCK_D=block_d,
         NB=nb,
         NB_STORE=nb_store,
+        HAS_KV_OFFSETS=kv_offsets is not None,
         num_warps=4,
     )
 

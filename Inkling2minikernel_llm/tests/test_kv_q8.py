@@ -104,3 +104,33 @@ def test_prefill_attention_q8_matches_eager_on_dequantized(sliding):
         rel, table, sink, qpos, kpos, sliding,
     )
     torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_cuda
+def test_quantize_kv_batched_regions_match_separate_calls():
+    """kv_offsets: each token writes its own region, exactly as if alone."""
+    torch.manual_seed(0)
+    heads, dim, length = 4, 128, 64
+    x = torch.randn(heads, 2, dim, device="cuda")
+    positions = torch.tensor([20, 5], device="cuda")
+    offsets = torch.tensor([0, 32], dtype=torch.int64, device="cuda")
+
+    quants_b = torch.zeros(heads, length, dim, dtype=torch.int8, device="cuda")
+    scales_b = torch.zeros(
+        heads, length, dim // 32, dtype=torch.float32, device="cuda"
+    )
+    quantize_kv(x, positions, quants_b, scales_b, kv_offsets=offsets)
+
+    for tok, base in ((0, 0), (1, 32)):
+        quants = torch.zeros_like(quants_b)
+        scales = torch.zeros_like(scales_b)
+        quantize_kv(
+            x[:, tok:tok + 1], positions[tok:tok + 1], quants, scales
+        )
+        pos = int(positions[tok])
+        torch.testing.assert_close(
+            quants_b[:, base + pos], quants[:, pos], rtol=0.0, atol=0.0
+        )
+        torch.testing.assert_close(
+            scales_b[:, base + pos], scales[:, pos], rtol=0.0, atol=0.0
+        )
