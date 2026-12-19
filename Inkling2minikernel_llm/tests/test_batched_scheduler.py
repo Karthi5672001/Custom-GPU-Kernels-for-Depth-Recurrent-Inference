@@ -72,3 +72,48 @@ def test_concurrent_requests_match_solo_runs():
     for single, batched in zip(solo, together):
         assert len(batched) == steps
         assert single[:4] == batched[:4], (single, batched)
+
+
+@requires_cuda
+@requires_gguf
+def test_graphed_scheduler_matches_eager_and_measures_throughput():
+    """Captured batched decode equals eager and is timed for throughput."""
+    import time
+
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    port = InklingModelReference(loader, device="cuda", rounding="bf16")
+    params = build_all_layer_params(
+        loader, dtype=torch.bfloat16, device="cuda"
+    )
+    adapter = StaticBatchedAdapter(
+        port, max_len=256, max_chunk=8, q4k_experts=True, num_sequences=2
+    )
+    adapter.seq_len = 256
+    executor = LoopExecutor(
+        params, adapter.attention_fn, adapter.moe_fn, KERNEL_FLAGS
+    )
+    steps = 8
+    prompts = [[9707, 1879, 11, 220], [13, 42, 7, 99]]
+
+    def run(capture):
+        adapter.reset_sequence()
+        scheduler = BatchedScheduler(executor, adapter, port, max_chunk=8)
+        if capture:
+            scheduler.capture_graphs()
+        for prompt in prompts:
+            scheduler.submit(prompt, steps)
+        start = time.perf_counter()
+        requests = scheduler.run()
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter() - start
+        tokens = sum(len(r.generated) for r in requests)
+        return [r.generated for r in requests], tokens / elapsed
+
+    eager, eager_tps = run(False)
+    graphed, graph_tps = run(True)
+    for e, g in zip(eager, graphed):
+        assert e[:4] == g[:4], (e, g)
+    print(
+        f"\nbatched decode throughput: eager {eager_tps:.1f} tok/s, "
+        f"graphed {graph_tps:.1f} tok/s"
+    )

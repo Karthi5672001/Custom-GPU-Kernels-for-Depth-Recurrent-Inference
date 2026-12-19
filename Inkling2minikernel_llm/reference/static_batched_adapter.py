@@ -148,12 +148,13 @@ class StaticBatchedAdapter(StaticDecodeAdapter):
             )
         else:
             for t in range(count):
-                base = t * self._max_len
-                self._keys_full[sub][:, base + positions[t] : base + positions[t] + 1].copy_(
-                    keys[:, t : t + 1].to(self._kv_dtype)
+                region = slice(t * self._max_len, (t + 1) * self._max_len)
+                pos = positions[t : t + 1]
+                self._keys_full[sub][:, region].index_copy_(
+                    1, pos, keys[:, t : t + 1].to(self._kv_dtype)
                 )
-                self._values_full[sub][:, base + positions[t] : base + positions[t] + 1].copy_(
-                    values[:, t : t + 1].to(self._kv_dtype)
+                self._values_full[sub][:, region].index_copy_(
+                    1, pos, values[:, t : t + 1].to(self._kv_dtype)
                 )
 
     def _kv_views_batched(self, slot):

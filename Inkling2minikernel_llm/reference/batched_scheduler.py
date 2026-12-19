@@ -45,6 +45,56 @@ class BatchedScheduler:
         self._pending: list[_Request] = []
         self._finished: list[_Request] = []
         self._eos = None
+        self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._v0_static = None
+        self._logits_static = None
+
+    def capture_graphs(self) -> None:
+        """Capture one batched-decode graph per batch size (call when idle).
+
+        The batched path takes runtime KV offsets and positions, so a graph
+        is valid for any request mix: only the batch *size* is baked in.
+        Capture writes into the KV/conv regions, so all sequences must be
+        empty (fresh scheduler or after ``run``).
+        """
+        if self._graphs or self._pending or any(
+            r is not None for r in self._slots
+        ):
+            return
+        adapter = self._adapter
+        device = self._port._device
+        max_b = adapter._num_sequences
+        self._v0_static = torch.zeros(
+            max_b, self._port.layout.hidden, device=device, dtype=torch.bfloat16
+        )
+        self._logits_static = torch.empty(
+            max_b,
+            self._port.layout.vocabulary,
+            device=device,
+            dtype=torch.float32,
+        )
+        for count in range(1, max_b + 1):
+            adapter.set_batched_decode(count)
+            adapter.set_batch_positions(
+                torch.zeros(count, dtype=torch.int64, device=device)
+            )
+            v0 = self._v0_static[:count]
+            for _ in range(2):
+                records, bank = self._executor.run_full_schedule(
+                    v0, use_static_bank=True, retain_records=True
+                )
+                self._head(records, bank)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                records, bank = self._executor.run_full_schedule(
+                    v0, use_static_bank=True, retain_records=True
+                )
+                self._logits_static[:count].copy_(
+                    self._head(records, bank)
+                )
+            adapter.set_batched_decode(None)
+            self._graphs[count] = graph
 
     # -- ingress -------------------------------------------------------
     def submit(self, prompt_ids, max_tokens: int) -> _Request:
@@ -124,18 +174,24 @@ class BatchedScheduler:
         tokens = [request.next_token for _, request in active]
         positions = [self._positions[slot] for slot, _ in active]
 
-        adapter.set_batched_decode(count)
         adapter.set_batch_positions(
             torch.tensor(positions, device=self._port._device)
         )
         v0 = torch.stack(
             [self._port.embedding_row_normed(t) for t in tokens]
         ).to(torch.bfloat16)
-        records, bank = self._executor.run_full_schedule(
-            v0, use_static_bank=True, retain_records=True
-        )
-        logits = self._head(records, bank)
-        adapter.set_batched_decode(None)
+        graph = self._graphs.get(count)
+        if graph is not None:
+            self._v0_static[:count].copy_(v0)
+            graph.replay()
+            logits = self._logits_static[:count]
+        else:
+            adapter.set_batched_decode(count)
+            records, bank = self._executor.run_full_schedule(
+                v0, use_static_bank=True, retain_records=True
+            )
+            logits = self._head(records, bank)
+            adapter.set_batched_decode(None)
 
         for row, (slot, request) in enumerate(active):
             token = int(logits[row].argmax())
