@@ -238,3 +238,54 @@ def test_graphed_decode_after_prefill_transfer():
     )
 
 
+
+
+@requires_cuda
+@requires_gguf
+def test_multi_sequence_regions_match_solo_runs():
+    """Interleaving B sequences on one adapter == each solo run, bit-exact.
+
+    One token per call: ``select_sequence`` switches the KV/ring/conv
+    region and the position, so the visit pipeline stays T=1.
+    """
+    loader = GGUFLoader(os.environ["INKLING_GGUF_PATH"])
+    port = InklingModelReference(loader, device="cuda", rounding="bf16")
+    params = build_all_layer_params(
+        loader, dtype=torch.bfloat16, device="cuda"
+    )
+    adapter = StaticDecodeAdapter(
+        port, max_len=256, q4k_experts=True, num_sequences=2
+    )
+    adapter.seq_len = 256
+    executor = LoopExecutor(
+        params, adapter.attention_fn, adapter.moe_fn, KERNEL_FLAGS
+    )
+
+    def step(tok, seq):
+        adapter.select_sequence(seq)
+        v0 = port.embedding_row_normed(tok).unsqueeze(0).to(torch.bfloat16)
+        records, _ = executor.run_full_schedule(
+            v0, use_static_bank=True, retain_records=True
+        )
+        last = records[-1]
+        return (
+            last.moe.moe_input.clone(),
+            last.attention.packed_qkv.clone(),
+        )
+
+    tokens_a = [9707, 1879, 11, 220]
+    tokens_b = [13, 42, 7, 99]
+    adapter.reset_sequence()
+    solo_a = [step(t, 0) for t in tokens_a]
+    adapter.reset_sequence()
+    solo_b = [step(t, 1) for t in tokens_b]
+    adapter.reset_sequence()
+    for i, (ta, tb) in enumerate(zip(tokens_a, tokens_b)):
+        got_a = step(ta, 0)
+        got_b = step(tb, 1)
+        for got, ref, name in (
+            (got_a, solo_a[i], "moe_input"),
+            (got_b, solo_b[i], "moe_input"),
+        ):
+            torch.testing.assert_close(got[0], ref[0], rtol=0.0, atol=0.0)
+            torch.testing.assert_close(got[1], ref[1], rtol=0.0, atol=0.0)

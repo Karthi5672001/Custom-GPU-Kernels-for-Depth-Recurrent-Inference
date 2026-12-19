@@ -66,6 +66,7 @@ class StaticDecodeAdapter:
         layer_params=None,
         kv_q8_full: bool = False,
         q4k_experts: bool = False,
+        num_sequences: int = 1,
     ):
         if port._device.type != "cuda":
             raise ValueError("StaticDecodeAdapter requires a CUDA port")
@@ -75,6 +76,15 @@ class StaticDecodeAdapter:
             raise ValueError("kv_q8_full requires bf16 rounding mode")
         self._port = port
         self._kv_q8_full = bool(kv_q8_full)
+        if int(num_sequences) < 1:
+            raise ValueError("num_sequences must be >= 1")
+        self._num_sequences = int(num_sequences)
+        self._seq_index = 0
+        # One KV/conv region per sequence: rows are laid out contiguously
+        # (KV: max_len each, ring: slide_len each, conv history:
+        # conv_taps-1 each) and ``_seq_index`` selects the active region.
+        # num_sequences == 1 is bit-for-bit the previous layout.
+        self._seq_positions = [0] * self._num_sequences
         # Optional executor params (dict[layer, LayerParams]); when
         # given, attn_q/k/v stacks source from params' transposed
         # qkv_weights instead of loading duplicate copies into the
@@ -125,13 +135,13 @@ class StaticDecodeAdapter:
             self._keys_full = None
             self._values_full = None
             self._keys_q8_full = torch.zeros(
-                (max(n_full, 1), layout.kv_heads, max_len, layout.head_dim),
+                (max(n_full, 1), layout.kv_heads, self._num_sequences * max_len, layout.head_dim),
                 device=device,
                 dtype=torch.int8,
             )
             self._values_q8_full = torch.zeros_like(self._keys_q8_full)
             self._keys_q8_scale_full = torch.zeros(
-                (max(n_full, 1), layout.kv_heads, max_len, nb_store),
+                (max(n_full, 1), layout.kv_heads, self._num_sequences * max_len, nb_store),
                 device=device,
                 dtype=torch.float32,
             )
@@ -144,19 +154,19 @@ class StaticDecodeAdapter:
             self._keys_q8_scale_full = None
             self._values_q8_scale_full = None
             self._keys_full = torch.zeros(
-                (max(n_full, 1), layout.kv_heads, max_len, layout.head_dim),
+                (max(n_full, 1), layout.kv_heads, self._num_sequences * max_len, layout.head_dim),
                 device=device,
                 dtype=self._kv_dtype,
             )
             self._values_full = torch.zeros_like(self._keys_full)
         self._keys_slide = torch.zeros(
-            (max(n_slide, 1), layout.kv_heads, self._slide_len, layout.head_dim),
+            (max(n_slide, 1), layout.kv_heads, self._num_sequences * self._slide_len, layout.head_dim),
             device=device,
             dtype=self._kv_dtype,
         )
         self._values_slide = torch.zeros_like(self._keys_slide)
         self._key_pos_slide = torch.full(
-            (max(n_slide, 1), self._slide_len),
+            (max(n_slide, 1), self._num_sequences * self._slide_len),
             -1_000_000_000,
             device=device,
             dtype=torch.int64,
@@ -168,7 +178,7 @@ class StaticDecodeAdapter:
             (
                 self._num_slots,
                 len(_CONV_KINDS),
-                layout.conv_taps - 1,
+                self._num_sequences * (layout.conv_taps - 1),
                 layout.hidden,
             ),
             device=device,
@@ -199,6 +209,32 @@ class StaticDecodeAdapter:
         self._position_counter = int(position)
         self._pos_buf.fill_(int(position))
 
+    @property
+    def _seq_base(self) -> int:
+        return self._seq_index * self._max_len
+
+    @property
+    def _slide_base(self) -> int:
+        return self._seq_index * self._slide_len
+
+    @property
+    def _conv_base(self) -> int:
+        return self._seq_index * (self._layout.conv_taps - 1)
+
+    def select_sequence(self, index: int) -> None:
+        """Point the adapter (KV/conv regions and position) at one sequence.
+
+        One token per call: the visit pipeline is unchanged (T=1) and each
+        sequence owns a contiguous KV, ring and conv-history region.
+        """
+        if not 0 <= index < self._num_sequences:
+            raise ValueError(
+                f"sequence {index} out of range for {self._num_sequences}"
+            )
+        self._seq_positions[self._seq_index] = self._position_counter
+        self._seq_index = int(index)
+        self.set_position(self._seq_positions[index])
+
     def reset_sequence(self) -> None:
         if self._kv_q8_full:
             self._keys_q8_full.zero_()
@@ -213,6 +249,8 @@ class StaticDecodeAdapter:
         self._key_pos_slide.fill_(-1_000_000_000)
         self._conv_buf.zero_()
         self.last_ffn_out = None
+        self._seq_index = 0
+        self._seq_positions = [0] * self._num_sequences
         self.set_position(0)
 
     def _kv_write(self, slot, keys, values, positions) -> None:
@@ -225,28 +263,31 @@ class StaticDecodeAdapter:
         sub = self._slot_subidx[slot]
         if self._slot_is_sliding[slot]:
             idx = positions % self._slide_len
-            self._keys_slide[sub].index_copy_(
+            region = slice(self._slide_base, self._slide_base + self._slide_len)
+            self._keys_slide[sub][:, region].index_copy_(
                 1, idx, keys.to(self._kv_dtype)
             )
-            self._values_slide[sub].index_copy_(
+            self._values_slide[sub][:, region].index_copy_(
                 1, idx, values.to(self._kv_dtype)
             )
-            self._key_pos_slide[sub].index_copy_(0, idx, positions)
+            self._key_pos_slide[sub][region].index_copy_(0, idx, positions)
         elif self._kv_q8_full:
+            abs_positions = positions + self._seq_base
             quantize_kv(
-                keys, positions,
+                keys, abs_positions,
                 self._keys_q8_full[sub], self._keys_q8_scale_full[sub],
             )
             quantize_kv(
-                values, positions,
+                values, abs_positions,
                 self._values_q8_full[sub], self._values_q8_scale_full[sub],
             )
         else:
+            abs_positions = positions + self._seq_base
             self._keys_full[sub].index_copy_(
-                1, positions, keys.to(self._kv_dtype)
+                1, abs_positions, keys.to(self._kv_dtype)
             )
             self._values_full[sub].index_copy_(
-                1, positions, values.to(self._kv_dtype)
+                1, abs_positions, values.to(self._kv_dtype)
             )
 
     def _kv_views(self, slot):
@@ -257,24 +298,27 @@ class StaticDecodeAdapter:
         """
         sub = self._slot_subidx[slot]
         if self._slot_is_sliding[slot]:
+            region = slice(self._slide_base, self._slide_base + self._slide_len)
             return (
-                self._keys_slide[sub],
-                self._values_slide[sub],
-                self._key_pos_slide[sub],
+                self._keys_slide[sub][:, region],
+                self._values_slide[sub][:, region],
+                self._key_pos_slide[sub][region],
                 None,
                 None,
             )
+        base = self._seq_base
+        span = slice(base, base + self.seq_len)
         if self._kv_q8_full:
             return (
-                self._keys_q8_full[sub][:, : self.seq_len, :],
-                self._values_q8_full[sub][:, : self.seq_len, :],
+                self._keys_q8_full[sub][:, span, :],
+                self._values_q8_full[sub][:, span, :],
                 self._key_pos_buf[: self.seq_len],
-                self._keys_q8_scale_full[sub][:, : self.seq_len, :],
-                self._values_q8_scale_full[sub][:, : self.seq_len, :],
+                self._keys_q8_scale_full[sub][:, span, :],
+                self._values_q8_scale_full[sub][:, span, :],
             )
         return (
-            self._keys_full[sub][:, : self.seq_len, :],
-            self._values_full[sub][:, : self.seq_len, :],
+            self._keys_full[sub][:, span, :],
+            self._values_full[sub][:, span, :],
             self._key_pos_buf[: self.seq_len],
             None,
             None,
@@ -317,7 +361,12 @@ class StaticDecodeAdapter:
             if kind is None or slot is None:
                 continue
             channels = hist.shape[-1]
-            self._conv_buf[slot, kind, :, :channels].copy_(hist.float())
+            self._conv_buf[
+                slot,
+                kind,
+                self._conv_base : self._conv_base + hist.shape[0],
+                :channels,
+            ].copy_(hist.float())
         self.set_position(port._position)
 
     def _stack_source(self, layer, name):
@@ -403,7 +452,12 @@ class StaticDecodeAdapter:
                            residual=None, delta_out=None):
         port = self._port
         channels = x.shape[-1]
-        hist = self._conv_buf[slot, _CONV_KINDS[name], :, :channels]
+        hist = self._conv_buf[
+            slot,
+            _CONV_KINDS[name],
+            self._conv_base : self._conv_base + (self._layout.conv_taps - 1),
+            :channels,
+        ]
         if dynamic is not None and dynamic.ndim == 2:
             dynamic = dynamic.unsqueeze(0)
         out = short_conv_fused(
